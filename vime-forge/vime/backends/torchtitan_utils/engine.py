@@ -561,7 +561,7 @@ class TitanEngine:
     @ptl.perf_timer("optimizer_step")
     def train_one_step(
         self, rollout_id, step_id, role, data_iterator, num_microbatches, divisor,
-        microbatch_pbar=None,
+        microbatch_pbar=None, *, skip_update=False,
     ):
         """Single optimizer step over ``num_microbatches`` micro-batches.
 
@@ -664,16 +664,17 @@ class TitanEngine:
             args, self.model_parts, self.parallel_dims, role=role, rollout_id=rollout_id, step_id=step_id,
         )
 
-        if torch.isfinite(grad_norm):
+        update_applied = bool(torch.isfinite(grad_norm)) and not skip_update
+        if update_applied:
             self.optimizers.step()
             # One .step() per optimizer step; the schedule spans training.steps of them.
             self.lr_schedulers.step()
-        else:
+        elif not skip_update:
             logger.warning("grad_norm is non-finite (%s), skipping update and lr step", grad_norm)
 
         pg_titan.record_optim(  # precision-guard
             args, self.optimizers, role=role, rollout_id=rollout_id, step_id=step_id,
-            grad_norm=grad_norm, update_applied=bool(torch.isfinite(grad_norm)),
+            grad_norm=grad_norm, update_applied=update_applied,
         )
         pg_titan.record_loss(  # precision-guard
             args, metric_keys, metric_sums, divisor,
@@ -743,15 +744,21 @@ class TitanEngine:
 
         for step_id in range(num_steps_per_rollout):
             step_num_mb = num_microbatches[step_id]
-            if per_token:
+            skip_update = False
+            if per_token or args.use_opd:
                 # This step's global token count; all ranks take part in the all-reduce.
                 step_sample_ids = [i for mb in mbi[mb_offset : mb_offset + step_num_mb] for i in mb]
-                local_tokens = torch.stack(
-                    [rd["loss_masks"][i].float().sum().clamp(min=1.0) for i in step_sample_ids]
-                ).sum()
+                token_counts = [rd["loss_masks"][i].float().sum() for i in step_sample_ids]
+                if not args.use_opd:
+                    token_counts = [count.clamp(min=1.0) for count in token_counts]
+                local_tokens = torch.stack(token_counts).sum()
                 if dp_mesh is not None:
                     dist.all_reduce(local_tokens, group=dp_mesh.get_group())
-                divisor = local_tokens.clamp(min=1.0)
+                if args.use_opd:
+                    # Still run forward/backward to consume replay and match collectives.
+                    # Avoid Adam momentum/weight decay updates on a globally empty batch.
+                    skip_update = local_tokens.item() == 0
+                divisor = local_tokens.clamp(min=1.0) if per_token else float(max(global_batch_sizes[step_id], 1))
             else:
                 # Per-rollout mean: per-mb loss = reducer_sum * dp_size / step_global_batch_size.
                 divisor = float(max(global_batch_sizes[step_id], 1))
@@ -760,6 +767,7 @@ class TitanEngine:
             grad_norm, metric_keys, metric_sums = self.train_one_step(
                 rollout_id, step_id, role, data_iterator, step_num_mb, divisor,
                 microbatch_pbar=microbatch_pbar,
+                skip_update=skip_update,
             )
 
             # Periodic manual collection (aligned timing across ranks).

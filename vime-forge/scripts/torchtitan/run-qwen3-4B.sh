@@ -17,6 +17,8 @@
 # disjoint cards.
 #
 #   bash scripts/torchtitan/run-qwen3-4B.sh [--local <name>] [-- <extra training args>]
+#   ENABLE_OPD=1 TEACHER_MODEL=/path/to/Qwen3-4B-teacher \
+#     bash scripts/torchtitan/run-qwen3-4B.sh
 #   See --help for options and common/local.sh for machine config.
 #
 # Between configure_run and start_run this file only declares parameters -- no
@@ -35,6 +37,8 @@ set -euo pipefail
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)/common/launcher.sh"
 configure_run "$@"
 
+ENABLE_OPD=${ENABLE_OPD:-0}
+TEACHER_MODEL=${TEACHER_MODEL:-}
 
 # The rollout context bound. vLLM's max-model-len and torchtitan's
 # training.seq_len (the RoPE cache size) are both taken from it.
@@ -140,6 +144,18 @@ GRPO_ARGS=(
    # No KL loss, matching megatron. Leaving it out also stops the ref model
    # from being loaded and computed.
 )
+if [[ "$ENABLE_OPD" == 1 ]]; then
+   CKPT_ARGS+=(
+      --opd-teacher-load "$TEACHER_MODEL"
+   )
+   GRPO_ARGS+=(
+      --loss-type policy_loss
+      --use-opd
+      --opd-type torchtitan
+      --opd-kl-coef 1.0
+      --calculate-per-token-loss
+   )
+fi
 add_when TIS_ON 1 GRPO_ARGS -- --use-tis --tis-clip 2.0 --tis-clip-low 0.0
 
 # The torchtitan recipe: model flavor, optimizer, precision, activation checkpointing and the NPU

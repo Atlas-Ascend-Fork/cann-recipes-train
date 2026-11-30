@@ -23,6 +23,8 @@ if [[ "${RUN_CONFIGURED:-0}" != 1 ]]; then
     MODE=${MODE:-async}
     configure_run "$@"
 fi
+ENABLE_OPD=${ENABLE_OPD:-0}
+TEACHER_MODEL=${TEACHER_MODEL:-}
 export MODEL_PATH="${MODEL_PATH:-${VIME_MODEL_ROOT}/Qwen3.5-4B}"
 
 SEQ_LEN=${SEQ_LEN:-10240}
@@ -169,6 +171,18 @@ GRPO_ARGS=(
     --eps-clip-high 0.28
     --calculate-per-token-loss
 )
+if [[ "$ENABLE_OPD" == 1 ]]; then
+   CKPT_ARGS+=(
+      --opd-teacher-load "$TEACHER_MODEL"
+   )
+   GRPO_ARGS+=(
+      --loss-type policy_loss
+      --use-opd
+      --opd-type torchtitan
+      --opd-kl-coef 1.0
+      --calculate-per-token-loss
+   )
+fi
 add_when TIS_ON 1 GRPO_ARGS -- --use-tis --tis-clip 2.0 --tis-clip-low 0.0
 
 TRAIN_ARGS=(

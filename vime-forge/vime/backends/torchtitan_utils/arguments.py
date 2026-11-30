@@ -209,13 +209,12 @@ def torchtitan_validate_args(args):
         "torchtitan backend does not support --offload-train (training memory offload; wake_up wrapping not implemented)."
     )
 
-    # Flags that rewrite the loss/sampling path. use_rollout_logprobs and use_tis are implemented
-    # and stay allowed.
-    for flag in ("use_opd",):
-        assert not getattr(args, flag, False), (
-            f"torchtitan backend does not support --{flag.replace('_', '-')} "
-            "(rewrites loss/sampling path, not implemented in loss.policy_loss_function)."
-        )
+    if args.use_opd:
+        if args.loss_type != "policy_loss" or not args.compute_advantages_and_returns:
+            raise ValueError("TorchTitan OPD requires policy_loss and advantage computation")
+        from .opd import teacher_checkpoint_path
+
+        teacher_checkpoint_path(args)
 
     # use_rollout_routing_replay is implemented and implies use_routing_replay, so only the reverse
     # (train-time routing with no rollout source) is rejected.

@@ -1170,12 +1170,13 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--opd-type",
                 type=str,
-                choices=["vllm", "megatron"],
+                choices=["vllm", "megatron", "torchtitan"],
                 default=None,
                 help=(
                     "Type of on-policy distillation. "
                     "'vllm': Teacher log-probs are obtained from external VLLM server during rollout. "
-                    "'megatron': Teacher model is loaded via --opd-teacher-load and forwarded during training."
+                    "'megatron': Teacher model is loaded via --opd-teacher-load and forwarded during training. "
+                    "'torchtitan': Teacher weights are loaded into the TorchTitan training backend."
                 ),
             )
             parser.add_argument(
@@ -1189,7 +1190,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help=(
-                    "The checkpoint for OPD teacher model. Required when --opd-type=megatron. "
+                    "The checkpoint for OPD teacher model. Required when --opd-type=megatron/torchtitan. "
                     "The teacher model should have the same architecture as policy/ref model."
                 ),
             )
@@ -2029,7 +2030,15 @@ def vime_validate_args(args):
     # Validate on-policy distillation (OPD) arguments
     if args.use_opd:
         if args.opd_type is None:
-            raise ValueError("--opd-type must be specified when --use-opd is enabled. Choose 'vllm' or 'megatron'.")
+            raise ValueError(
+                "--opd-type must be specified when --use-opd is enabled. "
+                "Choose 'vllm', 'megatron', or 'torchtitan'."
+            )
+
+        if args.opd_type == "torchtitan" and args.train_backend != "torchtitan":
+            raise ValueError("--opd-type torchtitan requires --train-backend torchtitan")
+        if args.train_backend == "torchtitan" and args.opd_type != "torchtitan":
+            raise ValueError("TorchTitan OPD requires --opd-type torchtitan")
 
         if args.opd_type == "megatron":
             if args.opd_teacher_load is None:

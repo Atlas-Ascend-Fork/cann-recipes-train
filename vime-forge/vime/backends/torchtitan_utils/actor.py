@@ -25,6 +25,7 @@ Implements the TrainRayActor contract on top of torchtitan components.
 import logging
 import os
 import random
+from pathlib import Path
 
 import numpy as np
 import ray
@@ -54,6 +55,7 @@ from . import checkpoint as ckpt
 from .data import build_packed_microbatch, get_data_iterator, log_perf_data, log_rollout_data
 from .engine import TitanEngine
 from .loss import compute_advantages_and_returns, get_log_probs_and_entropy
+from .opd import teacher_checkpoint_path, teacher_forward_context
 from .update_weight.common import get_hf_per_tensor
 from .update_weight.update_weight_from_distributed import UpdateWeightFromDistributed
 from .update_weight.update_weight_from_tensor import UpdateWeightFromTensor
@@ -75,9 +77,9 @@ def _current_lrs(optimizer) -> list[float]:
     return lrs
 
 
-def _needs_actor_snapshot(*, with_ref: bool, keep_old_actor: bool) -> bool:
+def _needs_actor_snapshot(*, with_ref: bool, keep_old_actor: bool, with_opd_teacher: bool = False) -> bool:
     """Whether training needs a CPU actor snapshot for model switching."""
-    return with_ref or keep_old_actor
+    return with_ref or keep_old_actor or with_opd_teacher
 
 
 class TorchTitanTrainRayActor(TrainRayActor):
@@ -155,6 +157,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
         if _needs_actor_snapshot(
             with_ref=with_ref,
             keep_old_actor=getattr(args, "keep_old_actor", False),
+            with_opd_teacher=with_opd_teacher,
         ):
             self.weights_backuper.backup("actor")
 
@@ -162,8 +165,13 @@ class TorchTitanTrainRayActor(TrainRayActor):
             self.load_other_checkpoint("ref", args.ref_load)
 
         if with_opd_teacher:
-            # todo: opd_teacher not supported
-            pass
+            teacher_path = teacher_checkpoint_path(args)
+            self.load_other_checkpoint(
+                "teacher",
+                teacher_path,
+                from_hf=not (Path(teacher_path) / ".metadata").is_file(),
+            )
+            self._switch_model("actor")
 
         if getattr(args, "keep_old_actor", False):
             # Initialize old_actor = actor (PPO ratio=1 on the first update; semantically
@@ -301,6 +309,8 @@ class TorchTitanTrainRayActor(TrainRayActor):
             return
         if target_tag not in self.weights_backuper.backup_tags:
             raise ValueError(f"Cannot switch to unknown model tag: {target_tag}")
+        # A partial restore must not leave a misleading tag that skips recovery.
+        self._active_model_tag = None
         self.weights_backuper.restore(target_tag)
         self._active_model_tag = target_tag
 
@@ -380,7 +390,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
         Order: get_data_iterator -> ref log_prob (via _switch_model) -> old/cur log_prob (short-circuit or recompute)
         -> compute_advantages_and_returns -> rollout_data_postprocess hook -> log_rollout_data
         -> engine.train -> _log_train_metrics -> backup("actor") -> periodic backup("ref") -> log_perf_data.
-        teacher / critic values branches are kept as todos.
+        The local teacher scores the same rollout before the student's old-logprob pass.
         """
         if self.args.use_kl_cov and self.engine.parallel_dims.cp != 1:
             raise ValueError("KL-Cov currently requires context parallel size 1")
@@ -412,8 +422,12 @@ class TorchTitanTrainRayActor(TrainRayActor):
 
                 # Teacher model forward: provides teacher_log_probs (OPD).
                 if "teacher" in self.weights_backuper.backup_tags:
-                    # todo: opd_teacher not supported
-                    pass
+                    with teacher_forward_context(
+                        self.engine.model_parts, self._switch_model, RoutingReplay.all_routing_replays
+                    ):
+                        rollout_data.update(
+                            self.compute_log_prob(data_iterator, num_microbatches, store_prefix="teacher_")
+                        )
 
                 # Switch to actor (or old_actor) to compute old/cur log_probs.
                 self._switch_model("old_actor" if getattr(self.args, "keep_old_actor", False) else "actor")
@@ -532,6 +546,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
         if _needs_actor_snapshot(
             with_ref=self.with_ref,
             keep_old_actor=getattr(self.args, "keep_old_actor", False),
+            with_opd_teacher=self.with_opd_teacher,
         ):
             span = ptl.start_perf_span("backup_weights", self.args)
             self.weights_backuper.backup("actor")
@@ -750,22 +765,27 @@ class TorchTitanTrainRayActor(TrainRayActor):
             else:
                 self.weights_backuper.backup("old_actor")
 
-    def load_other_checkpoint(self, model_tag: str, path: str) -> None:
+    def load_other_checkpoint(
+        self, model_tag: str, path: str, *, from_hf: bool = True,
+    ) -> None:
         """Load weights from ``path`` into the live model, then snapshot them under model_tag.
 
-        ``path`` is an HF safetensors directory; a DCP step directory works too once the caller
-        passes from_hf=False."""
+        ``path`` is an HF safetensors directory or a DCP step directory.
+        HF loading uses the student's initial quantized-load setting.
+        """
         # The load overwrites the live weights, so the actor needs a snapshot first.
         if model_tag != "actor" and "actor" not in self.weights_backuper.backup_tags:
             self.weights_backuper.backup("actor")
+        from_quantized = from_hf and bool(
+            getattr(self.engine.config.checkpoint, "initial_load_in_hf_quantized", False)
+        )
+        self._active_model_tag = None
         ckpt.load_from(
             self.engine.checkpointer,
             path,
             model_only=True,
-            from_hf=True,
-            from_quantized=bool(
-                getattr(self.engine.config.checkpoint, "initial_load_in_hf_quantized", False)
-            ),
+            from_hf=from_hf,
+            from_quantized=from_quantized,
         )
         self.weights_backuper.backup(model_tag)
         self._active_model_tag = model_tag

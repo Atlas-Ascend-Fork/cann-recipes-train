@@ -388,6 +388,28 @@ bash scripts/torchtitan/run-dsv4.sh
 
 首次权重同步完成后应开始生成回复，训练更新后再次同步权重。首次验证可将 `--num-rollout` 设为 `2`，采样 batch 和训练 batch 则按实际训练并行度配置。日志与恢复方法见第 6 节。
 
+### 4.9 TorchTitan OPD
+
+TorchTitan 的 OPD 在训练侧加载一个本地教师模型，对同一批 rollout 计算教师 log-prob，并把采样 token 的 reverse-KL 信号加入 advantage。
+
+在设置 `ENABLE_OPD=1` 的时候，启动脚本会自动加入 `--use-opd`、`--opd-type torchtitan`、`--opd-teacher-load`、`--opd-kl-coef 1.0`、`--loss-type policy_loss` 和 `--calculate-per-token-loss`。同时设置 `TEACHER_MODEL` 指定教师 checkpoint：
+
+```bash
+ENABLE_OPD=1 \
+TEACHER_MODEL=/shared/models/DeepSeek-V4-teacher \
+bash scripts/torchtitan/run-dsv4.sh
+```
+
+`TEACHER_MODEL` 必须是所有训练 actor 节点都能访问的教师 checkpoint 路径。路径可以直接指向包含 HF `*.safetensors` 的目录，也可以直接指向 TorchTitan DCP 的 `step-N` 目录。
+
+```bash
+ENABLE_OPD=1 \
+TEACHER_MODEL=/shared/ckpt/DeepSeek-V4-teacher/step-200 \
+bash scripts/torchtitan/run-dsv4.sh
+```
+
+教师模型应与 actor 使用相同的模型架构和 tokenizer。需要从多 step checkpoint 父目录选择特定 step 时，在命令行附加 `--opd-teacher-ckpt-step`。未设置 `ENABLE_OPD=1` 时不会传入教师参数。
+
 ## 5. 关键训练参数
 
 默认执行同步 GRPO 训练，共 200 个 rollout；每次采样 128 个 prompt，每个生成 8 个回复，`global-batch-size=1024`。vLLM 使用 `dummy` 加载，首次 rollout 前由训练侧推送真实权重。

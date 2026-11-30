@@ -38,6 +38,8 @@ set -euo pipefail
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)/common/launcher.sh"
 configure_run "$@"
 
+ENABLE_OPD=${ENABLE_OPD:-0}
+TEACHER_MODEL=${TEACHER_MODEL:-}
 
 # Set VLLM_CONFIG explicitly to use a YAML deployment (including PD separation).
 VLLM_CONFIG=${VLLM_CONFIG:-}
@@ -187,6 +189,20 @@ GRPO_ARGS=(
    --eps-clip 0.2
    --eps-clip-high 0.28
 )
+
+if [[ "$ENABLE_OPD" == 1 ]]; then
+   CKPT_ARGS+=(
+      --opd-teacher-load "$TEACHER_MODEL"
+   )
+   GRPO_ARGS+=(
+      --loss-type policy_loss
+      --use-opd
+      --opd-type torchtitan
+      --opd-kl-coef 1.0
+      --calculate-per-token-loss
+   )
+fi
+add_when TIS_ON 1 GRPO_ARGS -- --use-tis --tis-clip 2.0 --tis-clip-low 0.0
 
 TB_ARGS=(
    --use-tensorboard

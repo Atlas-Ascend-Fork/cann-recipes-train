@@ -46,6 +46,8 @@ from vime.utils.ppo_utils import (
 )
 from vime.utils.precision_guard import collect_torchtitan as pg_titan  # precision-guard
 
+from .opd import apply_opd_to_advantages
+
 
 # ---------------------------------------------------------------------------
 # Vocab-parallel leaves (category 2 reuse)
@@ -396,6 +398,16 @@ def _sum_of_token(x, response_lengths, loss_masks):
         total = total + (x_i * m_i.float()).sum()
     return total
 
+
+def _masked_abs_mean(values, loss_masks):
+    total = 0.0
+    count = 0.0
+    for value, mask in zip(values, loss_masks, strict=True):
+        mask = mask.float()
+        total = total + (value.detach().float().abs() * mask).sum()
+        count = count + mask.sum()
+    return total / torch.clamp_min(count, 1.0)
+
 # ---------------------------------------------------------------------------
 # get_log_probs_and_entropy (packed response extraction, including CP-local layouts)
 # ---------------------------------------------------------------------------
@@ -454,7 +466,7 @@ def get_log_probs_and_entropy(args, logits, batch, tp_group, *, with_entropy=Fal
 def compute_advantages_and_returns(args, rollout_data, dp_group):
     """Compute advantages / returns / kl in-place and write them into rollout_data.
 
-    KL -> custom_advantage -> grpo/gspo -> ppo (todo) -> reinforce++ (todo) -> opd (todo) -> normalize.
+    KL -> custom_advantage -> grpo/gspo -> ppo (todo) -> reinforce++ (todo) -> opd -> normalize
     """
     rollout_log_probs = rollout_data.get("rollout_log_probs")
     log_probs = rollout_log_probs if getattr(args, "use_rollout_logprobs", False) else rollout_data.get("log_probs")
@@ -489,7 +501,14 @@ def compute_advantages_and_returns(args, rollout_data, dp_group):
     else:
         raise NotImplementedError(f"advantage_estimator {args.advantage_estimator} is not supported.")
 
-    # todo: opd not yet supported
+    rollout_data["rl_advantage_abs_mean"] = _masked_abs_mean(advantages, loss_masks)
+
+    if args.use_opd:
+        apply_opd_to_advantages(args, rollout_data, advantages, log_probs)
+        rollout_data["opd_advantage_abs_mean"] = _masked_abs_mean(
+            [-args.opd_kl_coef * value for value in rollout_data["opd_reverse_kl"]],
+            loss_masks,
+        )
 
     if args.normalize_advantages:
         all_adv = torch.cat(advantages)
@@ -597,6 +616,8 @@ def policy_loss_function(args, logits, batch, tp_group, *, vocab_parallel):
     # freshly computed log_probs detached, so the first/only update has ratio 1.
     use_rollout_logprobs = getattr(args, "use_rollout_logprobs", False)
     old_list = batch.get("rollout_log_probs") if use_rollout_logprobs else batch.get("log_probs")
+    if args.use_opd and old_list is None:
+        raise ValueError("OPD requires the fixed student log-probs used to compute advantages")
     if not use_rollout_logprobs and not old_list:
         old_list = [t.detach() for t in lp["log_probs"]]
     old = torch.cat(old_list).to(new.device)
@@ -703,7 +724,7 @@ def policy_loss_function(args, logits, batch, tp_group, *, vocab_parallel):
     if tis_extra_metrics:
         metrics.update(tis_extra_metrics)
 
-    # todo: opsm_clipfrac / opd_reverse_kl metrics not yet supported
+    # opd_reverse_kl is reported with the full-response rollout statistics.
 
     return loss, metrics
 
