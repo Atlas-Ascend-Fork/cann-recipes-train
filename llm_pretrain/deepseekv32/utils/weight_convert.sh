@@ -13,24 +13,44 @@ OUTPUT_HF_PATH=""
 QUANT_MODE=""
 
 
+usage() {
+    echo "Usage: $0 --input_fp8_hf_path <input_path> --output_hf_path <output_path> --quant_mode <mode>"
+    echo "Supported Quant Mode: bfloat16, w8a8c16, w8a8c8, w4a8c8"
+}
+
+require_option_value() {
+    local opt="$1"
+    if [[ $# -lt 2 ]] || [[ -z "${2:-}" ]] || [[ "$2" == -* ]]; then
+        echo "Error: Option $opt requires a non-empty value" >&2
+        usage >&2
+        exit 1
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case $1 in
         --input_fp8_hf_path)
+            require_option_value "$@"
             INPUT_FP8_HF_PATH="$2"
             shift 2
             ;;
         --output_hf_path)
+            require_option_value "$@"
             OUTPUT_HF_PATH="$2"
             shift 2
             ;;
         --quant_mode)
+            require_option_value "$@"
             QUANT_MODE="$2"
             shift 2
             ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
         *)
-            echo "Unknown Parameters: $1"
-            echo "Usage: $0 --input_fp8_hf_path <input_path> --output_hf_path <output_path> --quant_mode <mode>"
-            echo "Supported Quant Mode: bfloat16, w8a8c16, w8a8c8, w4a8c8"
+            echo "Unknown Parameters: $1" >&2
+            usage >&2
             exit 1
             ;;
     esac
@@ -38,8 +58,7 @@ done
 
 
 if [[ -z "$INPUT_FP8_HF_PATH" ]] || [[ -z "$OUTPUT_HF_PATH" ]] || [[ -z "$QUANT_MODE" ]]; then
-    echo "Usage: $0 --input_fp8_hf_path <input_path> --output_hf_path <output_path> --quant_mode <mode>"
-    echo "Supported Quant Mode: bfloat16, w8a8c16, w8a8c8, w4a8c8"
+    usage >&2
     exit 1
 fi
 
