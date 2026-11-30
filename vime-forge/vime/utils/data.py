@@ -288,9 +288,9 @@ class Dataset:
         if self.epoch_id == new_epoch_id:
             return
 
-        generator = random.Random(self.seed + new_epoch_id)
+        random.seed(self.seed + new_epoch_id)
         permutation = list(range(len(self.samples)))
-        generator.shuffle(permutation)
+        random.shuffle(permutation)
         self.samples = [self.origin_samples[i] for i in permutation]
         self.epoch_id = new_epoch_id
 
