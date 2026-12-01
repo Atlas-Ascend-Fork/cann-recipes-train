@@ -77,6 +77,7 @@ cann-recipes-train 为热门大模型和多模态模型提供**可复现、可�
 | 🚀 关注大规模训练性能 | [预训练 / 续训练样例](#预训练--续训练) 与 [优化特性文档](#optimization-docs) | 按需 |
 | 🤖 探索 Agent 训练 | [Agent / Code RL 样例](#agent--code-rl) | 按需 |
 | 🤝 贡献代码 | [贡献指南](CONTRIBUTION.md) | 15 min |
+| 📦 查看版本状态 | [版本发布与分支状态](docs/releases/README.md) | 按需 |
 
 ### 为什么使用 cann-recipes-train
 

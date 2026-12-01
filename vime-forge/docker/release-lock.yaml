@@ -1,0 +1,54 @@
+schema: 1
+release:
+  name: cann-recipes-train
+  version: 0.1.0
+
+components:
+  vllm:
+    repo: https://github.com/vllm-project/vllm.git
+    ref: releases/v0.23.0
+    commit: 0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665
+  vllm_ascend:
+    repo: https://github.com/vllm-project/vllm-ascend.git
+    ref: rfc/vllm_cann
+    commit: 30b90f4261c57b2389820a1ef7ab02c16e02122e
+  vllm_router:
+    repo: https://github.com/vllm-project/router.git
+    ref: refs/tags/v0.1.15
+    commit: 1fbcde7443d75b36befb61bc081f64c2a1f13a4b
+  torchtitan:
+    repo: https://github.com/pytorch/torchtitan.git
+    ref: refs/tags/v0.3.0
+  torchtitan_npu:
+    repo: https://gitcode.com/cann/torchtitan-npu.git
+    commit: 37a9d34b9752366c2245a988ef603bce8b8753a8
+  sgl_kernel_npu:
+    repo: https://github.com/sgl-project/sgl-kernel-npu.git
+    ref: refs/tags/2026.6.0
+  cann: 9.3.0
+  torch:
+    train: '2.14+cpu'
+    rollout: '2.12+cpu'
+  torch_npu:
+    train: '2.14'
+    rollout: '2.12'
+  python: '3.12'
+
+environment:
+  image: ascend_rl_cann9.3.0_dsv4_aarch_950_image:release_v0.1.0
+  image_id: sha256:f874d3b2beda7b80214eb090ea63c47221addf4584cd582b1568c433761de370
+  architecture: aarch64
+
+patches:
+  npu_directory: vime-forge/docker/npu_patch/<version>
+  files:
+    - path: vllm.patch
+    - path: vllm-ascend.patch
+    - path: vllm-router.patch
+    - path: torchtitan-npu.patch
+
+validation:
+  patch_check: passed
+  import_smoke: passed
+  train_smoke: passed
+  checkpoint_restore: passed

@@ -1,0 +1,782 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index c782cc326bc1acdfa326b3d4c035a926705c2f44..2f2d55bf9f5c91d9c842de6e80f6338da7b49875 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -7,7 +7,7 @@ requires = [
+     "setuptools>=77.0.3,<81.0.0",
+     "setuptools-scm>=8.0",
+     "setuptools-rust>=1.9.0",
+-    "torch == 2.11.0",
++    "torch==2.12.0+cpu",
+     "wheel",
+     "jinja2",
+ ]
+diff --git a/requirements/common.txt b/requirements/common.txt
+index e8b60a8b8f27b67ae4d271b20aa888307a692b26..1ae3818535be1e5e8fb2ea2254e4e66b00e36a22 100644
+--- a/requirements/common.txt
++++ b/requirements/common.txt
+@@ -33,7 +33,7 @@ pyzmq >= 25.0.0
+ msgspec
+ gguf >= 0.17.0
+ mistral_common[image] >= 1.11.3
+-opencv-python-headless >= 4.13.0    # required for video IO
++opencv-python-headless >= 4.11.0,<4.13.0    # 4.13 requires NumPy 2; Vime pins NumPy 1.26.4
+ pyyaml
+ six>=1.16.0; python_version > '3.11' # transitive dependency of pandas that needs to be the latest version for python 3.12
+ setuptools>=77.0.3,<81.0.0; python_version > '3.11' # Setuptools is used by triton, we need to ensure a modern version is installed for 3.12+ so that it does not try to import distutils, which was removed in 3.12
+diff --git a/requirements/cpu.txt b/requirements/cpu.txt
+index 5ec338af7362e093b8b029eacc83bae7ee4a1ebb..1c3a1cb6f57affa8b1ad8ae13c4862fa646a9b19 100644
+--- a/requirements/cpu.txt
++++ b/requirements/cpu.txt
+@@ -7,8 +7,8 @@ setuptools==77.0.3 # this version can reuse CMake build dir
+ numba == 0.65.0; platform_machine != "s390x" # Required for N-gram speculative decoding
+ 
+ # Dependencies for CPUs
+-torch==2.11.0+cpu; platform_machine == "x86_64" or platform_machine == "s390x" or platform_machine == "aarch64"
+-torch==2.11.0; platform_system == "Darwin" or platform_machine == "ppc64le" or platform_machine == "riscv64"
++torch==2.12.0+cpu; platform_machine == "x86_64" or platform_machine == "s390x" or platform_machine == "aarch64"
++torch==2.12.0; platform_system == "Darwin" or platform_machine == "ppc64le" or platform_machine == "riscv64"
+ 
+ # required for the image processor of minicpm-o-2_6, this must be updated alongside torch
+ torchaudio; platform_machine != "s390x" and platform_machine != "riscv64"
+diff --git a/tests/model_executor/layers/test_attention_quant_scales.py b/tests/model_executor/layers/test_attention_quant_scales.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc24c34df95ab8b64b1efad1ad7608dbcfd85059
+--- /dev/null
++++ b/tests/model_executor/layers/test_attention_quant_scales.py
+@@ -0,0 +1,23 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++import torch
++
++from vllm.model_executor.layers.attention.attention import (
++    set_default_quant_scales,
++)
++
++
++def test_reset_default_quant_scales_preserves_range_tensor_addresses():
++    layer = torch.nn.Module()
++    set_default_quant_scales(layer, register_buffer=True)
++    range_tensors = {
++        name: getattr(layer, name) for name in ("q_range", "k_range", "v_range")
++    }
++
++    set_default_quant_scales(layer, register_buffer=False)
++
++    for name, original_tensor in range_tensors.items():
++        current_tensor = getattr(layer, name)
++        assert current_tensor is original_tensor
++        assert current_tensor.data_ptr() == original_tensor.data_ptr()
+diff --git a/tests/model_executor/model_loader/test_reload.py b/tests/model_executor/model_loader/test_reload.py
+index 0a290a00a83bd27eb8005fb6a42fe5a96a2adc36..a7aff05163d925360238ea73c86f14ff5d728142 100644
+--- a/tests/model_executor/model_loader/test_reload.py
++++ b/tests/model_executor/model_loader/test_reload.py
+@@ -11,6 +11,8 @@ from torch.nn.parameter import UninitializedParameter
+ import vllm.model_executor.model_loader.reload.meta as reload_meta
+ from vllm.model_executor.layers.linear import QKVParallelLinear
+ from vllm.model_executor.model_loader.reload.layerwise import (
++    _normalize_loaded_weight_dtype,
++    _validate_kernel_tensor_compatibility,
+     finalize_layerwise_reload,
+     initialize_layerwise_reload,
+     record_metadata_for_reloading,
+@@ -76,6 +78,48 @@ class _AliasedBufferWithUninitializedChildLayer(_AliasedBufferLayer):
+         )
+ 
+ 
++def test_reload_safely_converts_integral_float_to_integer():
++    source = torch.tensor([[0.0, 1.0], [7.0, 3.0]], dtype=torch.float32)
++    result = _normalize_loaded_weight_dtype(source, torch.int32, "router_map")
++
++    assert result.dtype == torch.int32
++    assert torch.equal(result, source.to(torch.int32))
++
++
++@pytest.mark.parametrize(
++    "source",
++    [
++        torch.tensor([0.5], dtype=torch.float32),
++        torch.tensor([torch.nan], dtype=torch.float32),
++        torch.tensor([torch.inf], dtype=torch.float32),
++        torch.tensor([256], dtype=torch.int16),
++    ],
++)
++def test_reload_rejects_unsafe_integer_conversion(source):
++    with pytest.raises(ValueError):
++        _normalize_loaded_weight_dtype(source, torch.uint8, "integer_weight")
++
++
++def test_reload_preserves_float_input_for_quantization_loader():
++    source = torch.ones(2, dtype=torch.float32)
++    result = _normalize_loaded_weight_dtype(source, torch.float8_e4m3fn, "weight")
++
++    assert result is source
++
++
++def test_kernel_restore_rejects_dtype_or_shape_changes():
++    kernel = torch.empty(2, dtype=torch.int32)
++
++    with pytest.raises(TypeError, match="processed dtype"):
++        _validate_kernel_tensor_compatibility(
++            torch.empty(2, dtype=torch.float32), kernel, "router_map"
++        )
++    with pytest.raises(ValueError, match="processed shape"):
++        _validate_kernel_tensor_compatibility(
++            torch.empty(3, dtype=torch.int32), kernel, "router_map"
++        )
++
++
+ def test_move_metatensors():
+     tensor = torch.empty((1, 2, 3))
+     meta_tensor = to_meta_tensor(tensor)
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index fee1d203502546e018378023ad5d836f6e782e22..fb01276ffbeea3f44a32909102b53989bcfd64e1 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -871,18 +871,26 @@ class VllmConfig:
+                     "pipeline parallelism (PP > 1)."
+                 )
+ 
+-            # Incompatible with any KV connector — covers both PD disaggregation
+-            # (kv_producer/kv_consumer: routing captured on P can't reach D) and
+-            # single-instance KV offload/sharing (kv_both: slot_mapping semantics
+-            # change when KV blocks live outside local GPU memory, breaking the
+-            # slot-indexed routed_experts buffer).
++            # PD producer/consumer responses can return routing independently
++            # for the router to merge. KV sharing/offload still changes local
++            # slot ownership without preserving the corresponding routing.
+             if (
+-                self.kv_transfer_config is not None
+-                and self.kv_transfer_config.is_kv_transfer_instance
++                self.cache_config.kv_offloading_size is not None
++                or (
++                    self.kv_transfer_config is not None
++                    and self.kv_transfer_config.kv_connector is not None
++                    and self.kv_transfer_config.kv_role == "kv_both"
++                )
+             ):
+                 raise ValueError(
+-                    "--enable-return-routed-experts is incompatible with KV "
+-                    "connectors (PD disaggregation, KV cache offload)."
++                    "--enable-return-routed-experts is incompatible with "
++                    "kv_role='kv_both' KV sharing/offload."
++                )
++
++            if self.speculative_config is not None:
++                raise ValueError(
++                    "--enable-return-routed-experts is incompatible with "
++                    "speculative decoding."
+                 )
+ 
+         if self.lora_config is not None:
+diff --git a/vllm/entrypoints/serve/disagg/serving.py b/vllm/entrypoints/serve/disagg/serving.py
+index 72aeb843773943f0a187ff3dd8f8700f652c8c7d..2747676a32aaa9985ad65a5db39114a2ecd64fc0 100644
+--- a/vllm/entrypoints/serve/disagg/serving.py
++++ b/vllm/entrypoints/serve/disagg/serving.py
+@@ -127,6 +127,10 @@ class ServingTokens(OpenAIServing):
+             raw_request.state.request_metadata = request_metadata
+ 
+         sampling_params = request.sampling_params
++        if request.kv_transfer_params is not None:
++            extra_args = dict(sampling_params.extra_args or {})
++            extra_args["kv_transfer_params"] = request.kv_transfer_params
++            sampling_params.extra_args = extra_args
+         max_num_seqs = self.engine_client.vllm_config.scheduler_config.max_num_seqs
+         if sampling_params.n > max_num_seqs:
+             return self.create_error_response(
+diff --git a/vllm/model_executor/layers/attention/attention.py b/vllm/model_executor/layers/attention/attention.py
+index 2e17a55ce7c460ecac786bce6b596e93a53750af..38d2da39e17adcd6f3cbedabdc6c605a700506d0 100644
+--- a/vllm/model_executor/layers/attention/attention.py
++++ b/vllm/model_executor/layers/attention/attention.py
+@@ -112,10 +112,19 @@ def set_default_quant_scales(layer: nn.Module, register_buffer: bool = False) ->
+     layer._v_scale_float = 1.0
+     layer._prob_scale_float = 1.0
+ 
+-    # Initialize q/k/v range constants used by calc_kv_scales
+-    layer.q_range = torch.tensor(envs.Q_SCALE_CONSTANT, dtype=torch.float32)
+-    layer.k_range = torch.tensor(envs.K_SCALE_CONSTANT, dtype=torch.float32)
+-    layer.v_range = torch.tensor(envs.V_SCALE_CONSTANT, dtype=torch.float32)
++    # Initialize q/k/v range constants used by calc_kv_scales. Preserve the
++    # tensors across weight reloads because captured graphs retain their
++    # storage addresses.
++    for name, value in (
++        ("q_range", envs.Q_SCALE_CONSTANT),
++        ("k_range", envs.K_SCALE_CONSTANT),
++        ("v_range", envs.V_SCALE_CONSTANT),
++    ):
++        range_tensor = getattr(layer, name, None)
++        if range_tensor is None:
++            setattr(layer, name, torch.tensor(value, dtype=torch.float32))
++        else:
++            range_tensor.fill_(value)
+ 
+ 
+ def _init_kv_cache_quant(
+diff --git a/vllm/model_executor/layers/fused_moe/routed_experts_capturer.py b/vllm/model_executor/layers/fused_moe/routed_experts_capturer.py
+index 115f43a58bfda9822345c2f67c75bce363d8ab78..4cd01cc743aa7a722e21a23ef6657960af765278 100644
+--- a/vllm/model_executor/layers/fused_moe/routed_experts_capturer.py
++++ b/vllm/model_executor/layers/fused_moe/routed_experts_capturer.py
+@@ -14,7 +14,7 @@ from vllm.config import VllmConfig
+ from vllm.distributed.parallel_state import get_tp_group
+ from vllm.forward_context import get_forward_context
+ from vllm.platforms import current_platform
+-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig
++from vllm.v1.kv_cache_interface import KVCacheConfig, is_full_attention_spec
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -259,7 +259,7 @@ class RoutedExpertsManager:
+         self.attn_gid = next(
+             gid
+             for gid, g in enumerate(kv_cache_config.kv_cache_groups)
+-            if isinstance(g.kv_cache_spec, FullAttentionSpec)
++            if is_full_attention_spec(g.kv_cache_spec)
+         )
+         attn_group = kv_cache_config.kv_cache_groups[self.attn_gid]
+         self.block_size = attn_group.kv_cache_spec.block_size
+diff --git a/vllm/model_executor/model_loader/reload/layerwise.py b/vllm/model_executor/model_loader/reload/layerwise.py
+index 6cf1c19cba432864a1539c140612c83612eff8de..1abc62410b5a3e32754671904ac3dc5d5cc47f15 100644
+--- a/vllm/model_executor/model_loader/reload/layerwise.py
++++ b/vllm/model_executor/model_loader/reload/layerwise.py
+@@ -172,6 +172,15 @@ def make_online_process_loader(layer: torch.nn.Module, param_name: str) -> Calla
+         bound_args = loader_signature.bind(*args, **kwargs)
+         bound_args.apply_defaults()
+ 
++        loaded_weight = bound_args.arguments.get("loaded_weight")
++        if isinstance(loaded_weight, torch.Tensor):
++            expected_param = getattr(layer, param_name)
++            bound_args.arguments["loaded_weight"] = _normalize_loaded_weight_dtype(
++                loaded_weight,
++                expected_param.dtype,
++                f"{layer.__class__.__name__}.{param_name}",
++            )
++
+         # Buffer loaded weights, track loading progress
+         info.loaded_weights.append((param_name, bound_args))
+         num_loaded, ret = get_numel_loaded(original_loader, bound_args)
+@@ -214,6 +223,58 @@ def make_online_process_loader(layer: torch.nn.Module, param_name: str) -> Calla
+     return online_process_loader
+ 
+ 
++def _normalize_loaded_weight_dtype(
++    loaded_weight: torch.Tensor,
++    expected_dtype: torch.dtype,
++    tensor_name: str,
++) -> torch.Tensor:
++    """Safely normalize checkpoint tensors whose target is non-floating point.
++
++    Floating-point targets are left to their original weight loaders because
++    quantization loaders may intentionally accept a different floating dtype.
++    Integer and bool targets must preserve their numeric values during reload;
++    silently reinterpreting floating-point storage as integers can otherwise
++    produce valid-looking tensors with corrupted values.
++    """
++    if loaded_weight.dtype == expected_dtype or expected_dtype.is_floating_point:
++        return loaded_weight
++
++    if loaded_weight.is_complex():
++        raise TypeError(
++            f"Cannot reload {tensor_name}: complex source dtype "
++            f"{loaded_weight.dtype} is incompatible with {expected_dtype}"
++        )
++
++    if loaded_weight.is_floating_point():
++        if not bool(torch.isfinite(loaded_weight).all().item()):
++            raise ValueError(
++                f"Cannot reload {tensor_name}: non-finite values cannot be "
++                f"converted from {loaded_weight.dtype} to {expected_dtype}"
++            )
++        if not bool((loaded_weight == torch.trunc(loaded_weight)).all().item()):
++            raise ValueError(
++                f"Cannot reload {tensor_name}: non-integral values cannot be "
++                f"converted from {loaded_weight.dtype} to {expected_dtype}"
++            )
++
++    if loaded_weight.numel() > 0:
++        min_value = loaded_weight.min().item()
++        max_value = loaded_weight.max().item()
++        if expected_dtype == torch.bool:
++            lower, upper = 0, 1
++        else:
++            dtype_info = torch.iinfo(expected_dtype)
++            lower, upper = dtype_info.min, dtype_info.max
++        if min_value < lower or max_value > upper:
++            raise ValueError(
++                f"Cannot reload {tensor_name}: value range [{min_value}, "
++                f"{max_value}] does not fit {expected_dtype} range "
++                f"[{lower}, {upper}]"
++            )
++
++    return loaded_weight.to(dtype=expected_dtype)
++
++
+ def finalize_layerwise_processing(model: torch.nn.Module, model_config: ModelConfig):
+     """
+     Apply processing to any layers which were not layerwise processed during loading.
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+index b2e9dd8b17193c5c8182d35fb3895eba8b4288b4..b23b7860cdc4a32751263c6fe7049f74d36fff84 100644
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -240,6 +240,20 @@ class SchedulerOutput:
+     # preventing stale NaN/data from corrupting attention or SSM computation.
+     new_block_ids_to_zero: list[int] | None = None
+ 
++    # req_id -> first token position scheduled for the request in this step
++    # (recorded before num_computed_tokens is advanced). Ground truth for the
++    # exact token range this step's forward processed; consumed by
++    # update_from_output for routed-experts bookkeeping, where deriving the
++    # range from num_computed_tokens is unreliable under async scheduling
++    # (the next step's placeholder advance is already counted there).
++    scheduled_token_start: dict[str, int] | None = None
++
++    # req_id -> KV block IDs owned by this exact scheduled forward. This
++    # must travel with SchedulerOutput because async scheduling can enqueue
++    # another forward for the same request before the previous output is
++    # consumed.
++    routed_experts_block_ids: dict[str, list[int]] | None = None
++
+     @classmethod
+     def make_empty(cls) -> "SchedulerOutput":
+         return cls(
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 889232c3e4d2175601a6f178be7b55d64eef14f9..ac2cad826feffdd91f876ba8e1dd82ff49bd62fa 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -7,6 +7,8 @@ from collections.abc import Iterable
+ from dataclasses import replace
+ from typing import Any
+ 
++import numpy as np
++
+ from vllm.compilation.cuda_graph import CUDAGraphStat
+ from vllm.config import VllmConfig
+ from vllm.distributed.ec_transfer.ec_connector.base import (
+@@ -58,6 +60,7 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+ from vllm.v1.spec_decode.metrics import SpecDecodingStats
+ from vllm.v1.structured_output import StructuredOutputManager
+ from vllm.v1.utils import record_function_or_nullcontext
++from vllm.platforms import current_platform
+ 
+ logger = init_logger(__name__)
+ 
+@@ -275,15 +278,16 @@ class Scheduler(SchedulerInterface):
+                 "(dcp_world_size > 1 or pcp_world_size > 1)"
+             )
+ 
+-            self.routed_experts_mgr = RoutedExpertsManager(
++            mgr_cls = RoutedExpertsManager
++            if current_platform.device_name == "npu":
++                from vllm_ascend.patch.worker.patch_routed_experts_capture import (
++                    AscendRoutedExpertsManager,
++                )
++                mgr_cls = AscendRoutedExpertsManager
++            self.routed_experts_mgr = mgr_cls(
+                 vllm_config=vllm_config,
+                 kv_cache_config=kv_cache_config,
+             )
+-            # Block-ID snapshot taken at schedule time (before forward),
+-            # so update_from_output can read slot data even if a later
+-            # schedule() frees the blocks (async scheduling race).
+-            self._re_block_ids: dict[str, list[int]] = {}
+-
+         self._pause_state: PauseState = PauseState.UNPAUSED
+ 
+         # In-flight requests still prefilling (prefill chunks + in-progress
+@@ -1007,6 +1011,13 @@ class Scheduler(SchedulerInterface):
+         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+         for req_id, num_scheduled_token in num_scheduled_tokens.items():
+             request = self.requests[req_id]
++            # Record the first scheduled token position BEFORE advancing
++            # num_computed_tokens. Under async scheduling, update_from_output
++            # runs after the NEXT step has already advanced the counter, so
++            # this is the only reliable record of this step's token range.
++            if scheduler_output.scheduled_token_start is None:
++                scheduler_output.scheduled_token_start = {}
++            scheduler_output.scheduled_token_start[req_id] = request.num_computed_tokens
+             request.num_computed_tokens += num_scheduled_token
+             request.is_prefill_chunk = request.num_computed_tokens < (
+                 request.num_tokens + request.num_output_placeholders
+@@ -1018,27 +1029,54 @@ class Scheduler(SchedulerInterface):
+             if not request.is_prefill_chunk:
+                 self._inflight_prefills.discard(request)
+ 
+-        # Snapshot block IDs for routed experts before forward starts.
+-        # A concurrent schedule() may preempt requests and free blocks
+-        # before update_from_output runs; the snapshot survives that.
+-        # Use update() to preserve entries from the previous step that
+-        # have not yet been consumed by update_from_output (async
+-        # scheduling may call _update_after_schedule again before the
+-        # prior update_from_output runs).
++        # Snapshot block IDs for this exact scheduled forward. The snapshot
++        # must be stored on SchedulerOutput, not in one mutable req_id map:
++        # async scheduling may enqueue another forward for the same request
++        # before this forward's output is consumed.
+         if self.enable_return_routed_experts:
+             gid = self.routed_experts_mgr.attn_gid
+-            self._re_block_ids.update(
+-                {
+-                    rid: self.kv_cache_manager.get_blocks(rid).get_block_ids()[gid]
+-                    for rid in num_scheduled_tokens
+-                }
+-            )
++            scheduler_output.routed_experts_block_ids = {
++                rid: self.kv_cache_manager.get_blocks(rid).get_block_ids()[gid].copy()
++                for rid in num_scheduled_tokens
++            }
+ 
+         # Clear the finished request IDs.
+         # NOTE: We shouldn't do self.finished_req_ids.clear() here because
+         # it will also affect the scheduler output.
+         self.finished_req_ids = set()
+ 
++    def _get_routed_experts_prompt_start(
++        self, request: Request, scheduler_output: SchedulerOutput
++    ) -> int:
++        """Return the first routing row for the request's initial output.
++
++        User offsets refer to the original prompt, even if P drops its last token.
++        D skips tokens before this forward's scheduled start; the router removes
++        any overlap between P and D.
++        """
++        sampling_params = request.sampling_params
++        assert sampling_params is not None
++        prompt_start = sampling_params.routed_experts_prompt_start
++        prompt_limit = request.num_prompt_tokens
++
++        kv_transfer_config = self.vllm_config.kv_transfer_config
++        kv_role = kv_transfer_config.kv_role if kv_transfer_config else None
++        if kv_role == "kv_consumer":
++            # Transferred KV has no routing rows. Start at the later of the
++            # user's offset and this D forward's first computed token.
++            assert scheduler_output.scheduled_token_start is not None
++            scheduled_start = scheduler_output.scheduled_token_start[request.request_id]
++            prompt_start = max(prompt_start, scheduled_start)
++        elif kv_role == "kv_producer" and (request.kv_transfer_params or {}).get(
++            "_p_side_truncated"
++        ):
++            # PD prefill dropped its final prompt token; validate user offsets
++            # against the original prompt length.
++            prompt_limit += 1
++
++        assert 0 <= prompt_start <= prompt_limit
++        return prompt_start
++
+     def _update_request_as_session(
+         self, session: Request, update: StreamingUpdate
+     ) -> None:
+@@ -1364,16 +1402,16 @@ class Scheduler(SchedulerInterface):
+                 num_scheduled_tokens,
+             )
+ 
+-        # Persist per-step routed experts into the scheduler-side slot
+-        # buffer (CPU->CPU fancy-index assign; ~few MB per step).
+-        # MUST precede the per-request routing reads below: stopped
+-        # requests may terminate on tokens generated in this very step,
+-        # whose routing was just D2H'd into model_runner_output.
++        # Routing rows are persisted below per request. The request-relative
++        # range is required to separate complete compressed KV blocks from
++        # their transient tail.
+         routing_data = None
+         routing_offsets: dict[str, int] = {}
++        is_npu = current_platform.device_name == "npu"
+         if model_runner_output.routed_experts is not None:
+             re = model_runner_output.routed_experts
+-            self.routed_experts_mgr.store_batch(re.routing_data, re.slot_mapping)
++            if not is_npu:
++                self.routed_experts_mgr.store_batch(re.routing_data, re.slot_mapping)
+             routing_data = re.routing_data.astype(
+                 self.routed_experts_mgr.routed_experts_by_slot.dtype,
+                 copy=False,
+@@ -1406,6 +1444,36 @@ class Scheduler(SchedulerInterface):
+                 # In this case, we use is_finished() to check.
+                 continue
+ 
++            # The schedule update has already advanced num_computed_tokens.
++            # Preserve the absolute range that this forward just processed
++            # before speculative-token correction or request finalization.
++            if is_npu and routing_data is not None:
++                req_offset = routing_offsets[req_id]
++                # num_computed_tokens is unreliable here under async
++                # scheduling: the next step's placeholder advance is already
++                # included, making (num_computed - num_scheduled) off by one
++                # and corrupting routed-experts bookkeeping whenever a
++                # prefill crosses a routed_token_block_size boundary (zero
++                # row at the boundary + one-row shift in the pending tail).
++                # Use the start position recorded at schedule time instead.
++                block_ids = (scheduler_output.routed_experts_block_ids or {}).get(
++                    req_id, []
++                )
++                _sched_start = (scheduler_output.scheduled_token_start or {}).get(
++                    req_id
++                )
++                token_start = (
++                    _sched_start
++                    if _sched_start is not None
++                    else request.num_computed_tokens - num_tokens_scheduled
++                )
++                self.routed_experts_mgr.update_pending(
++                    req_id,
++                    token_start,
++                    routing_data[req_offset : req_offset + num_tokens_scheduled],
++                    block_ids=block_ids,
++                )
++
+             req_index = model_runner_output.req_id_to_index[req_id]
+             generated_token_ids = (
+                 sampled_token_ids[req_index] if sampled_token_ids else []
+@@ -1484,27 +1552,64 @@ class Scheduler(SchedulerInterface):
+             ):
+                 req_offset = routing_offsets[req_id]
+                 end = req_offset + num_tokens_scheduled
+-                block_ids = self._re_block_ids.pop(req_id, [])
++                block_ids = (scheduler_output.routed_experts_block_ids or {}).get(
++                    req_id, []
++                )
+                 if num_output_tokens_before == 0:
+                     # Prefill completed: read full prompt routing from
+                     # slot buffer using the block-ID snapshot taken at
+                     # schedule time (immune to async preemption).
+-                    if (
+-                        request.sampling_params is not None
+-                        and request.sampling_params.routed_experts_prompt_start
+-                        is not None
+-                    ):
+-                        prompt_start = (
+-                            request.sampling_params.routed_experts_prompt_start
++                    prompt_start = self._get_routed_experts_prompt_start(
++                        request, scheduler_output
++                    )
++                    if is_npu:
++                        pending = self.routed_experts_mgr.take_pending(req_id)
++                        persistent_tokens = (
++                            pending[0] if pending is not None else request.num_prompt_tokens
++                        )
++                        routed_experts = self.routed_experts_mgr.get(
++                            block_ids,
++                            persistent_tokens,
++                            token_start=prompt_start,
+                         )
+-                        assert prompt_start < request.num_prompt_tokens
++                        if pending is not None:
++                            pending_start, pending_data = pending
++                            tail_start = max(
++                                pending_start,
++                                prompt_start + routed_experts.shape[0],
++                            )
++                            tail_end = min(
++                                request.num_prompt_tokens,
++                                pending_start + pending_data.shape[0],
++                            )
++                            if tail_start < tail_end:
++                                routed_experts = np.concatenate(
++                                    (
++                                        routed_experts,
++                                        pending_data[
++                                            tail_start - pending_start : tail_end - pending_start
++                                        ],
++                                    ),
++                                    axis=0,
++                                )
++                        # Fail fast with positions if any prompt row read back as
++                        # all-zero: slots are zero-initialized, so zero rows mean
++                        # routing data was never persisted for those tokens.
++                        _zero_mask = np.all(routed_experts == 0, axis=(1, 2))
++                        if _zero_mask.any():
++                            raise RuntimeError(
++                                "routed-experts zero rows after slot read: "
++                                f"req={req_id}, count={int(_zero_mask.sum())}, "
++                                f"positions={np.nonzero(_zero_mask)[0][:10].tolist()}, "
++                                f"persistent_tokens={persistent_tokens}, "
++                                f"prompt_tokens={request.num_prompt_tokens}"
++                            )
+                     else:
+-                        prompt_start = 0
+-                    routed_experts = self.routed_experts_mgr.get(
+-                        block_ids,
+-                        request.num_prompt_tokens,
+-                        token_start=prompt_start,
+-                    )
++                        routed_experts = self.routed_experts_mgr.get(
++                            block_ids,
++                            request.num_prompt_tokens,
++                            token_start=prompt_start,
++                        )
+                 else:
+                     if scheduled_spec_token_ids:
+                         # Spec decode: accepted tokens at the START of
+@@ -1894,6 +1999,8 @@ class Scheduler(SchedulerInterface):
+         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
+         self.encoder_cache_manager.free(request)
+         request_id = request.request_id
++        if self.enable_return_routed_experts and hasattr(self.routed_experts_mgr, 'discard_pending'):
++            self.routed_experts_mgr.discard_pending(request_id)
+         self.finished_req_ids.add(request_id)
+         if self.finished_req_ids_dict is not None:
+             self.finished_req_ids_dict[request.client_index].add(request_id)
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index 08c814ab34e007ae9e22d184cff2b92772aa9289..b499dae326cefccd2b770dbccbe31f085da12931 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -775,8 +775,10 @@ class EngineCore:
+         if tags is None or tags:
+             self.model_executor.wake_up(tags)
+ 
+-        # Resume scheduling (applies to all levels)
+-        self.resume_scheduler()
++        # Partial wakes intentionally keep the remaining allocations asleep.
++        # Resume scheduling only once all executor memory is resident again.
++        if not self.model_executor.is_sleeping:
++            self.resume_scheduler()
+ 
+     def is_sleeping(self) -> bool:
+         """Check if engine is sleeping at any level."""
+@@ -1893,10 +1895,12 @@ class DPEngineCoreProc(EngineCoreProc):
+                     # All engines are idle.
+                     continue
+ 
+-                # We are in a running state and so must execute a dummy pass
+-                # if the model didn't execute any ready requests.
+-                with self.log_iteration_details(None):
+-                    self.execute_dummy_batch()
++                # A partial wake can re-enter this loop while KV/workspace
++                # allocations are still asleep. Do not run a forward until
++                # all executor memory is resident again.
++                if not self.is_sleeping():
++                    with self.log_iteration_details(None):
++                        self.execute_dummy_batch()
+ 
+             # 3) All-reduce operation to determine global unfinished reqs.
+             self.engines_running = self._has_global_unfinished_reqs(
+diff --git a/vllm/v1/kv_cache_interface.py b/vllm/v1/kv_cache_interface.py
+index 2f8048c79663af2a175338e50d96747c46f06488..722c584395ee9ba97fec1f49387aa30aa205a3bf 100644
+--- a/vllm/v1/kv_cache_interface.py
++++ b/vllm/v1/kv_cache_interface.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ 
+ import copy
+ from collections import Counter
++from collections.abc import Collection
+ from dataclasses import dataclass, fields, replace
+ from enum import Enum, IntEnum
+ from math import prod
+@@ -782,6 +783,20 @@ class UniformTypeKVCacheSpecs(KVCacheSpec):
+         )
+ 
+ 
++def iter_layer_specs(kv_cache_spec: KVCacheSpec) -> Collection[KVCacheSpec]:
++    """Return the per-layer specs represented by a KV cache group spec."""
++    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
++        return kv_cache_spec.kv_cache_specs.values()
++    return (kv_cache_spec,)
++
++
++def is_full_attention_spec(kv_cache_spec: KVCacheSpec) -> bool:
++    """Whether a spec, including a uniform wrapper, is full attention."""
++    layer_specs = iter_layer_specs(kv_cache_spec)
++    return len(layer_specs) > 0 and all(
++        isinstance(spec, FullAttentionSpec) for spec in layer_specs
++    )
++
+ def get_kv_cache_spec_kind(kv_cache_spec: KVCacheSpec) -> KVCacheSpecKind:
+     if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+         inner_kinds = {
+diff --git a/vllm/v1/sample/thinking_budget_state.py b/vllm/v1/sample/thinking_budget_state.py
+index 8789e6afdc475cbbb2f9ff818ebe805538e643bc..22e6038494d37bbf95a2867886af9cb525566abd 100644
+--- a/vllm/v1/sample/thinking_budget_state.py
++++ b/vllm/v1/sample/thinking_budget_state.py
+@@ -174,6 +174,19 @@ class ThinkingBudgetStateHolder:
+                 return i
+         return -1
+ 
++    @staticmethod
++    def _find_last_sequence_index_from(
++        target_list: list[int], token_ids: list[int], search_start: int
++    ) -> int:
++        """Last occurrence of ``token_ids`` at or after ``search_start``."""
++        if not token_ids:
++            return -1
++        lo = max(0, search_start)
++        for i in range(len(target_list) - len(token_ids), lo - 1, -1):
++            if target_list[i : i + len(token_ids)] == token_ids:
++                return i
++        return -1
++
+     def _init_state_entry(
+         self, prompt_tok_ids: list[int] | None, thinking_token_budget: int
+     ) -> dict[str, Any]:
+@@ -227,6 +240,8 @@ class ThinkingBudgetStateHolder:
+             "force_index": [],
+             "start_thinking": start_thinking,
+             "end_thinking": -1,
++            "start_search_pos": 0,
++            "end_search_pos": 0,
+             "in_spec_mode": False,
+             "bonus_token_forced": False,
+             "continue_thinking": continue_thinking,
+@@ -241,16 +256,27 @@ class ThinkingBudgetStateHolder:
+             state["force_index"] = []
+             return
+ 
++        output_tok_ids = state.get("output_tok_ids", [])
+         if state["start_thinking"] == -1:
+-            start_thinking = self._find_last_sequence_index(
+-                state.get("output_tok_ids", []), self.think_start_token_ids
++            seq_len = len(self.think_start_token_ids)
++            start_thinking = self._find_last_sequence_index_from(
++                output_tok_ids,
++                self.think_start_token_ids,
++                state["start_search_pos"] - (seq_len - 1),
+             )
+             state["start_thinking"] = start_thinking
++            if start_thinking == -1:
++                state["start_search_pos"] = len(output_tok_ids)
+         if state["end_thinking"] == -1:
+-            end_thinking = self._find_last_sequence_index(
+-                state.get("output_tok_ids", []), self.think_end_token_ids
++            seq_len = len(self.think_end_token_ids)
++            end_thinking = self._find_last_sequence_index_from(
++                output_tok_ids,
++                self.think_end_token_ids,
++                state["end_search_pos"] - (seq_len - 1),
+             )
+             state["end_thinking"] = end_thinking
++            if end_thinking == -1:
++                state["end_search_pos"] = len(output_tok_ids)
+ 
+         if state["start_thinking"] == -1:
+             return
+diff --git a/vllm/v1/worker/block_table.py b/vllm/v1/worker/block_table.py
+index 87a2aac9d4ca12d5ad76835848e121776466d7e5..d9c041ba0b89b96ef2b3743351e0da9fdac459fa 100644
+--- a/vllm/v1/worker/block_table.py
++++ b/vllm/v1/worker/block_table.py
+@@ -322,7 +322,7 @@ class MultiGroupBlockTable:
+         return self.block_tables[idx]
+ 
+ 
+-@triton.jit
++@triton.jit(do_not_specialize=["num_tokens", "max_num_tokens"])
+ def _compute_slot_mapping_kernel(
+     num_tokens,
+     max_num_tokens,
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index 801a8574ac791b4d2c43c071d40ac90d0eb70edd..b0f3d70f971809b8522b7169b85e8f2efaffb3ec 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -151,6 +151,7 @@ from vllm.v1.kv_cache_interface import (
+     MambaSpec,
+     SlidingWindowSpec,
+     UniformTypeKVCacheSpecs,
++    is_full_attention_spec,
+ )
+ from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+ from vllm.v1.outputs import (
+@@ -7350,7 +7351,7 @@ class GPUModelRunner(
+         Falls back to 0 only for legacy single-group configs.
+         """
+         for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
+-            if isinstance(group.kv_cache_spec, FullAttentionSpec):
++            if is_full_attention_spec(group.kv_cache_spec):
+                 return gid
+         return 0
+ 

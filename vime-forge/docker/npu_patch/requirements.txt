@@ -10,9 +10,9 @@ anthropic==0.109.1
 antlr4-python3-runtime==4.9.3
 anyio==4.13.0
 apache-tvm-ffi==0.1.12
-arctic_inference==0.1.1
 astor==0.8.1
 attrs==24.2.0
+attn-gym==0.0.16
 bitsandbytes-npu-beta==0.45.3
 black==26.5.1
 blake3==1.0.8
@@ -107,6 +107,7 @@ mistral_common==1.11.3
 ml_dtypes==0.5.4
 model-hosting-container-standards==0.1.15
 moreorless==0.6.0
+mooncake-transfer-engine-npu==0.3.11.post1
 mpmath==1.3.0
 msgpack==1.2.0
 msgspec==0.21.1
@@ -220,6 +221,7 @@ tokenizers==0.22.2
 tomli_w==1.2.0
 tomlkit==0.15.0
 torch==2.12.0+cpu
+torch-checkpointing==0.1.1
 # torch-memory-saver
 torchaudio==2.11.0+cpu
 torchdata==0.11.0

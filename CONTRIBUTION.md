@@ -9,6 +9,13 @@
 
 开发者贡献场景主要包括：反馈BUG、建议特性、改进文档、修复问题、新增样例。
 
+## Release 分支
+
+- `master` 用于新功能、架构调整和不兼容依赖升级；
+- 发布版本从经过验证的 `master` 提交创建 `release/vX.Y.Z` 分支，并同步维护对应的 release note、`release-lock.yaml` 和镜像信息；
+- Release 分支只接收已声明支持场景的回归、阻断性、安全、构建和文档修复。修复通常先合入 `master`，再按需 backport 到对应的 Release 分支；
+- Release 分支和 tag 的状态、支持范围、生命周期及发布前检查，参见[版本发布与分支状态](docs/releases/README.md)。
+
 ## 样例贡献流程
 
 感谢您参与样例建设！为了确保贡献顺畅，建议您遵循 **“RFC讨论 -> 代码开发 -> 提交PR”** 的流程。

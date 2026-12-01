@@ -1,10 +1,10 @@
-# DeepSeek-V4 RL 训练部署
+﻿# DeepSeek-V4 RL 训练部署
 
 ## 概述
 
 DeepSeek团队发布了模型DeepSeek-V4技术报告，本实践基于DeepSeek技术报告在CANN平台上进行rl后训练适配，支持在昇腾`Ascend 950`平台部署。
 
-本文介绍在 **Ascend 950DT 系列、Linux ARM** 环境下，使用 Vime 作为rl流程控制框架后端对接torchtitan和vllm分别作为rl训练及推理侧框架。
+本文介绍在 **Ascend 950DT 系列、Linux** 环境下，使用 Vime 作为rl流程控制框架后端对接torchtitan和vllm分别作为rl训练及推理侧框架。
 
 - 本实践的相关特性可参见 [基于鲲鹏CPU、昇腾950和灵衢协同的Agentic RL训练实践](../../docs/llm_rl/kunpeng_ascend_agentic_rl_infrastructure.md)
 
@@ -14,7 +14,7 @@ DeepSeek团队发布了模型DeepSeek-V4技术报告，本实践基于DeepSeek�
 
 产品型号：**Ascend 950DT 系列**
 
-操作系统：**Linux ARM**（`aarch64`）
+操作系统：**Linux ARM**（`aarch64`）或 **Linux x86_64**（`amd64`）
 
 | 项目 | 要求 |
 |---|---|
@@ -27,22 +27,49 @@ DeepSeek团队发布了模型DeepSeek-V4技术报告，本实践基于DeepSeek�
 
 ```bash
 uname -s       # 预期为 Linux
-uname -m       # 预期为 aarch64
+uname -m       # 预期为 aarch64 或 x86_64
 npu-smi info   # 检查设备、驱动及固件状态
 ```
 
-镜像和依赖包应使用 Linux ARM 对应的构建。驱动、固件及 CANN 的具体版本以待提供的 RL 镜像配套要求为准。显存占用取决于镜像、模型精度、序列长度及并发，本文未提供实测性能数据。
+镜像和依赖包应使用与宿主机一致的 Linux 架构构建。驱动、固件及 CANN 的具体版本应与所选 RL 镜像匹配。显存占用取决于镜像、模型精度、序列长度及并发，本文未提供统一的实测性能数据。
 
 ## 2. 环境搭建
 
 ### 2.1 获取镜像
 
-使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchtitan、torchtitan-npu、vllm、vllm-ascend及所有python依赖 和 CANN 运行环境。从[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_v0.4.tar)
+使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchtitan、torchtitan-npu、vllm、vllm-ascend及所有python依赖 和 CANN 运行环境。从[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_release_v0.1.0.tar)
 下载 docker 镜像，上传到 950 服务器的每个节点，并在每个节点执行：
 
 ```bash
-docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_v0.4.tar
+docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_release_v0.1.0.tar
 ```
+
+### 2.1.2 从 Dockerfile 构建镜像
+
+如果不使用上一节提供的预构建 tar 镜像，也可以从仓库中的 Dockerfile 重新构建环境。
+
+该 Dockerfile 使用 Docker 自动提供的 `TARGETARCH`（旧版 Docker 则回退到 `uname -m`）根据目标架构选择 ARM 或 x86_64 的 CANN 安装包、Torch/Torch-NPU wheel 和 `torch_memory_saver` wheel。
+
+在一台能够访问镜像仓库、代码仓库和软件包地址的 Ascend 950 主机上执行。Dockerfile 不依赖 BuildKit 专用语法，新旧版本 Docker 都可以使用普通 `docker build` 在当前主机架构上构建：
+
+```bash
+cd ${HOME_PATH}/cann-recipes-train
+
+docker build \
+  -f vime-forge/docker/Dockerfile.npu.rl \
+  -t ascend_rl_cann9.3.0_dsv4_aarch_950_image:release_v0.1.0 \
+  .
+```
+
+如果 Docker 版本较低、没有 Buildx，不能使用 `--platform`。请在目标主机上原生构建：ARM 主机生成 ARM 镜像，x86 主机生成 x86 镜像。使用以下命令：
+
+```bash
+docker build -f vime-forge/docker/Dockerfile.npu.rl -t ascend_rl_cann9.3.0_dsv4_aarch_950_image:release_v0.1.0 .
+```
+
+该命令只能构建当前主机架构；跨架构构建仍需要支持 `--platform` 的新版 Buildx。
+
+将 `--platform linux/arm64` 改为 `--platform linux/amd64` 即可构建 x86_64 镜像。构建过程会选择对应架构的 CANN 安装包、Torch 软件包，并从固定 commit 拉取源码、应用 `vime-forge/docker/npu_patch` 下的 patch。因此构建耗时较长，且需要外网或对应的内部镜像代理。构建失败时可增加 `--progress=plain` 查看完整日志。
 
 ### 2.2 启动容器
 
@@ -74,7 +101,7 @@ docker run -u root -itd --ulimit nproc=65535:65535 --ipc=host \
     --net=host \
     --shm-size=128g \
     --privileged \
-    --name ascend_rl ascend_rl_cann9.3.0_dsv4_aarch_950_image:v0.4 /bin/bash
+    --name ascend_rl ascend_rl_cann9.3.0_dsv4_aarch_950_image:release_v0.1.0 /bin/bash
 ```
 
 容器示例保留 Ascend 950 的 `/dev/ummu`、`/dev/uburma`、URMA 工具及通信配置挂载；按实际宿主机安装路径调整。多机场景的存储与 PD 通信资源要求见第 4.2、4.5 节。
@@ -103,12 +130,12 @@ cd ${HOME_PATH}/cann-recipes-train/vime-forge
 
 | 环境 | 运行时路径 | 组件与版本要求 |
 |---|---|---|
-| 训练环境 | `/app/uv-train` | Python、PyTorch、torch_npu、TorchTitan、TorchTitan-NPU、TorchAO-NPU、Ray、Vime；具体版本以镜像提供的版本清单为准 |
-| 推理环境 | `/app/uv-vllm` | Python、vLLM、vLLM-Ascend 及推理侧 PyTorch/torch_npu；当前运行时通过 `VLLM_VERSION` 默认使用 `0.23.0` |
+| 训练环境 | `/app/uv-train` | Python、PyTorch、torch_npu、TorchTitan、TorchTitan-NPU、TorchAO-NPU、Ray、Vime；具体版本以[release-lock.yaml](../../vime-forge/docker/release-lock.yaml)为准 |
+| 推理环境 | `/app/uv-vllm` |Python、PyTorch、torch_npu、vllm、vllm-ascend；具体版本以[release-lock.yaml](../../vime-forge/docker/release-lock.yaml)为准  |
 | CANN | `/usr/local/Ascend/cann` | 训练和推理共同使用，路径需与两个启动脚本中的 `VIME_CANN_HOME` 一致 |
 | NNAL / ATB | `/usr/local/Ascend/nnal/atb` | 推理和通信相关运行库，路径需与 `VIME_NNAL_HOME` 一致 |
 
-训练和推理环境中的 PyTorch、torch_npu、vLLM-Ascend 与 CANN 必须相互兼容，不能分别安装未经验证的版本。镜像提供者应补充实际版本号；在版本确定前，README 不假定具体的 PyTorch、torch_npu、TorchTitan 或 vLLM-Ascend 小版本。
+训练和推理环境中的 PyTorch、torch_npu、vLLM-Ascend 与 CANN 必须相互兼容，不能分别安装未经验证的版本。具体源码 ref、commit 和 patch 基线以 `vime-forge/docker/release-lock.yaml` 为准。
 
 已有预装镜像时无需重新运行 `setup-dsv4-uv-env.sh`。该脚本用于构建环境，会替换目标 `WORKSPACE` 下的四个第三方源码目录，并需要调用者提供匹配的训练/推理 Torch 与 torch-npu wheel。
 
