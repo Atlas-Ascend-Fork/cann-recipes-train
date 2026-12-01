@@ -1,3 +1,4 @@
+#!/bin/bash
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-#!/bin/bash
 # Install the A5 low-precision rollout stack. CANN 9.2.0 must already be sourced.
 # vLLM and vLLM-Ascend are built from source at the pinned commits; the pip
 # packages used by the A2/A3 sample are not interchangeable with them.
