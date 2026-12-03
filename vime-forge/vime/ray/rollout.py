@@ -174,6 +174,30 @@ class RolloutManager:
         """All node-0 engines across all servers / models."""
         return [e for srv in self.servers.values() for e in srv.engines]
 
+    @staticmethod
+    def _start_auto_profile(engines: list) -> None:
+        logger.info("Starting vLLM profiler for rollout engines (%d engines).", len(engines))
+        ray.get([engine.start_profile.remote() for engine in engines])
+
+    @staticmethod
+    def _stop_auto_profile(engines: list) -> None:
+        if not engines:
+            return
+        logger.info("Stopping vLLM profiler for rollout engines (%d engines).", len(engines))
+        # Submit to every engine before waiting; one failure must not prevent
+        # the remaining engines from stopping and flushing their traces.
+        pending = []
+        for index, engine in enumerate(engines):
+            try:
+                pending.append((index, engine.stop_profile.remote()))
+            except Exception:
+                logger.exception("Failed to submit profiler stop for engine %d", index)
+        for index, ref in pending:
+            try:
+                ray.get(ref)
+            except Exception:
+                logger.exception("Failed to stop vLLM profiler for engine %d", index)
+
     def get_updatable_engines_and_lock(self):
         """Return engines eligible for weight updates.
 
@@ -202,8 +226,19 @@ class RolloutManager:
         self.health_monitoring_resume()
         if self.args.ci_test and self.args.use_fault_tolerance and rollout_id >= 2:
             self._try_ci_fault_injection()
-        data, metrics = self._get_rollout_data(rollout_id=rollout_id)
-        metrics = {**(metrics or {}), **record_grpo_group_reward_events(self.args, data)}
+        profile_engines = (
+            [engine for engine in self.rollout_engines if engine is not None]
+            if self._should_auto_profile(rollout_id)
+            else []
+        )
+        try:
+            if profile_engines:
+                self._start_auto_profile(profile_engines)
+            data, metrics = self._get_rollout_data(rollout_id=rollout_id)
+            metrics = {**(metrics or {}), **record_grpo_group_reward_events(self.args, data)}
+        finally:
+            if profile_engines:
+                self._stop_auto_profile(profile_engines)
         save_debug_rollout_data(
             self.args.save_debug_rollout_data,
             data,
@@ -522,3 +557,9 @@ class RolloutManager:
             else:
                 raise ValueError(f"Unsupported rollout data transport: {transport!r}")
         return rollout_data_refs
+
+    def _should_auto_profile(self, rollout_id: int) -> bool:
+        return bool(
+            (profile_rollout_id := getattr(self.args, "vllm_profile_rollout_id", None)) is not None
+            and rollout_id == profile_rollout_id
+        )

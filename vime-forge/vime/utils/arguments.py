@@ -317,6 +317,16 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
         # rollout
         def add_rollout_arguments(parser):
             parser.add_argument(
+                "--vllm-profile-rollout-id",
+                type=int,
+                default=None,
+                help=(
+                    "Rollout id to profile automatically. Setting this enables vLLM profiling for the "
+                    "specified rollout; also requires --vllm-profiler-config with profiler='torch' and "
+                    "torch_profiler_dir set to a writable output directory on each vLLM worker node."
+                ),
+            )
+            parser.add_argument(
                 "--hf-checkpoint",
                 type=str,
                 default=None,
