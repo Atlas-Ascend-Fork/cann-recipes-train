@@ -32,6 +32,13 @@ The [Medical R1](https://modelscope.cn/datasets/krisfu/delicate_medical_r1_data)
 Use an Ascend training image with CANN 9.0.0 and Python 3.11 pre-installed. Example for single-node 16-card setup:
 
 ```shell
+# Get the Docker image
+docker pull quay.io/ascend/cann:9.0.0-beta.1-a3-ubuntu22.04-py3.11
+
+# Set the host workspace directory (replace with your actual absolute path)
+export HOST_WORKSPACE=/data/workspace
+
+# Create the Docker container
 docker run -itd \
   --device=/dev/davinci0 --device=/dev/davinci1 \
   --device=/dev/davinci2 --device=/dev/davinci3 \
@@ -42,14 +49,17 @@ docker run -itd \
   -v /usr/local/dcmi:/usr/local/dcmi \
   -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
   -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-  -v /home:/home \
-  -v /data:/data \
+  -v "${HOST_WORKSPACE}:${HOST_WORKSPACE}" \
+  -w "${HOST_WORKSPACE}" \
   --net=host \
   --shm-size=128g \
   --privileged \
   --name qwen3_30b_medical_sft \
-  cann:9.0.0-a3-openeuler24.03-py3.11 \
+  quay.io/ascend/cann:9.0.0-beta.1-a3-ubuntu22.04-py3.11 \
   /bin/bash
+
+  # Enter the container
+  docker exec -it qwen3_30b_medical_sft bash
 ```
 
 Initialize CANN after entering the container. CANN paths vary by deployment method — adjust according to your environment:

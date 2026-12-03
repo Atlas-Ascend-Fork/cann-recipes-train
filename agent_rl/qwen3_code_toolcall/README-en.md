@@ -65,17 +65,19 @@ The base recipe and SD extension share the same verl commit but differ in vLLM v
 │   └── acceptance_rate_overall.png                                 # Draft acceptance rate across RL training steps (SD)
 ├── tool_config
 │   └── scalebox_tool_config.yaml                                   # ScaleBox tool-call configuration (shared)
-├── build_dataset.py                                                 # RL training dataset construction script (shared)
-├── filter_sft_data.py                                              # SFT tool-call dataset construction script (base)
-├── scalebox.py                                                      # Custom reward function for ScaleBox integration (shared)
-├── download_eagle.py                                                # EAGLE3 draft model download script (SD extension)
-├── run_code_rl_demo.sh                                              # RL training script (base recipe)
+├── build_rl_dataset.py                                             # RL training dataset construction script (shared)
+├── build_toolcall_sft_data.py                                      # SFT tool-call dataset construction script (base)
+├── build_livecodebench_dataset.py                                  # LiveCodeBench evaluation dataset construction script (base)
+├── scalebox.py                                                     # Custom reward function for ScaleBox integration (shared)
+├── download_eagle.py                                               # EAGLE3 draft model download script (SD extension)
+├── run_code_rl_demo.sh                                             # RL training script (base recipe)
 ├── run_multi_turn_livecodebench_eval.sh                            # Multi-turn LiveCodeBench evaluation script (base)
 ├── run_toolcall_sft_demo.sh                                        # Multi-turn tool-call SFT training script (base)
-├── spec_rl_run.sh                                                   # RL training script with speculative decoding (SD extension)
-├── no_spec_rl_run.sh                                                # RL training script without speculative decoding — baseline (SD extension)
-├── process_all_the_logs_sprl.py                                     # Log processing and metrics analysis script (SD extension)
-└── README.md                                                        # This document
+├── eagle3_rl_run.sh                                                # RL training script with EAGLE3 speculative decoding (SD extension)
+├── suffix_rl_run.sh                                                # RL training script with Suffix speculative decoding (SD extension)
+├── no_spec_rl_run.sh                                               # RL training script without speculative decoding — baseline (SD extension)
+├── process_all_the_logs_sprl.py                                    # Log processing and metrics analysis script (SD extension)
+└── README.md                                                       # This document
 ```
 
 ---
@@ -290,7 +292,7 @@ This section describes how to enable EAGLE3 speculative decoding on top of the b
 
 Our analysis shows the rollout phase accounts for up to **78.3% of total RL step time** (2816.6s out of 3596.5s per step on Qwen3-1.7B). Speculative decoding directly addresses this bottleneck by accelerating token generation during vLLM rollout, targeting a **≥25% end-to-end training speedup** without accuracy degradation.
 
-> **Note:** `0001-verl-feature-improve_rl_usability.patch`, `0002-enable-tool-agent-loop.patch`, `build_dataset.py`, and `scalebox.py` are shared with the base recipe unchanged. The remaining files in this section are new additions specific to the SD extension. The SFT fine-tuning and tool-call rewarding steps described in Part 1 are not required for the Speculative Decoding extension. The SD extension uses the public Qwen3-1.7B model weights directly from HuggingFace.
+> **Note:** `0001-verl-feature-improve_rl_usability.patch`, `0002-enable-tool-agent-loop.patch`, `build_rl_dataset.py`, and `scalebox.py` are shared with the base recipe unchanged. The remaining files in this section are new additions specific to the SD extension. The SFT fine-tuning and tool-call rewarding steps described in Part 1 are not required for the Speculative Decoding extension. The SD extension uses the public Qwen3-1.7B model weights directly from HuggingFace.
 
 
 ### Environment Setup
@@ -408,7 +410,7 @@ Expected response:
 
 ### Dataset Preparation
 
-Inherited from the base recipe — run `python build_dataset.py` as described in Part 1.
+Inherited from the base recipe — run `python build_rl_dataset.py` as described in Part 1.
 
 ### Model Preparation
 
@@ -422,21 +424,21 @@ python download_eagle.py
 
 Before running, set the required paths at the top of the respective script.
 
-For `no_spec_rl_run.sh`:
+For `no_spec_rl_run.sh` and `suffix_rl_run.sh`:
 
 | Variable | Description |
 |---|---|
 | `MODEL_PATH` | Path to Qwen3-1.7B target model weights |
-| `DATA_PATH` | Path to RL training dataset |
+| `DATA_PATH` | Path to RL training dataset (generated by `build_rl_dataset.py`) |
 | `ASCEND_HOME_TOOLKIT` | Path to CANN toolkit (e.g. `/path/to/CANN_8.5.0/`) |
 
-For `spec_rl_run.sh`:
+For `eagle3_rl_run.sh`:
 
 | Variable | Description |
 |---|---|
 | `MODEL_PATH` | Path to Qwen3-1.7B target model weights |
-| `DRAFT_MODEL_PATH` | Path to EAGLE3 draft model weights |
-| `DATA_PATH` | Path to RL training dataset |
+| `DRAFT_MODEL_PATH` | Path to EAGLE3 draft model weights (downloaded by `download_eagle.py`) |
+| `DATA_PATH` | Path to RL training dataset (generated by `build_rl_dataset.py`) |
 | `ASCEND_HOME_TOOLKIT` | Path to CANN toolkit (e.g. `/path/to/CANN_8.5.0/`) |
 
 Run baseline RL training without speculative decoding:
@@ -448,7 +450,13 @@ bash no_spec_rl_run.sh
 Run RL training with EAGLE3 speculative decoding:
 
 ```bash
-bash spec_rl_run.sh
+bash eagle3_rl_run.sh
+```
+
+Run RL training with Suffix speculative decoding:
+
+```bash
+bash suffix_rl_run.sh
 ```
 
 ### Process Training Logs

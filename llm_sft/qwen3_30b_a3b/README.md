@@ -39,6 +39,9 @@
 # 获取Docker镜像
 docker pull quay.io/ascend/cann:9.0.0-beta.1-a3-ubuntu22.04-py3.11
 
+# 设置宿主机工作目录（请替换为实际的绝对路径）
+export HOST_WORKSPACE=/data/workspace
+
 # 构建Docker容器
 docker run -itd \
   --device=/dev/davinci0 --device=/dev/davinci1 \
@@ -50,8 +53,8 @@ docker run -itd \
   -v /usr/local/dcmi:/usr/local/dcmi \
   -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
   -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-  -v ${HOST_WORKSPACE}:${HOST_WORKSPACE} \
-  -w ${HOST_WORKSPACE} \
+  -v "${HOST_WORKSPACE}:${HOST_WORKSPACE}" \
+  -w "${HOST_WORKSPACE}" \
   --net=host \
   --shm-size=128g \
   --privileged \
@@ -72,6 +75,9 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 # 若为 conda 安装，路径可能为（以 CANN 9.0.0 为例）
 source /home/developer/Ascend/cann-9.0.0/set_env.sh
 source /home/developer/Ascend/nnal/atb/set_env.sh
+
+# 若系统 libstdc++ 版本过旧
+export LD_PRELOAD=/path/to/conda/envs/torchtitan/lib/libstdc++.so.6
 ```
 
 ### 2. 安装 torchtitan-npu

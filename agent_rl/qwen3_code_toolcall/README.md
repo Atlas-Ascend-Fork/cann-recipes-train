@@ -64,18 +64,19 @@ Atlas A2/A3 系列产品，单机八卡。
 │   └── acceptance_rate_overall.png                                 # RL 训练过程中草稿接受率变化（推测解码扩展）
 ├── tool_config
 │   └── scalebox_tool_config.yaml                                   # ScaleBox 工具调用配置文件（共享）
-├── build_dataset.py                                                 # RL 训练数据集构建脚本（共享）
-├── filter_sft_data.py                                              # SFT 工具调用数据集构建脚本（基础样例）
-├── scalebox.py                                                      # verl 适配 ScaleBox 的自定义奖励函数（共享）
-├── download_eagle.py                                                # EAGLE3 草稿模型下载脚本（推测解码扩展）
-├── run_code_rl_demo.sh                                              # RL 训练脚本（基础样例）
+├── build_rl_dataset.py                                             # RL 训练数据集构建脚本（共享）
+├── build_toolcall_sft_data.py                                      # SFT 工具调用数据集构建脚本（基础样例）
+├── build_livecodebench_dataset.py                                  # LiveCodeBench 评测数据集构建脚本（基础样例）
+├── scalebox.py                                                     # verl 适配 ScaleBox 的自定义奖励函数（共享）
+├── download_eagle.py                                               # EAGLE3 草稿模型下载脚本（推测解码扩展）
+├── run_code_rl_demo.sh                                             # RL 训练脚本（基础样例）
 ├── run_multi_turn_livecodebench_eval.sh                            # 多轮工具调用 LiveCodeBench 测试脚本（基础样例）
 ├── run_toolcall_sft_demo.sh                                        # 多轮工具调用 SFT 训练脚本（基础样例）
-├── eagle3_rl_run.sh                                                 # 含 EAGLE3 推测解码的 RL 训练脚本（推测解码扩展）
-├── suffix_rl_run.sh                                                 # 含 Suffix 推测解码的 RL 训练脚本（推测解码扩展）
-├── no_spec_rl_run.sh                                                # 不含推测解码的 RL 训练脚本——基线（推测解码扩展）
-├── process_all_the_logs_sprl.py                                     # 日志处理与指标分析脚本（推测解码扩展）
-└── README.md                                                        # 说明文档
+├── eagle3_rl_run.sh                                                # 含 EAGLE3 推测解码的 RL 训练脚本（推测解码扩展）
+├── suffix_rl_run.sh                                                # 含 Suffix 推测解码的 RL 训练脚本（推测解码扩展）
+├── no_spec_rl_run.sh                                               # 不含推测解码的 RL 训练脚本——基线（推测解码扩展）
+├── process_all_the_logs_sprl.py                                    # 日志处理与指标分析脚本（推测解码扩展）
+└── README.md                                                       # 说明文档
 ```
 
 ---
@@ -292,7 +293,7 @@ bash run_code_rl_demo.sh
 
 我们的分析表明，Rollout 阶段占总 RL 训练步骤时间的 **78.3%**（Qwen3-1.7B 每步 3596.5s 中的 2816.6s）。推测解码通过加速 vLLM Rollout 阶段的 Token 生成，直接解决这一瓶颈，目标是在不损失精度的前提下实现 **≥25% 的端到端训练加速**。
 
-> **说明：** `0001-verl-feature-improve_rl_usability.patch`、`0002-enable-tool-agent-loop.patch`、`build_dataset.py` 及 `scalebox.py` 均直接沿用自基础样例，未作任何修改。本节其余文件为推测解码扩展新增内容。第一部分中的 SFT 微调与工具调用奖励步骤无需应用于推测解码扩展。推测解码扩展直接使用 HuggingFace 上的公开 Qwen3-1.7B 模型权重。
+> **说明：** `0001-verl-feature-improve_rl_usability.patch`、`0002-enable-tool-agent-loop.patch`、`build_rl_dataset.py` 及 `scalebox.py` 均直接沿用自基础样例，未作任何修改。本节其余文件为推测解码扩展新增内容。第一部分中的 SFT 微调与工具调用奖励步骤无需应用于推测解码扩展。推测解码扩展直接使用 HuggingFace 上的公开 Qwen3-1.7B 模型权重。
 
 ### 环境准备
 
@@ -409,7 +410,7 @@ curl 'http://localhost:8080/run_code' \
 
 ### 数据集准备
 
-直接沿用基础样例——如第一部分所述运行 `python build_dataset.py`。
+直接沿用基础样例——如第一部分所述运行 `python build_rl_dataset.py`。
 
 ### 模型准备
 
@@ -428,7 +429,7 @@ python download_eagle.py
 | 变量 | 说明 |
 |---|---|
 | `MODEL_PATH` | Qwen3-1.7B 目标模型权重路径 |
-| `DATA_PATH` | RL 训练数据集路径（通过 `build_dataset.py` 生成） |
+| `DATA_PATH` | RL 训练数据集路径（通过 `build_rl_dataset.py` 生成） |
 | `ASCEND_HOME_TOOLKIT` | CANN 工具包安装路径（如 `/path/to/CANN_8.5.0/`） |
 
 `eagle3_rl_run.sh` 所需路径：
@@ -437,7 +438,7 @@ python download_eagle.py
 |---|---|
 | `MODEL_PATH` | Qwen3-1.7B 目标模型权重路径 |
 | `DRAFT_MODEL_PATH` | EAGLE3 草稿模型权重路径（通过 `download_eagle.py` 下载） |
-| `DATA_PATH` | RL 训练数据集路径（通过 `build_dataset.py` 生成） |
+| `DATA_PATH` | RL 训练数据集路径（通过 `build_rl_dataset.py` 生成） |
 | `ASCEND_HOME_TOOLKIT` | CANN 工具包安装路径（如 `/path/to/CANN_8.5.0/`） |
 
 运行不含推测解码的基线 RL 训练：
