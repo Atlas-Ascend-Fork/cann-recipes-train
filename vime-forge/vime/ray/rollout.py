@@ -559,7 +559,20 @@ class RolloutManager:
         return rollout_data_refs
 
     def _should_auto_profile(self, rollout_id: int) -> bool:
-        return bool(
-            (profile_rollout_id := getattr(self.args, "vllm_profile_rollout_id", None)) is not None
-            and rollout_id == profile_rollout_id
-        )
+        profile_rollout_id = getattr(self.args, "vllm_profile_rollout_id", None)
+        if profile_rollout_id is None or rollout_id != profile_rollout_id:
+            return False
+        profiler_config = getattr(self.args, "vllm_profiler_config", None)
+        if isinstance(profiler_config, dict):
+            profiler = profiler_config.get("profiler")
+            profiler_dir = profiler_config.get("torch_profiler_dir")
+        else:
+            profiler = getattr(profiler_config, "profiler", None)
+            profiler_dir = getattr(profiler_config, "torch_profiler_dir", None)
+        if profiler != "torch" or not profiler_dir:
+            logger.warning(
+                "--vllm-profile-rollout-id is set, but a valid --vllm-profiler-config is missing "
+                "(requires profiler='torch' and torch_profiler_dir); skip automatic vLLM profiling."
+            )
+            return False
+        return bool(self.rollout_engines)

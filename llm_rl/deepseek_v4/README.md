@@ -1,4 +1,4 @@
-# DeepSeek-V4 RL 训练部署
+﻿# DeepSeek-V4 RL 训练部署
 
 ## 概述
 
@@ -35,18 +35,73 @@ npu-smi info   # 检查设备、驱动及固件状态
 
 ## 2. 环境搭建
 
-### 2.1 获取镜像
+### 2.1.1 获取镜像
 
-使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchtitan、torchtitan-npu、vllm、vllm-ascend及所有python依赖 和 CANN 运行环境。从[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_v0.5.tar)
+使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchtitan、torchtitan-npu、vllm、vllm-ascend及所有python依赖 和 CANN 运行环境。从[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261203.tar)
 下载 docker 镜像，上传到 950 服务器的每个节点，并在每个节点执行：
 
 ```bash
-docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_v0.5.tar
+docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261203.tar
 ```
+
+### 2.1.2 从 Dockerfile 构建镜像
+
+如果不使用上一节提供的预构建 tar 镜像，也可以从仓库中的 Dockerfile 重新构建环境。该 Dockerfile 使用 CANN 基础镜像，并在构建阶段按目标架构安装 CANN、 Torch/Torch-NPU、vLLM/vLLM-Ascend/vLLM Router、TorchTitan 和 TorchTitan-NPU。
+
+该 Dockerfile 使用 Docker 自动提供的 `TARGETARCH`（旧版 Docker 则回退到 `uname -m`）根据目标架构选择 ARM 或 x86_64 的 CANN 安装包、Torch/Torch-NPU wheel 和 `torch_memory_saver` wheel。
+
+在一台能够访问镜像仓库、代码仓库和软件包地址的 Ascend 950 主机上执行。Dockerfile 不依赖 BuildKit 专用语法，新旧版本 Docker 都可以使用普通 `docker build` 在当前主机架构上构建：
+
+```bash
+cd ${HOME_PATH}/cann-recipes-train
+
+docker build \
+  -f vime-forge/docker/Dockerfile.npu.rl \
+  -t ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_$(date +%Y%m%d) \
+  .
+```
+
+构建过程会选择对应架构的 CANN 安装包、Torch 软件包，并从固定 commit 拉取源码、应用 `vime-forge/docker/npu_patch` 下的 patch。因此构建耗时较长，且需要外网或对应的内部镜像代理。构建失败时可增加 `--progress=plain` 查看完整日志。
+
+#### 一键构建并压平镜像
+
+使用 [build-flat-image.sh](../../vime-forge/docker/build-flat-image.sh) 可以自动执行普通 `docker build`，保存原镜像配置，通过临时容器的 `docker export` 导出文件系统，再使用 `docker import --change` 恢复环境变量和启动配置。脚本最后用一次仅设置元数据的普通构建恢复 `SHELL`，并核对导入前后的配置、输出镜像大小变化。压平可去掉历史层中已删除文件占用的空间，实际缩减幅度取决于镜像内容。
+
+在目标架构的 Linux 主机上运行，需要 Bash、Python 3 和 Docker 操作权限。脚本本身包含镜像构建步骤，无需先单独执行上面的 `docker build`：
+
+```bash
+cd "${HOME_PATH}/cann-recipes-train"
+
+ARTIFACT_DIR=/data/dsv4-flat-build \
+bash vime-forge/docker/build-flat-image.sh \
+  ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_$(date +%Y%m%d)
+```
+
+`ARTIFACT_DIR` 用于保存镜像配置和临时导出的 `rootfs.tar`，请放在空间充足的磁盘上；Docker 数据目录也需要容纳原始镜像和导入后的镜像。不设置时，脚本会在 `${TMPDIR:-/tmp}` 下创建带时间戳的目录。重复运行建议选择新的产物目录。
+
+镜像名后的参数传给 `docker build`，例如覆盖基础镜像：
+
+```bash
+ARTIFACT_DIR=/data/dsv4-flat-build-custom \
+bash vime-forge/docker/build-flat-image.sh \
+  ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_$(date +%Y%m%d) \
+  --build-arg BASE_IMAGE=swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-950-openeuler24.03-py3.12-devel
+```
+
+镜像标签中的日期由 `date +%Y%m%d` 获取。默认保留以下两个镜像，可用于大小比较和回退：
+
+| 镜像标签 | 用途 |
+|---|---|
+| `ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_$(date +%Y%m%d)-layered` | 原始分层镜像；可通过环境变量 `BUILD_IMAGE` 指定其他名称 |
+| `ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_$(date +%Y%m%d)` | 压平并恢复配置后的最终镜像；由脚本第一个参数指定 |
+
+脚本保留原镜像 `Config.Env` 中的全部环境变量，包括其中配置的 `PYTHONPATH`、`LD_LIBRARY_PATH`，并恢复启动命令、工作目录、用户等配置。`.bashrc`、`/etc/profile.d/` 和自定义算子环境脚本作为文件保留，但其中动态设置的变量仍需在运行时由对应 shell 加载，不会自动转换为镜像 `ENV`。
+
+退出时脚本会清理临时容器和 `rootfs.tar`，配置文件保留在 `ARTIFACT_DIR`，包括 `source-image.json`、`environment.json`、`import-changes.json`，以及成功完成后的 `imported-image.json`。如果原镜像声明了 `VOLUME` 或 `HEALTHCHECK`，脚本会停止压平并保留原始镜像，避免静默丢失数据或配置。重新运行时可复用已成功构建的层，不要添加 `--no-cache`。
 
 ### 2.2 启动容器
 
-在各个节点上通过如下脚本拉起容器，默认容器名为`ascend_rl`。请将权重路径和源码路径挂载到容器中。
+在各个节点上通过如下脚本拉起容器，默认容器名为`ascend_rl`。请将权重路径和源码路径挂载到容器中。以下命令默认使用当天日期的镜像；若使用预构建镜像或其他日期构建的镜像，请将 `$(date +%Y%m%d)` 替换为该镜像的实际日期（例如 `20261203`）。
 
 ```bash
 docker run -u root -itd --ulimit nproc=65535:65535 --ipc=host \
@@ -74,7 +129,7 @@ docker run -u root -itd --ulimit nproc=65535:65535 --ipc=host \
     --net=host \
     --shm-size=128g \
     --privileged \
-    --name ascend_rl ascend_rl_cann9.3.0_dsv4_aarch_950_image:v0.4 /bin/bash
+    --name ascend_rl ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_$(date +%Y%m%d) /bin/bash
 ```
 
 容器示例保留 Ascend 950 的 `/dev/ummu`、`/dev/uburma`、URMA 工具及通信配置挂载；按实际宿主机安装路径调整。多机场景的存储与 PD 通信资源要求见第 4.2、4.5 节。

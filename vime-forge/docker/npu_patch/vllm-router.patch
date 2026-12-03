@@ -1,0 +1,1476 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 6b9ecec54491ee626b5ccea026ead8de67fabd72..95131e3a8e64239660584072a08e901d40310c4c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4810,6 +4810,7 @@ dependencies = [
+  "async-trait",
+  "axum 0.8.8",
+  "backoff",
++ "base64 0.22.1",
+  "bytes",
+  "chrono",
+  "clap",
+diff --git a/Cargo.toml b/Cargo.toml
+index 9489359cb8ed5c4dec155bcf7100fb6a042ffc6d..c1801b7760f220e137b827cb6a89984d6f0c0e24 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -14,6 +14,7 @@ name = "vllm-router"
+ path = "src/main.rs"
+ 
+ [dependencies]
++base64 = "0.22"
+ clap = { version = "4", features = ["derive"] }
+ axum = { version = "0.8.4", features = ["macros", "ws", "tracing"] }
+ tower = { version = "0.5", features = ["full"] }
+diff --git a/README.md b/README.md
+index c6bdf12fdf3a4357e5b278af282fe5aecd1260aa..764614f171ddfdfc3308b01e722d331d7921bf0a 100644
+--- a/README.md
++++ b/README.md
+@@ -12,6 +12,15 @@ A high-performance and light-weight request forwarding system for vLLM large sca
+ 
+ ## Quick Start
+ 
++### PD Routing Replay support
++
++P/D routed-experts merging supports direct URL mode with non-streaming,
++`sampling_params.n=1` requests to `/inference/v1/generate`. When Prefill returns
++routed-experts data, streaming or multiple-choice requests are rejected with
++HTTP 400; the router does not return an unmerged Decode suffix as a complete
++routing result. Other endpoints keep their existing behavior. Service discovery
++mode does not support P/D routed-experts merging.
++
+ ### Prerequisites
+ 
+ **Rust and Cargo:**
+diff --git a/src/routers/http/mod.rs b/src/routers/http/mod.rs
+index 9f8a8741c2479b1a97fc2b79f984312527fc76f0..1b68ae36ffd3a7ce04b932c9cc15d84a690d4e85 100644
+--- a/src/routers/http/mod.rs
++++ b/src/routers/http/mod.rs
+@@ -5,6 +5,7 @@ pub mod logprobs_merge;
+ pub mod openai_router;
+ pub mod pd_router;
+ pub mod pd_types;
++pub mod routed_experts_merge;
+ pub mod router;
+ pub mod vllm_pd_router;
+ pub mod vllm_service_discovery;
+diff --git a/src/routers/http/pd_types.rs b/src/routers/http/pd_types.rs
+index 6aaf629b4ace68138078dbebfad6a6e242abe494..080e83e05a2b66b5fdcd104a2a7bd761c4be8707 100644
+--- a/src/routers/http/pd_types.rs
++++ b/src/routers/http/pd_types.rs
+@@ -1,6 +1,12 @@
+ // Custom error type for PD router operations
+ #[derive(Debug, thiserror::Error)]
+ pub enum PDRouterError {
++    #[error("Invalid request: {reason}")]
++    InvalidRequest { reason: String },
++
++    #[error("Backend protocol error: {reason}")]
++    BackendProtocolError { reason: String },
++
+     #[error("Worker already exists: {url}")]
+     WorkerAlreadyExists { url: String },
+ 
+@@ -23,6 +29,15 @@ pub enum PDRouterError {
+     Timeout { url: String },
+ }
+ 
++impl PDRouterError {
++    pub fn status_code(&self) -> axum::http::StatusCode {
++        match self {
++            Self::InvalidRequest { .. } => axum::http::StatusCode::BAD_REQUEST,
++            _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
++        }
++    }
++}
++
+ /// Format a full error chain for debugging (walks source() recursively).
+ /// Produces output like: "outer error caused by: middle error caused by: root cause"
+ pub fn error_chain(err: &dyn std::error::Error) -> String {
+@@ -40,6 +55,39 @@ mod tests {
+     use super::*;
+     use std::fmt;
+ 
++    #[test]
++    fn invalid_request_status_does_not_change_server_errors() {
++        assert_eq!(
++            PDRouterError::InvalidRequest {
++                reason: "unsupported request".into()
++            }
++            .status_code(),
++            axum::http::StatusCode::BAD_REQUEST
++        );
++        assert_eq!(
++            PDRouterError::InvalidConfiguration {
++                reason: "invalid worker".into()
++            }
++            .status_code(),
++            axum::http::StatusCode::INTERNAL_SERVER_ERROR
++        );
++    }
++
++    #[test]
++    fn backend_protocol_errors_are_server_errors() {
++        let error = PDRouterError::BackendProtocolError {
++            reason: "P/D routed experts shape mismatch".into(),
++        };
++        assert_eq!(
++            error.status_code(),
++            axum::http::StatusCode::INTERNAL_SERVER_ERROR
++        );
++        assert_eq!(
++            error.to_string(),
++            "Backend protocol error: P/D routed experts shape mismatch"
++        );
++    }
++
+     // Simple custom error for testing error chains
+     #[derive(Debug)]
+     struct TestError {
+diff --git a/src/routers/http/routed_experts_merge.rs b/src/routers/http/routed_experts_merge.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3efd25a6883d511db9850bafd9ba8596adfea58e
+--- /dev/null
++++ b/src/routers/http/routed_experts_merge.rs
+@@ -0,0 +1,611 @@
++//! Merge the `.npy` encoded routed-experts arrays returned by P and D workers.
++//!
++//! vLLM serializes routed experts as a base64 encoded NumPy array.  The router
++//! deliberately decodes and re-encodes that transport format here rather
++//! than teaching the KV connector about routing metadata.
++//!
++//! The worker wire format is NumPy v1.0, C-order, rank 3, with uint8 or
++//! little-endian uint16 data and NumPy's standard single-quoted header keys.
++//! NPY v2/v3 and alternative header spellings are outside this contract.
++
++use base64::{engine::general_purpose::STANDARD, Engine as _};
++use thiserror::Error;
++
++#[derive(Debug, Error, PartialEq, Eq)]
++pub(crate) enum RoutedExpertsMergeError {
++    #[error("invalid routed experts base64: {0}")]
++    InvalidBase64(String),
++    #[error("invalid routed experts npy: {0}")]
++    InvalidNpy(String),
++    #[error("routed experts array must be rank 3, got {0}")]
++    Rank(usize),
++    #[error("unsupported routed experts dtype: {0}")]
++    Dtype(String),
++    #[error(
++        "P routed experts rows {actual} do not match requested prompt range ({expected} rows) or truncated length"
++    )]
++    PromptRows { actual: usize, expected: usize },
++    #[error(
++        "P/D routed experts rows ({prefill} + {decode}) do not match expected total {expected}"
++    )]
++    CombinedRows {
++        prefill: usize,
++        decode: usize,
++        expected: usize,
++    },
++    #[error("invalid routed experts token counts: {0}")]
++    TokenCounts(&'static str),
++    #[error("P/D routed experts shape mismatch: {prefill:?} vs {decode:?}")]
++    TailShape {
++        prefill: [usize; 2],
++        decode: [usize; 2],
++    },
++    #[error("P/D routed experts dtype mismatch: {prefill} vs {decode}")]
++    DtypeMismatch { prefill: String, decode: String },
++}
++
++#[derive(Debug, Clone)]
++struct NpyArray {
++    descr: String,
++    shape: [usize; 3],
++    data: Vec<u8>,
++}
++
++fn item_size(descr: &str) -> Result<usize, RoutedExpertsMergeError> {
++    match descr {
++        "|u1" | "<u1" | "u1" => Ok(1),
++        "<u2" | "|u2" | "u2" => Ok(2),
++        other => Err(RoutedExpertsMergeError::Dtype(other.to_string())),
++    }
++}
++
++impl NpyArray {
++    fn row_bytes(&self) -> Result<usize, RoutedExpertsMergeError> {
++        let item_size = item_size(&self.descr)?;
++        self.shape[1]
++            .checked_mul(self.shape[2])
++            .and_then(|v| v.checked_mul(item_size))
++            .ok_or_else(|| RoutedExpertsMergeError::InvalidNpy("array shape is too large".into()))
++    }
++}
++
++fn parse_header_field<'a>(header: &'a str, key: &str) -> Option<&'a str> {
++    let marker = format!("'{}'", key);
++    let start = header.find(&marker)? + marker.len();
++    let value = header[start..].find(':')? + start + 1;
++    Some(header[value..].trim_start())
++}
++
++fn parse_descr(header: &str) -> Result<String, RoutedExpertsMergeError> {
++    let value = parse_header_field(header, "descr")
++        .ok_or_else(|| RoutedExpertsMergeError::InvalidNpy("missing descr".into()))?;
++    let quote = value
++        .chars()
++        .next()
++        .filter(|c| *c == '\'' || *c == '"')
++        .ok_or_else(|| RoutedExpertsMergeError::InvalidNpy("invalid descr".into()))?;
++    let end = value[1..]
++        .find(quote)
++        .ok_or_else(|| RoutedExpertsMergeError::InvalidNpy("unterminated descr".into()))?
++        + 1;
++    Ok(value[1..end].to_string())
++}
++
++fn parse_shape(header: &str) -> Result<[usize; 3], RoutedExpertsMergeError> {
++    let value = parse_header_field(header, "shape")
++        .ok_or_else(|| RoutedExpertsMergeError::InvalidNpy("missing shape".into()))?;
++    let close = value
++        .find(')')
++        .ok_or_else(|| RoutedExpertsMergeError::InvalidNpy("invalid shape".into()))?;
++    let values: Vec<usize> = value[..close]
++        .trim_start_matches('(')
++        .split(',')
++        .filter(|item| !item.trim().is_empty())
++        .map(|item| {
++            item.trim().parse::<usize>().map_err(|_| {
++                RoutedExpertsMergeError::InvalidNpy(format!(
++                    "invalid shape dimension: {}",
++                    item.trim()
++                ))
++            })
++        })
++        .collect::<Result<_, _>>()?;
++    if values.len() != 3 {
++        return Err(RoutedExpertsMergeError::Rank(values.len()));
++    }
++    Ok([values[0], values[1], values[2]])
++}
++
++fn decode_npy(encoded: &str) -> Result<NpyArray, RoutedExpertsMergeError> {
++    let bytes = STANDARD
++        .decode(encoded)
++        .map_err(|e| RoutedExpertsMergeError::InvalidBase64(e.to_string()))?;
++    if bytes.len() < 10 || &bytes[..8] != b"\x93NUMPY\x01\x00" {
++        return Err(RoutedExpertsMergeError::InvalidNpy(
++            "expected NumPy v1 header".into(),
++        ));
++    }
++    let header_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
++    let header_start = 10usize;
++    let header_end = header_start
++        .checked_add(header_len)
++        .ok_or_else(|| RoutedExpertsMergeError::InvalidNpy("header length overflow".into()))?;
++    if header_end > bytes.len() {
++        return Err(RoutedExpertsMergeError::InvalidNpy(
++            "header extends past input".into(),
++        ));
++    }
++    let header = std::str::from_utf8(&bytes[header_start..header_end])
++        .map_err(|e| RoutedExpertsMergeError::InvalidNpy(e.to_string()))?;
++    if parse_header_field(header, "fortran_order")
++        .and_then(|v| v.split(',').next())
++        .map(str::trim)
++        != Some("False")
++    {
++        return Err(RoutedExpertsMergeError::InvalidNpy(
++            "Fortran-order arrays are unsupported".into(),
++        ));
++    }
++    let array = NpyArray {
++        descr: parse_descr(header)?,
++        shape: parse_shape(header)?,
++        data: bytes[header_end..].to_vec(),
++    };
++    if array.shape[1] == 0 || array.shape[2] == 0 {
++        return Err(RoutedExpertsMergeError::InvalidNpy(
++            "layer and top-k dimensions must be positive".into(),
++        ));
++    }
++    let item_size = item_size(&array.descr)?;
++    let expected = array.shape[0]
++        .checked_mul(array.shape[1])
++        .and_then(|v| v.checked_mul(array.shape[2]))
++        .and_then(|v| v.checked_mul(item_size))
++        .ok_or_else(|| RoutedExpertsMergeError::InvalidNpy("array shape is too large".into()))?;
++    if array.data.len() != expected {
++        return Err(RoutedExpertsMergeError::InvalidNpy(format!(
++            "data length {} does not match expected {}",
++            array.data.len(),
++            expected
++        )));
++    }
++    Ok(array)
++}
++
++fn encode_npy(
++    descr: &str,
++    shape: [usize; 3],
++    data_parts: &[&[u8]],
++) -> Result<String, RoutedExpertsMergeError> {
++    let item_size = item_size(descr)?;
++    let expected = shape[0]
++        .checked_mul(shape[1])
++        .and_then(|v| v.checked_mul(shape[2]))
++        .and_then(|v| v.checked_mul(item_size))
++        .ok_or_else(|| RoutedExpertsMergeError::InvalidNpy("array shape is too large".into()))?;
++    let data_len = data_parts
++        .iter()
++        .try_fold(0usize, |size, part| size.checked_add(part.len()))
++        .ok_or_else(|| RoutedExpertsMergeError::InvalidNpy("merged array is too large".into()))?;
++    if data_len != expected {
++        return Err(RoutedExpertsMergeError::InvalidNpy(format!(
++            "data length {} does not match expected {}",
++            data_len, expected
++        )));
++    }
++    let shape = format!("({}, {}, {})", shape[0], shape[1], shape[2]);
++    let mut header = format!(
++        "{{'descr': '{}', 'fortran_order': False, 'shape': {}, }}",
++        descr, shape
++    );
++    // NumPy v1 headers are padded so that the complete preamble and header
++    // occupy a 16-byte aligned length and end in a newline.
++    let preamble = 10usize;
++    let padding = (16 - ((preamble + header.len() + 1) % 16)) % 16;
++    header.extend(std::iter::repeat(' ').take(padding));
++    header.push('\n');
++    if header.len() > u16::MAX as usize {
++        return Err(RoutedExpertsMergeError::InvalidNpy(
++            "header is too large".into(),
++        ));
++    }
++    let capacity = (preamble + header.len())
++        .checked_add(data_len)
++        .ok_or_else(|| RoutedExpertsMergeError::InvalidNpy("merged array is too large".into()))?;
++    let mut bytes = Vec::with_capacity(capacity);
++    bytes.extend_from_slice(b"\x93NUMPY\x01\x00");
++    bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
++    bytes.extend_from_slice(header.as_bytes());
++    // Append the validated P/D slices directly, avoiding a separate merged array.
++    for part in data_parts {
++        bytes.extend_from_slice(part);
++    }
++    Ok(STANDARD.encode(bytes))
++}
++
++/// Validate P's requested prompt range before merging it with D's output.
++pub(crate) fn prefill_routing_rows(
++    prefill_b64: &str,
++    prompt_len: usize,
++    prompt_start: usize,
++) -> Result<usize, RoutedExpertsMergeError> {
++    let prefill = decode_npy(prefill_b64)?;
++    validate_prefill_rows(prefill.shape[0], prompt_len, prompt_start)?;
++    Ok(prefill.shape[0])
++}
++
++fn validate_prefill_rows(
++    rows: usize,
++    prompt_len: usize,
++    prompt_start: usize,
++) -> Result<(), RoutedExpertsMergeError> {
++    if prompt_len == 0 {
++        return Err(RoutedExpertsMergeError::TokenCounts(
++            "prompt must not be empty",
++        ));
++    }
++    if prompt_start > prompt_len {
++        return Err(RoutedExpertsMergeError::TokenCounts(
++            "prompt start exceeds prompt length",
++        ));
++    }
++    let expected = prompt_len - prompt_start;
++    if rows != expected
++        && !(expected > 0
++            && rows
++                .checked_add(1)
++                .is_some_and(|truncated| truncated == expected))
++    {
++        return Err(RoutedExpertsMergeError::PromptRows {
++            actual: rows,
++            expected,
++        });
++    }
++    Ok(())
++}
++
++/// Concatenate P's requested prompt range and D's routing output.
++///
++/// P has `R = N-s` or (when `R > 0`) `R-1` rows. D starts at the last prompt
++/// token (`N-1`) and therefore can include one row that overlaps a complete P
++/// response. The expected final length is `R + G - 1`, where `G` is the number
++/// of generated token IDs in D. Equal P/D totals are concatenated directly; a
++/// total one row too long is accepted only for a complete P response and drops
++/// D's first row. Prefix-cache KV on D need not contain routing. The backend
++/// must ensure each returned row was captured at its requested position; lengths
++/// alone cannot detect stale values or a shifted suffix.
++pub(crate) fn merge_routed_experts(
++    prefill_b64: &str,
++    decode_b64: &str,
++    prompt_len: usize,
++    prompt_start: usize,
++    generated_len: usize,
++) -> Result<String, RoutedExpertsMergeError> {
++    if prompt_len == 0 || prompt_start > prompt_len {
++        return Err(RoutedExpertsMergeError::TokenCounts(
++            "invalid prompt token range",
++        ));
++    }
++    // vLLM requires max_tokens >= 1. The last sampled token has no forward
++    // routing, leaving G-1 generated-token rows in a successful response.
++    let forwarded_generated =
++        generated_len
++            .checked_sub(1)
++            .ok_or(RoutedExpertsMergeError::TokenCounts(
++                "decode must return at least one generated token",
++            ))?;
++    let expected_rows = (prompt_len - prompt_start)
++        .checked_add(forwarded_generated)
++        .ok_or(RoutedExpertsMergeError::TokenCounts(
++            "complete routing length overflow",
++        ))?;
++    let prefill = decode_npy(prefill_b64)?;
++    let decode = decode_npy(decode_b64)?;
++    if prefill.descr != decode.descr {
++        return Err(RoutedExpertsMergeError::DtypeMismatch {
++            prefill: prefill.descr,
++            decode: decode.descr,
++        });
++    }
++    if prefill.shape[1..] != decode.shape[1..] {
++        return Err(RoutedExpertsMergeError::TailShape {
++            prefill: [prefill.shape[1], prefill.shape[2]],
++            decode: [decode.shape[1], decode.shape[2]],
++        });
++    }
++    let prefill_rows = prefill.shape[0];
++    validate_prefill_rows(prefill_rows, prompt_len, prompt_start)?;
++    let decode_rows = decode.shape[0];
++    let combined_rows = prefill_rows
++        .checked_add(decode_rows)
++        .ok_or_else(|| RoutedExpertsMergeError::InvalidNpy("routing row count overflow".into()))?;
++    let drop_decode_first = if combined_rows == expected_rows {
++        false
++    } else if prefill_rows == prompt_len - prompt_start
++        && expected_rows
++            .checked_add(1)
++            .is_some_and(|expected_with_overlap| combined_rows == expected_with_overlap)
++    {
++        true
++    } else {
++        return Err(RoutedExpertsMergeError::CombinedRows {
++            prefill: prefill_rows,
++            decode: decode_rows,
++            expected: expected_rows,
++        });
++    };
++    let row_bytes = prefill.row_bytes()?;
++    let decode_start = if drop_decode_first { row_bytes } else { 0 };
++    encode_npy(
++        &decode.descr,
++        [expected_rows, decode.shape[1], decode.shape[2]],
++        &[&prefill.data, &decode.data[decode_start..]],
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn encode_npy(array: &NpyArray) -> Result<String, RoutedExpertsMergeError> {
++        super::encode_npy(&array.descr, array.shape, &[&array.data])
++    }
++
++    fn fixture(shape: [usize; 3], start: u8) -> String {
++        encode_npy(&NpyArray {
++            descr: "|u1".into(),
++            shape,
++            data: (0..shape.iter().product())
++                .map(|i: usize| start.wrapping_add(i as u8))
++                .collect(),
++        })
++        .unwrap()
++    }
++
++    #[test]
++    fn npy_decodes_and_merges_numpy_save_golden_fixtures() {
++        // Generated with NumPy 1.26.4: np.save(buffer, array, allow_pickle=False),
++        // then base64.b64encode(buffer.getvalue()). These fixtures intentionally
++        // do not use the router's encoder, including NumPy's header padding.
++        // Arrays: arange(6, dtype='u1').reshape(3, 1, 2),
++        // arange(10, 14, dtype='u1').reshape(2, 1, 2),
++        // array([0, 255, 256, 65535], dtype='<u2').reshape(2, 1, 2),
++        // empty((0, 1, 2), dtype='u1').
++        const P_U8: &str = "k05VTVBZAQB2AHsnZGVzY3InOiAnfHUxJywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDMsIDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAQIDBAU=";
++        const D_U8: &str = "k05VTVBZAQB2AHsnZGVzY3InOiAnfHUxJywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDIsIDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoKCwwN";
++        const U16: &str = "k05VTVBZAQB2AHsnZGVzY3InOiAnPHUyJywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDIsIDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAP8AAAH//w==";
++        const EMPTY_U8: &str = "k05VTVBZAQB2AHsnZGVzY3InOiAnfHUxJywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsIDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=";
++
++        let prefill = decode_npy(P_U8).unwrap();
++        assert_eq!(prefill.descr, "|u1");
++        assert_eq!(prefill.shape, [3, 1, 2]);
++        assert_eq!(prefill.data, vec![0, 1, 2, 3, 4, 5]);
++
++        let uint16 = decode_npy(U16).unwrap();
++        assert_eq!(uint16.descr, "<u2");
++        assert_eq!(uint16.shape, [2, 1, 2]);
++        assert_eq!(uint16.data, vec![0, 0, 255, 0, 0, 1, 255, 255]);
++
++        let empty = decode_npy(EMPTY_U8).unwrap();
++        assert_eq!(empty.shape, [0, 1, 2]);
++        assert!(empty.data.is_empty());
++
++        let merged = decode_npy(&merge_routed_experts(P_U8, D_U8, 3, 0, 2).unwrap()).unwrap();
++        assert_eq!(merged.shape, [4, 1, 2]);
++        assert_eq!(merged.data, vec![0, 1, 2, 3, 4, 5, 12, 13]);
++    }
++
++    #[test]
++    fn npy_encoding_rejects_mismatched_data_length_and_invalid_dtype() {
++        for data in [&[1u8][..], &[1, 2, 3][..]] {
++            assert!(matches!(
++                super::encode_npy("|u1", [1, 1, 2], &[data]),
++                Err(RoutedExpertsMergeError::InvalidNpy(_))
++            ));
++        }
++        let unsupported = NpyArray {
++            descr: ">u2".into(),
++            shape: [1, 1, 1],
++            data: vec![0, 1],
++        };
++        assert_eq!(
++            unsupported.row_bytes().unwrap_err(),
++            RoutedExpertsMergeError::Dtype(">u2".into())
++        );
++        assert_eq!(
++            encode_npy(&unsupported).unwrap_err(),
++            RoutedExpertsMergeError::Dtype(">u2".into())
++        );
++    }
++
++    #[test]
++    fn merge_concatenates_prefix_and_suffix_for_both_boundaries() {
++        for (p_rows, d_rows) in [(3, 2), (2, 3)] {
++            let merged = merge_routed_experts(
++                &fixture([p_rows, 2, 2], 7),
++                &fixture([d_rows, 2, 2], 20),
++                3,
++                0,
++                3,
++            )
++            .unwrap();
++            let decoded = decode_npy(&merged).unwrap();
++            assert_eq!(decoded.shape, [5, 2, 2]);
++            let expected: Vec<u8> = (7..7 + (p_rows * 4) as u8)
++                .chain(20..20 + (d_rows * 4) as u8)
++                .collect();
++            assert_eq!(decoded.data, expected);
++        }
++    }
++
++    #[test]
++    fn merge_one_generated_token_allows_empty_suffix_only_for_full_prefill() {
++        let p = fixture([3, 1, 1], 7);
++        let empty = fixture([0, 1, 1], 0);
++        let merged = merge_routed_experts(&p, &empty, 3, 0, 1).unwrap();
++        assert_eq!(decode_npy(&merged).unwrap().data, vec![7, 8, 9]);
++        assert_eq!(
++            merge_routed_experts(&fixture([2, 1, 1], 7), &empty, 3, 0, 1).unwrap_err(),
++            RoutedExpertsMergeError::CombinedRows {
++                prefill: 2,
++                decode: 0,
++                expected: 3,
++            }
++        );
++        let merged =
++            merge_routed_experts(&fixture([2, 1, 1], 7), &fixture([1, 1, 1], 20), 3, 0, 1).unwrap();
++        assert_eq!(decode_npy(&merged).unwrap().data, vec![7, 8, 20]);
++    }
++
++    #[test]
++    fn merge_rejects_short_long_or_legacy_full_length_decode() {
++        for p_rows in [2, 3] {
++            let expected = 5 - p_rows;
++            for d_rows in [0, expected - 1, expected + 2, 5] {
++                assert_eq!(
++                    merge_routed_experts(
++                        &fixture([p_rows, 1, 1], 7),
++                        &fixture([d_rows, 1, 1], 20),
++                        3,
++                        0,
++                        3,
++                    )
++                    .unwrap_err(),
++                    RoutedExpertsMergeError::CombinedRows {
++                        prefill: p_rows,
++                        decode: d_rows,
++                        expected: 5,
++                    }
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn merge_drops_decode_overlap_only_for_complete_prefill() {
++        // P returned all prompt rows. D starts at N-1 and repeats P's last
++        // row, so the first D row is discarded.
++        let merged =
++            merge_routed_experts(&fixture([3, 1, 1], 7), &fixture([2, 1, 1], 90), 3, 0, 2).unwrap();
++        assert_eq!(decode_npy(&merged).unwrap().data, vec![7, 8, 9, 91]);
++
++        // P returned N-1 rows. D's first row fills the missing prompt seam,
++        // so the rows are concatenated without dropping anything.
++        let merged =
++            merge_routed_experts(&fixture([2, 1, 1], 7), &fixture([2, 1, 1], 90), 3, 0, 2).unwrap();
++        assert_eq!(decode_npy(&merged).unwrap().data, vec![7, 8, 90, 91]);
++
++        // With prompt_start == prompt_len, P is empty and D's first row is
++        // outside the requested range and must be removed.
++        let merged =
++            merge_routed_experts(&fixture([0, 1, 1], 0), &fixture([2, 1, 1], 90), 3, 3, 2).unwrap();
++        assert_eq!(decode_npy(&merged).unwrap().data, vec![91]);
++
++        // A one-row surplus cannot be silently trimmed when P itself is
++        // already truncated.
++        assert!(matches!(
++            merge_routed_experts(&fixture([2, 1, 1], 7), &fixture([3, 1, 1], 90), 3, 0, 2,),
++            Err(RoutedExpertsMergeError::CombinedRows { .. })
++        ));
++    }
++
++    #[test]
++    fn prefill_boundary_is_validated_before_decode_dispatch() {
++        for rows in [2, 3] {
++            assert_eq!(
++                prefill_routing_rows(&fixture([rows, 1, 1], 7), 3, 0).unwrap(),
++                rows
++            );
++        }
++        for rows in [0, 1, 4] {
++            assert!(matches!(
++                prefill_routing_rows(&fixture([rows, 1, 1], 7), 3, 0),
++                Err(RoutedExpertsMergeError::PromptRows { .. })
++            ));
++        }
++        assert!(matches!(
++            prefill_routing_rows(&fixture([2, 1, 1], 7), 1, 0),
++            Err(RoutedExpertsMergeError::PromptRows { .. })
++        ));
++    }
++
++    #[test]
++    fn merge_single_token_prompt() {
++        let merged =
++            merge_routed_experts(&fixture([1, 1, 1], 7), &fixture([0, 1, 1], 0), 1, 0, 1).unwrap();
++        assert_eq!(decode_npy(&merged).unwrap().data, vec![7]);
++    }
++
++    #[test]
++    fn merge_honors_prompt_start_including_empty_prompt_range() {
++        let merged =
++            merge_routed_experts(&fixture([2, 1, 1], 7), &fixture([1, 1, 1], 20), 3, 1, 2).unwrap();
++        let decoded = decode_npy(&merged).unwrap();
++        assert_eq!(decoded.shape, [3, 1, 1]);
++        assert_eq!(decoded.data, vec![7, 8, 20]);
++
++        let merged =
++            merge_routed_experts(&fixture([0, 1, 1], 0), &fixture([1, 1, 1], 20), 3, 3, 2).unwrap();
++        let decoded = decode_npy(&merged).unwrap();
++        assert_eq!(decoded.shape, [1, 1, 1]);
++        assert_eq!(decoded.data, vec![20]);
++    }
++
++    #[test]
++    fn merge_preserves_uint16_and_zero_expert_ids() {
++        let p = encode_npy(&NpyArray {
++            descr: "<u2".into(),
++            shape: [2, 1, 1],
++            data: vec![0, 1, 1, 1],
++        })
++        .unwrap();
++        let d = encode_npy(&NpyArray {
++            descr: "<u2".into(),
++            shape: [1, 1, 1],
++            data: vec![0, 0],
++        })
++        .unwrap();
++        let merged = decode_npy(&merge_routed_experts(&p, &d, 3, 0, 1).unwrap()).unwrap();
++        assert_eq!(merged.descr, "<u2");
++        assert_eq!(merged.shape, [3, 1, 1]);
++        assert_eq!(merged.data, vec![0, 1, 1, 1, 0, 0]);
++    }
++
++    #[test]
++    fn merge_rejects_dtype_and_layer_topk_mismatch() {
++        let p = fixture([3, 1, 1], 7);
++        let d = encode_npy(&NpyArray {
++            descr: "<u2".into(),
++            shape: [1, 1, 1],
++            data: vec![0, 1],
++        })
++        .unwrap();
++        assert!(matches!(
++            merge_routed_experts(&p, &d, 3, 0, 2),
++            Err(RoutedExpertsMergeError::DtypeMismatch { .. })
++        ));
++        for shape in [[1, 2, 1], [1, 1, 2]] {
++            assert!(matches!(
++                merge_routed_experts(&p, &fixture(shape, 0), 3, 0, 2),
++                Err(RoutedExpertsMergeError::TailShape { .. })
++            ));
++        }
++    }
++
++    #[test]
++    fn merge_rejects_invalid_encoding_and_counts() {
++        let p = fixture([3, 1, 1], 7);
++        for invalid in ["!", "AAAA"] {
++            assert!(merge_routed_experts(&p, invalid, 3, 0, 2).is_err());
++        }
++        for (n, g) in [(0, 1), (3, 0), (usize::MAX, 2)] {
++            assert!(matches!(
++                merge_routed_experts(&p, &p, n, 0, g),
++                Err(RoutedExpertsMergeError::TokenCounts(_))
++            ));
++        }
++        for shape in [[3, 0, 1], [3, 1, 0]] {
++            assert!(prefill_routing_rows(&fixture(shape, 0), 3, 0).is_err());
++        }
++    }
++}
+diff --git a/src/routers/http/vllm_pd_router.rs b/src/routers/http/vllm_pd_router.rs
+index 8e40aed46e374c7acf33996a4eedfa1888271a46..27525a24e607197a36314e2c6725542770cf50bd 100644
+--- a/src/routers/http/vllm_pd_router.rs
++++ b/src/routers/http/vllm_pd_router.rs
+@@ -4,6 +4,7 @@ use super::dp_utils;
+ use super::logprobs_merge;
+ use super::pd_router::PdRouterBase;
+ use super::pd_types::{error_chain, PDRouterError};
++use super::routed_experts_merge;
+ use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
+ use crate::config::KvConnector;
+ use crate::core::{BasicWorker, Worker, WorkerType};
+@@ -94,6 +95,229 @@ fn build_prefill_request_builder(
+     dp_utils::add_dp_rank_header(builder, dp_rank)
+ }
+ 
++fn sampling_n(request: &Value) -> Result<u64, String> {
++    // /inference/v1/generate reads sampling_params only. Unknown top-level
++    // sampling fields are ignored by GenerateRequest, not alternate values.
++    let value = request
++        .get("sampling_params")
++        .and_then(|sampling| sampling.get("n"));
++    match value {
++        None => Ok(1),
++        Some(value) => value
++            .as_u64()
++            .ok_or_else(|| "routed experts requires integer n".to_string()),
++    }
++}
++
++fn prompt_len(request: &Value) -> Result<usize, String> {
++    request
++        .get("token_ids")
++        .and_then(Value::as_array)
++        .map(Vec::len)
++        .ok_or_else(|| "routed experts requires a token_ids array".to_string())
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct RoutedExpertsRequest {
++    prompt_len: usize,
++    prompt_start: usize,
++}
++
++/// Detect whether a Prefill response advertises routed-experts data.
++///
++/// A missing or JSON-null field means that this backend response does not carry
++/// routing data, so the caller should keep the ordinary PD flow.  Once the
++/// field is present with a non-null value, malformed values are protocol
++/// errors rather than a silent fallback.
++fn detect_prefill_routed_experts(prefill_response: &Value) -> Result<bool, String> {
++    let Some(choices) = prefill_response.get("choices").and_then(Value::as_array) else {
++        return Ok(false);
++    };
++
++    let mut detected = false;
++    for (index, choice) in choices.iter().enumerate() {
++        let Some(value) = choice.get("routed_experts") else {
++            continue;
++        };
++        if value.is_null() {
++            continue;
++        }
++        detected = true;
++        let payload = value.as_str().ok_or_else(|| {
++            format!(
++                "PD routed-experts replay detected, but prefill choice {} routed_experts is not a string",
++                index
++            )
++        })?;
++        if payload.is_empty() {
++            return Err(format!(
++                "PD routed-experts replay detected, but prefill choice {} routed_experts is empty",
++                index
++            ));
++        }
++    }
++    Ok(detected)
++}
++
++/// Validate P's routed-experts response before dispatching the unchanged D request.
++///
++/// The D scheduler keeps an asynchronous-safe `scheduled_token_start` snapshot
++/// and may return the recomputed seam row.  The router normalizes that optional
++/// overlap when P and D responses are merged, so no P-row count needs to be
++/// injected into the D request.
++fn validate_routed_experts_decode(
++    prefill_response: &Value,
++    routed_request: RoutedExpertsRequest,
++) -> Result<(), String> {
++    let choices = prefill_response["choices"]
++        .as_array()
++        .filter(|choices| choices.len() == 1)
++        .ok_or_else(|| {
++            "PD routed-experts replay detected, but prefill response must contain exactly one choice"
++                .to_string()
++        })?;
++    if choices[0].get("finish_reason").and_then(Value::as_str) == Some("error") {
++        return Err(
++            "PD routed-experts replay detected, but prefill backend returned finish_reason=error"
++                .to_string(),
++        );
++    }
++    let routing = choices[0]["routed_experts"]
++        .as_str()
++        .filter(|routing| !routing.is_empty())
++        .ok_or_else(|| {
++            "PD routed-experts replay detected, but prefill response has no valid routed_experts"
++                .to_string()
++        })?;
++    routed_experts_merge::prefill_routing_rows(
++        routing,
++        routed_request.prompt_len,
++        routed_request.prompt_start,
++    )
++    .map_err(|e| format!("PD routed-experts prefill validation failed: {e}"))?;
++    Ok(())
++}
++
++fn merge_routed_experts_in_response(
++    prefill_response: &Value,
++    decode_response: &mut Value,
++    routed_request: RoutedExpertsRequest,
++) -> Result<(), String> {
++    // The merge helper derives the expected combined length from the request
++    // and normalizes the optional one-row D seam overlap. This keeps the PD
++    // router independent of connector type.
++    let prefill_choice = prefill_response
++        .get("choices")
++        .and_then(Value::as_array)
++        .and_then(|choices| (choices.len() == 1).then(|| &choices[0]))
++        .ok_or_else(|| {
++            "PD routed-experts merge failed: prefill response must contain exactly one choice"
++                .to_string()
++        })?;
++    let decode_choice = decode_response
++        .get_mut("choices")
++        .and_then(Value::as_array_mut)
++        .and_then(|choices| (choices.len() == 1).then(|| &mut choices[0]))
++        .ok_or_else(|| {
++            "PD routed-experts merge failed: decode response must contain exactly one choice"
++                .to_string()
++        })?;
++    for choice in [prefill_choice, &*decode_choice] {
++        if choice
++            .get("index")
++            .is_some_and(|index| index.as_u64() != Some(0))
++        {
++            return Err("PD routed-experts merge failed: choice index must be 0".to_string());
++        }
++        if choice.get("finish_reason").and_then(Value::as_str) == Some("error") {
++            return Err(
++                "PD routed-experts merge failed: backend returned finish_reason=error".to_string(),
++            );
++        }
++    }
++    let prefill_routing = prefill_choice
++        .get("routed_experts")
++        .and_then(Value::as_str)
++        .filter(|routing| !routing.is_empty())
++        .ok_or_else(|| {
++            "PD routed-experts merge failed: prefill response has no valid routed_experts"
++                .to_string()
++        })?;
++    let decode_routing = decode_choice
++        .get("routed_experts")
++        .and_then(Value::as_str)
++        .filter(|routing| !routing.is_empty())
++        .ok_or_else(|| {
++            "PD routed-experts merge failed: decode response has no valid routed_experts"
++                .to_string()
++        })?;
++    let generated_len = decode_choice
++        .get("token_ids")
++        .and_then(Value::as_array)
++        .map(Vec::len)
++        .ok_or_else(|| "decode response choice has no token_ids array".to_string())?;
++    let merged = routed_experts_merge::merge_routed_experts(
++        prefill_routing,
++        decode_routing,
++        routed_request.prompt_len,
++        routed_request.prompt_start,
++        generated_len,
++    )
++    .map_err(|e| format!("PD routed-experts merge failed: {e}"))?;
++    decode_choice["routed_experts"] = Value::String(merged);
++    Ok(())
++}
++
++fn validate_routed_experts_request(
++    request: &Value,
++    path: &str,
++) -> Result<RoutedExpertsRequest, String> {
++    if path != "/inference/v1/generate" {
++        return Err(format!(
++            "PD routed-experts replay is only supported on /inference/v1/generate, got {}",
++            path
++        ));
++    }
++    if request
++        .get("stream")
++        .and_then(Value::as_bool)
++        .unwrap_or(false)
++    {
++        return Err(
++            "PD routed-experts replay requires a non-streaming /inference/v1/generate request"
++                .to_string(),
++        );
++    }
++    if sampling_n(request)? != 1 {
++        return Err("PD routed-experts replay requires sampling_params.n=1".to_string());
++    }
++    let prompt_start_value = request
++        .get("sampling_params")
++        .and_then(|sampling| sampling.get("routed_experts_prompt_start"));
++    let prompt_start = match prompt_start_value {
++        None => 0,
++        Some(value) => value
++            .as_u64()
++            .and_then(|value| usize::try_from(value).ok())
++            .ok_or_else(|| {
++                "PD routed-experts replay requires routed_experts_prompt_start to be a non-negative integer".to_string()
++            })?,
++    };
++    let len = prompt_len(request)?;
++    if prompt_start > len {
++        return Err(format!(
++            "PD routed-experts replay requires routed_experts_prompt_start ({prompt_start}) <= prompt length ({len})"
++        ));
++    }
++    if len == 0 {
++        return Err("PD routed-experts replay requires a non-empty token_ids prompt".to_string());
++    }
++    Ok(RoutedExpertsRequest {
++        prompt_len: len,
++        prompt_start,
++    })
++}
++
+ impl VllmPDRouter {
+     /// Query the Mooncake bootstrap server on a prefill node to get engine_id per dp_rank.
+     /// Retries with backoff since the prefill server may not be ready at router startup.
+@@ -1301,14 +1525,50 @@ impl VllmPDRouter {
+         // Stop profiling on prefill server after its work is done
+         self.stop_profiling(&prefill_base_url).await;
+ 
+-        // Prefill phase complete: decrement prefill load, increment decode load
++        // Validate P's boundary before dispatching D or incrementing its load.
+         prefill_worker.decrement_load();
++        let mut decode_request = original_request.clone();
++        let routed_request = (|| {
++            if path != "/inference/v1/generate"
++                || !detect_prefill_routed_experts(&prefill_response_json)
++                    .map_err(|reason| PDRouterError::BackendProtocolError { reason })?
++            {
++                return Ok(None);
++            }
++            let routed_request = validate_routed_experts_request(&original_request, path)
++                .map_err(|reason| PDRouterError::InvalidRequest { reason })?;
++            if matches!(self.kv_connector, KvConnector::MoriIO)
++                && matches!(self.moriio_transfer_mode(), Some(MoriIOTransferMode::Write))
++            {
++                return Err(PDRouterError::InvalidConfiguration {
++                    reason: "PD routed-experts replay requires sequential P/D dispatch, but MoRI-IO WRITE uses concurrent dispatch".into(),
++                });
++            }
++            validate_routed_experts_decode(&prefill_response_json, routed_request)
++                .map_err(|reason| PDRouterError::BackendProtocolError { reason })?;
++            Ok(Some(routed_request))
++        })()
++        .map_err(|error| {
++            RouterMetrics::record_pd_request(path);
++            RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
++            RouterMetrics::record_pd_prefill_request(&prefill_base_url);
++            match &error {
++                PDRouterError::InvalidRequest { .. } => {
++                    RouterMetrics::record_pd_error("routed_experts_invalid_request");
++                }
++                PDRouterError::BackendProtocolError { .. } => {
++                    RouterMetrics::record_pd_error("routed_experts_prefill_protocol");
++                    RouterMetrics::record_pd_prefill_error(&prefill_base_url);
++                }
++                _ => RouterMetrics::record_pd_error("routed_experts_configuration"),
++            }
++            error
++        })?;
+         decode_worker.increment_load();
+ 
+         debug!("✅ vLLM Stage 1 completed, starting Stage 2 - Decode");
+ 
+         // Stage 2: Prepare decode request with kv_transfer_params
+-        let mut decode_request = original_request.clone();
+         if matches!(self.kv_connector, KvConnector::Mooncake) {
+             // Mooncake: set decode params proactively from bootstrap info
+             if let Some((bootstrap_addr, engine_id)) = self
+@@ -1451,9 +1711,13 @@ impl VllmPDRouter {
+             .and_then(|v| v.as_bool())
+             .unwrap_or(false);
+ 
+-        // If logprobs requested and non-streaming, merge prefill and decode logprobs
+-        if needs_logprobs && !is_streaming {
+-            debug!("Logprobs requested and non-streaming - merging prefill and decode logprobs");
++        // For non-streaming requests, merge any requested logprobs and routed experts.
++        if (needs_logprobs || routed_request.is_some()) && !is_streaming {
++            debug!(
++                "Non-streaming response requires P/D merge: logprobs={}, routed_experts={}",
++                needs_logprobs,
++                routed_request.is_some()
++            );
+ 
+             // Read decode response body
+             let decode_body =
+@@ -1468,18 +1732,46 @@ impl VllmPDRouter {
+                     })?;
+ 
+             // Parse decode response as JSON
+-            let mut decode_json: Value =
+-                serde_json::from_slice(&decode_body).map_err(|e| PDRouterError::NetworkError {
+-                    message: format!("Failed to parse decode response as JSON: {}", e),
++            let mut decode_json: Value = serde_json::from_slice(&decode_body).map_err(|e| {
++                RouterMetrics::record_pd_error("decode_response_protocol");
++                if status.is_success() {
++                    RouterMetrics::record_pd_decode_error(&decode_base_url);
++                }
++                PDRouterError::BackendProtocolError {
++                    reason: format!("Failed to parse decode response as JSON: {}", e),
++                }
++            })?;
++
++            if let Some(routed_request) = routed_request {
++                merge_routed_experts_in_response(
++                    &prefill_response_json,
++                    &mut decode_json,
++                    routed_request,
++                )
++                .map_err(|reason| {
++                    // Request totals and duration were recorded above. Only add
++                    // failure metrics here; non-2xx D responses are already counted.
++                    RouterMetrics::record_pd_error("routed_experts_merge");
++                    if status.is_success() {
++                        RouterMetrics::record_pd_decode_error(&decode_base_url);
++                    }
++                    PDRouterError::BackendProtocolError { reason }
+                 })?;
++            }
+ 
+             // Merge logprobs from prefill into decode response
+-            let merged =
+-                logprobs_merge::merge_logprobs_in_json(&prefill_response_json, &mut decode_json);
+-            if merged {
+-                debug!("Successfully merged logprobs from prefill and decode responses");
+-            } else {
+-                warn!("No logprobs were merged (might be expected if logprobs not in response)");
++            if needs_logprobs {
++                let merged = logprobs_merge::merge_logprobs_in_json(
++                    &prefill_response_json,
++                    &mut decode_json,
++                );
++                if merged {
++                    debug!("Successfully merged logprobs from prefill and decode responses");
++                } else {
++                    warn!(
++                        "No logprobs were merged (might be expected if logprobs not in response)"
++                    );
++                }
+             }
+ 
+             // Serialize merged response
+@@ -2325,7 +2617,7 @@ impl RouterTrait for VllmPDRouter {
+                         e
+                     );
+                     (
+-                        StatusCode::INTERNAL_SERVER_ERROR,
++                        e.status_code(),
+                         format!("Transparent proxy request failed: {}", e),
+                     )
+                         .into_response()
+@@ -2356,6 +2648,352 @@ mod tests {
+     use super::*;
+     use serde_json::json;
+ 
++    fn routed_experts_fixture(rows: &[u8]) -> String {
++        use base64::{engine::general_purpose::STANDARD, Engine as _};
++
++        let mut header = format!(
++            "{{'descr': '|u1', 'fortran_order': False, 'shape': ({}, 1, 1), }}",
++            rows.len()
++        );
++        let padding = (16 - ((10 + header.len() + 1) % 16)) % 16;
++        header.extend(std::iter::repeat(' ').take(padding));
++        header.push('\n');
++        let mut bytes = b"\x93NUMPY\x01\x00".to_vec();
++        bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
++        bytes.extend_from_slice(header.as_bytes());
++        bytes.extend_from_slice(rows);
++        STANDARD.encode(bytes)
++    }
++
++    #[test]
++    fn routed_experts_response_uses_actual_decode_tokens_and_prefill_seam() {
++        for prefill_rows in [&[7, 8][..], &[7, 8, 9][..]] {
++            let prefill = json!({"choices": [{
++                "routed_experts": routed_experts_fixture(prefill_rows),
++                "token_ids": [99]
++            }]});
++            // Reported usage must not replace the actual returned token count.
++            let mut decode = json!({
++                "choices": [{
++                    "routed_experts": routed_experts_fixture(if prefill_rows.len() == 2 {
++                        &[22][..]
++                    } else {
++                        &[][..]
++                    }),
++                    "token_ids": [4]
++                }],
++                "usage": {"completion_tokens": 128}
++            });
++            merge_routed_experts_in_response(
++                &prefill,
++                &mut decode,
++                RoutedExpertsRequest {
++                    prompt_len: 3,
++                    prompt_start: 0,
++                },
++            )
++            .unwrap();
++            let expected = if prefill_rows.len() == 2 {
++                vec![7, 8, 22]
++            } else {
++                vec![7, 8, 9]
++            };
++            assert_eq!(
++                decode["choices"][0]["routed_experts"],
++                routed_experts_fixture(&expected)
++            );
++            assert_eq!(decode["choices"][0]["token_ids"], json!([4]));
++        }
++    }
++
++    #[test]
++    fn routed_experts_response_normalizes_decode_overlap() {
++        // A complete P response plus D's N-1 seam has one extra row; the
++        // router drops only D's first row before returning the merged array.
++        let prefill = json!({
++            "choices": [{"routed_experts": routed_experts_fixture(&[7, 8, 9])}]
++        });
++        let mut decode = json!({
++            "choices": [{
++                "routed_experts": routed_experts_fixture(&[90, 91]),
++                "token_ids": [4, 5]
++            }]
++        });
++        merge_routed_experts_in_response(
++            &prefill,
++            &mut decode,
++            RoutedExpertsRequest {
++                prompt_len: 3,
++                prompt_start: 0,
++            },
++        )
++        .unwrap();
++        assert_eq!(
++            decode["choices"][0]["routed_experts"],
++            routed_experts_fixture(&[7, 8, 9, 91])
++        );
++
++        // A truncated P response has no overlap to remove: D supplies the
++        // missing prompt seam and the generated row directly.
++        let prefill = json!({
++            "choices": [{"routed_experts": routed_experts_fixture(&[7, 8])}]
++        });
++        let mut decode = json!({
++            "choices": [{
++                "routed_experts": routed_experts_fixture(&[90, 91]),
++                "token_ids": [4, 5]
++            }]
++        });
++        merge_routed_experts_in_response(
++            &prefill,
++            &mut decode,
++            RoutedExpertsRequest {
++                prompt_len: 3,
++                prompt_start: 0,
++            },
++        )
++        .unwrap();
++        assert_eq!(
++            decode["choices"][0]["routed_experts"],
++            routed_experts_fixture(&[7, 8, 90, 91])
++        );
++    }
++
++    #[test]
++    fn routed_experts_response_rejects_missing_suffix_without_mutating_response() {
++        for prefill_rows in [&[7, 8][..], &[7, 8, 9][..]] {
++            let prefill = json!({"choices": [{
++                "routed_experts": routed_experts_fixture(prefill_rows)
++            }]});
++            let mut decode = json!({"choices": [{
++                "routed_experts": routed_experts_fixture(&[22]),
++                "token_ids": [4, 5, 6]
++            }]});
++            let original = decode.clone();
++            assert!(merge_routed_experts_in_response(
++                &prefill,
++                &mut decode,
++                RoutedExpertsRequest {
++                    prompt_len: 3,
++                    prompt_start: 0,
++                },
++            )
++            .is_err());
++            assert_eq!(decode, original);
++        }
++    }
++
++    #[test]
++    fn routed_experts_response_does_not_require_decode_prefix_routing() {
++        for prefill_rows in [&[7, 8][..], &[7, 8, 9][..]] {
++            let prefill = json!({"choices": [{
++                "routed_experts": routed_experts_fixture(prefill_rows)
++            }]});
++            // No P-owned prefix appears in D's response, even when its KV
++            // came from an earlier transfer with no accompanying routing.
++            let suffix_rows = [0, 23, 24];
++            let suffix = &suffix_rows[..5 - prefill_rows.len()];
++            let mut decode = json!({"choices": [{
++                "routed_experts": routed_experts_fixture(suffix),
++                "token_ids": [4, 5, 6]
++            }]});
++            merge_routed_experts_in_response(
++                &prefill,
++                &mut decode,
++                RoutedExpertsRequest {
++                    prompt_len: 3,
++                    prompt_start: 0,
++                },
++            )
++            .unwrap();
++            let expected = [prefill_rows.to_vec(), suffix.to_vec()].concat();
++            assert_eq!(
++                decode["choices"][0]["routed_experts"],
++                routed_experts_fixture(&expected)
++            );
++            assert_eq!(decode["choices"][0]["token_ids"], json!([4, 5, 6]));
++        }
++    }
++
++    #[test]
++    fn prefill_routed_experts_presence_controls_replay_detection() {
++        assert!(!detect_prefill_routed_experts(&json!({
++            "choices": [{"routed_experts": null}]
++        }))
++        .unwrap());
++        assert!(!detect_prefill_routed_experts(&json!({
++            "choices": [{"token_ids": [1]}]
++        }))
++        .unwrap());
++        assert!(detect_prefill_routed_experts(&json!({
++            "choices": [{"routed_experts": routed_experts_fixture(&[1])}]
++        }))
++        .unwrap());
++        assert!(detect_prefill_routed_experts(&json!({
++            "choices": [{"routed_experts": ""}]
++        }))
++        .is_err());
++        assert!(detect_prefill_routed_experts(&json!({
++            "choices": [{"routed_experts": 1}]
++        }))
++        .is_err());
++    }
++
++    #[test]
++    fn routed_experts_request_defaults_to_one_and_validates_after_detection() {
++        let request = json!({
++            "token_ids": [1, 2, 3],
++            "sampling_params": {"max_tokens": 4}
++        });
++        assert_eq!(
++            validate_routed_experts_request(&request, "/inference/v1/generate").unwrap(),
++            RoutedExpertsRequest {
++                prompt_len: 3,
++                prompt_start: 0,
++            }
++        );
++        let forwarded = VllmPDRouter::prepare_prefill_request(request, "/inference/v1/generate");
++        assert!(forwarded.get("return_routed_experts").is_none());
++        assert!(forwarded["sampling_params"]["extra_args"].is_null());
++    }
++
++    #[test]
++    fn routed_experts_decode_rejects_bad_prefill_before_decode() {
++        for prefill in [
++            json!({}),
++            json!({"choices": [{"routed_experts": routed_experts_fixture(&[7])}]}),
++            json!({
++                "choices": [{
++                    "finish_reason": "error",
++                    "routed_experts": routed_experts_fixture(&[7, 8, 9])
++                }]
++            }),
++        ] {
++            assert!(validate_routed_experts_decode(
++                &prefill,
++                RoutedExpertsRequest {
++                    prompt_len: 3,
++                    prompt_start: 0,
++                },
++            )
++            .is_err());
++        }
++    }
++
++    #[test]
++    fn routed_experts_response_rejects_missing_data_and_wrong_choice() {
++        let prefill = json!({"choices": [{
++            "index": 0, "routed_experts": routed_experts_fixture(&[7, 8, 9])
++        }]});
++        for mut decode in [
++            json!({"choices": [{"token_ids": [4]}]}),
++            json!({"choices": [{
++                "index": 1, "routed_experts": routed_experts_fixture(&[]), "token_ids": [4]
++            }]}),
++            json!({"choices": [{
++                "finish_reason": "error", "routed_experts": routed_experts_fixture(&[]), "token_ids": [4]
++            }]}),
++        ] {
++            let original = decode.clone();
++            assert!(merge_routed_experts_in_response(
++                &prefill,
++                &mut decode,
++                RoutedExpertsRequest {
++                    prompt_len: 3,
++                    prompt_start: 0,
++                },
++            )
++            .is_err());
++            assert_eq!(decode, original);
++        }
++    }
++
++    #[test]
++    fn routed_experts_request_rejects_multiple_choices_and_streaming() {
++        let multiple = json!({
++            "token_ids": [1],
++            "sampling_params": {"n": 2}
++        });
++        assert!(validate_routed_experts_request(&multiple, "/inference/v1/generate").is_err());
++
++        let streaming = json!({
++            "token_ids": [1],
++            "stream": true
++        });
++        assert!(validate_routed_experts_request(&streaming, "/inference/v1/generate").is_err());
++
++        let suffix = json!({
++            "token_ids": [1],
++            "sampling_params": {"routed_experts_prompt_start": 1}
++        });
++        assert_eq!(
++            validate_routed_experts_request(&suffix, "/inference/v1/generate").unwrap(),
++            RoutedExpertsRequest {
++                prompt_len: 1,
++                prompt_start: 1,
++            }
++        );
++    }
++
++    #[test]
++    fn routed_experts_request_validates_effective_nested_sampling_params() {
++        // GenerateRequest ignores these top-level fields. They must not mask
++        // the parameters that the backend actually reads from sampling_params.
++        for sampling in [
++            json!({"n": 2}),
++            json!({"n": "1"}),
++            json!({"routed_experts_prompt_start": null}),
++        ] {
++            let request = json!({
++                "token_ids": [1, 2, 3],
++                "n": 1, "routed_experts_prompt_start": 0,
++                "sampling_params": sampling,
++            });
++            assert!(validate_routed_experts_request(&request, "/inference/v1/generate").is_err());
++        }
++
++        for sampling in [json!({}), json!({"n": 1, "routed_experts_prompt_start": 0})] {
++            let request = json!({
++                "token_ids": [1, 2, 3],
++                "n": 2, "routed_experts_prompt_start": 1,
++                "sampling_params": sampling,
++            });
++            let original = request.clone();
++            assert_eq!(
++                validate_routed_experts_request(&request, "/inference/v1/generate").unwrap(),
++                RoutedExpertsRequest {
++                    prompt_len: 3,
++                    prompt_start: 0,
++                }
++            );
++            assert_eq!(request, original);
++        }
++
++        let request = json!({
++            "token_ids": [1, 2, 3],
++            "n": 2,
++            "routed_experts_prompt_start": 1,
++            "sampling_params": {"n": 1, "routed_experts_prompt_start": 1},
++        });
++        assert_eq!(
++            validate_routed_experts_request(&request, "/inference/v1/generate").unwrap(),
++            RoutedExpertsRequest {
++                prompt_len: 3,
++                prompt_start: 1,
++            }
++        );
++    }
++
++    #[test]
++    fn routed_experts_validation_rejects_non_generate_endpoint() {
++        let request = json!({
++            "messages": [{"role": "user", "content": "hello"}],
++            "stream": true,
++            "sampling_params": {"n": 2}
++        });
++        assert!(validate_routed_experts_request(&request, "/v1/chat/completions").is_err());
++    }
++
+     // --- OpenAI-style endpoint tests (chat/completions, completions) ---
+ 
+     #[test]

@@ -1,2 +1,6 @@
 multimodal_rl/flux_grpo/ffmpeg-decord
 __pycache__/
+
+# Local FLA-NPU download cache (keep .gitkeep tracked).
+vime-forge/docker/fla-wheels/*.whl
+vime-forge/docker/fla-wheels/*.part

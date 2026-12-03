@@ -1,0 +1,61 @@
+﻿schema: 1
+release:
+  name: cann-recipes-train
+  version: master_20261203
+
+components:
+  # Temporary fork for indexer_quant_cache MXFP4 scale support.
+  # Follow-up: migrate to cann/ops-transformer after the equivalent change is
+  # available upstream and the operator build and RL smoke tests pass.
+  ops_transformer:
+    repo: https://gitcode.com/qq_37913898/ops-transformer.git
+    ref: feat/indexer-mxfp4-scale-alg-20261111
+    commit: af450690182b90c30420594b53d1dbd8c3a5e64c
+  vllm:
+    repo: https://github.com/vllm-project/vllm.git
+    ref: releases/v0.30.0
+    commit: ced6857afa0ea7b2e3f0846a62e1394e90f15607
+  vllm_ascend:
+    repo: https://github.com/vllm-project/vllm-ascend.git
+    ref: rfc/vllm_cann
+    commit: 7e37e29a7803d6897a7113088e2b771f83205bc0
+  vllm_router:
+    repo: https://github.com/vllm-project/router.git
+    ref: refs/tags/v0.1.15
+    commit: 1fbcde7443d75b36befb61bc081f64c2a1f13a4b
+  torchtitan:
+    repo: https://github.com/pytorch/torchtitan.git
+    ref: refs/tags/v0.3.0
+  torchtitan_npu:
+    repo: https://gitcode.com/cann/torchtitan-npu.git
+    commit: 37a9d34b9752366c2245a988ef603bce8b8753a8
+  sgl_kernel_npu:
+    repo: https://github.com/sgl-project/sgl-kernel-npu.git
+    ref: refs/tags/2026.6.0
+  cann: 9.3.0
+  torch:
+    train: '2.14+cpu'
+    rollout: '2.13+cpu'
+  torch_npu:
+    train: '2.14'
+    rollout: '2.13'
+  python: '3.12'
+
+environment:
+  image: ascend_rl_cann9.3.0_dsv4_aarch_950_image:master
+  image_id: sha256:837b9f740a3e846cc9416e272cd693b23429049922d3b05053c2ca0dbc69c7d2
+  architecture: aarch64
+
+patches:
+  npu_directory: vime-forge/docker/npu_patch/
+  files:
+    - path: vllm.patch
+    - path: vllm-ascend.patch
+    - path: vllm-router.patch
+    - path: torchtitan-npu.patch
+
+validation:
+  patch_check: passed
+  import_smoke: passed
+  train_smoke: passed
+  checkpoint_restore: passed

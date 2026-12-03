@@ -33,6 +33,19 @@ index 76fae7ffd..144766f1f 100644
  )
  
  if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
+diff --git a/csrc/attention/quant_lightning_indexer_v2/torch_extension/quant_lightning_indexer.py b/csrc/attention/quant_lightning_indexer_v2/torch_extension/quant_lightning_indexer.py
+index 2feb5c34a..2bdb54256 100644
+--- a/csrc/attention/quant_lightning_indexer_v2/torch_extension/quant_lightning_indexer.py
++++ b/csrc/attention/quant_lightning_indexer_v2/torch_extension/quant_lightning_indexer.py
+@@ -12,7 +12,7 @@ import torch
+ from cann_ops_transformer.op_builder import OpBuilder, get_as_library
+ from torch.library import impl
+ 
+-QLI_METADATA_SIZE = 1024
++QLI_METADATA_SIZE = 2048
+ QLI_METADATA_OP_NAME = "quant_lightning_indexer_metadata"
+ 
+ 
 diff --git a/csrc/build_aclnn.sh b/csrc/build_aclnn.sh
 index b9dc5b92d..87e5a7726 100755
 --- a/csrc/build_aclnn.sh
@@ -240,7 +253,7 @@ index c399f54a1..0e1c2b969 100644
 +    assert plan.get_dsa_sparse_attn_op() is getattr(namespace, prefix)
 +    assert plan.get_dsa_sparse_attn_metadata_op() is getattr(namespace, prefix + "_metadata")
 diff --git a/tests/ut/attention/test_dsa_v1.py b/tests/ut/attention/test_dsa_v1.py
-index 8d3561bb3..a1819822d 100644
+index 8d3561bb3..b612eab46 100644
 --- a/tests/ut/attention/test_dsa_v1.py
 +++ b/tests/ut/attention/test_dsa_v1.py
 @@ -82,6 +82,13 @@ def _stub_dsa_c_ascend_ops():
@@ -266,6 +279,33 @@ index 8d3561bb3..a1819822d 100644
          model_config=model_config,
          scheduler_config=SimpleNamespace(
              max_num_batched_tokens=16,
+@@ -671,7 +680,7 @@ def test_qli_lengths_refresh_for_each_builder_when_metadata_is_reused():
+ def test_dsa_cp_qli_metadata_uses_host_maxima():
+     builder = _make_cp_builder()
+     seq_lens = torch.tensor([8, 6], dtype=torch.int32)
+-    generated_metadata = torch.arange(1024, dtype=torch.int32)
++    generated_metadata = torch.arange(DSA_METADATA_BUFFER_SIZE, dtype=torch.int32)
+ 
+     with patch.object(
+         torch.ops._C_ascend,
+@@ -783,7 +792,7 @@ def _make_dsa_cp_metadata(sas_metadata: torch.Tensor) -> AscendDSACPMetadata:
+         sin={"layer": torch.zeros((1, 1, 1, 2))},
+         cos={"layer": torch.ones((1, 1, 1, 2))},
+         sas_metadata=sas_metadata,
+-        qli_metadata=torch.zeros(1024, dtype=torch.int32),
++        qli_metadata=torch.zeros(DSA_METADATA_BUFFER_SIZE, dtype=torch.int32),
+         cu_cmp_seqlen_list=torch.tensor([0, 1], dtype=torch.int32),
+         start_pos=torch.zeros(1, dtype=torch.int32),
+         dspark_swa_indices=None,
+@@ -811,7 +820,7 @@ def test_dsa_cp_indexer_waits_before_qli_consumer(monkeypatch):
+     impl.weights_proj = MagicMock(return_value=torch.ones((1, 1)))
+     impl.indexer_softmax_scale = 1.0
+     impl.index_topk = 1
+-    qli_metadata = torch.zeros(1024, dtype=torch.int32)
++    qli_metadata = torch.zeros(DSA_METADATA_BUFFER_SIZE, dtype=torch.int32)
+     indexer_cache = SimpleNamespace(
+         req_metadata=SimpleNamespace(
+             qli_metadata=qli_metadata,
 @@ -845,7 +854,7 @@ def test_dsa_cp_indexer_waits_before_qli_consumer(monkeypatch):
      )
      for name in ("prepare_dsa_indexer_weights", "prepare_dsa_indexer_query_scale", "prepare_dsa_indexer_key_scale"):
@@ -275,7 +315,7 @@ index 8d3561bb3..a1819822d 100644
      monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2", run_indexer, raising=False)
      monkeypatch.setattr("vllm_ascend.attention.context_parallel.dsa_cp.rotate_activation", lambda value, _: value)
      monkeypatch.setattr("vllm_ascend.attention.context_parallel.dsa_cp.wait_for_device_metadata", record_wait)
-@@ -891,6 +900,11 @@ def test_dsa_cp_attention_waits_before_sas_consumer(compress_ratio: int, monkeyp
+@@ -891,11 +900,16 @@ def test_dsa_cp_attention_waits_before_sas_consumer(compress_ratio: int, monkeyp
      impl.compressor_ape = torch.empty(0)
      impl.compressor_norm = SimpleNamespace(weight=torch.empty(0))
      impl.compressor_norm_eps = 1e-6
@@ -287,6 +327,13 @@ index 8d3561bb3..a1819822d 100644
      impl.indexer = SimpleNamespace(skip_topk=False, use_index_cache=False)
      impl.vllm_config = MagicMock()
  
+-    swa_sas = torch.zeros(1024, dtype=torch.int32)
+-    compressor_sas = torch.ones(1024, dtype=torch.int32)
++    swa_sas = torch.zeros(DSA_METADATA_BUFFER_SIZE, dtype=torch.int32)
++    compressor_sas = torch.ones(DSA_METADATA_BUFFER_SIZE, dtype=torch.int32)
+     swa_metadata = _make_dsa_cp_metadata(swa_sas)
+     compressor_metadata = _make_dsa_cp_metadata(compressor_sas)
+     layer_metadata = AscendDSACPLayerMetadata(
 @@ -914,6 +928,12 @@ def test_dsa_cp_attention_waits_before_sas_consumer(compress_ratio: int, monkeyp
  
      def run_attention(*args, **kwargs):
@@ -2251,7 +2298,7 @@ index 6b9b985f3..073450a90 100644
  
  _MOE_COMM_SELECTORS = {
 diff --git a/vllm_ascend/attention/context_parallel/dsa_cp.py b/vllm_ascend/attention/context_parallel/dsa_cp.py
-index cc53a00c7..9a758416f 100644
+index cc53a00c7..e36fb301d 100644
 --- a/vllm_ascend/attention/context_parallel/dsa_cp.py
 +++ b/vllm_ascend/attention/context_parallel/dsa_cp.py
 @@ -6,6 +6,10 @@ import torch
@@ -2276,6 +2323,17 @@ index cc53a00c7..9a758416f 100644
  from vllm_ascend.ops.rope_dsv4 import RopeDataProxy, get_cos_and_sin_dsa, get_full_cos_and_sin_dsa
  from vllm_ascend.ops.triton.dsa_cp import BUILD_LOCAL_METADATA_BLOCK_SIZE, build_local_metadata_triton
  from vllm_ascend.quantization.methods import AscendLinearScheme, AscendW8A8DynamicLinearMethod
+@@ -72,8 +79,8 @@ if TYPE_CHECKING:
+ # Legacy DSA-CP implementation (TP/SP group)
+ # =============================================================================
+ 
+-# Fixed-size contract required by the underlying _C_ascend ops (must be exactly 1024).
+-SAS_METADATA_SIZE = 1024
++# Fixed-size contract required by the underlying _C_ascend ops (must be exactly 2048).
++SAS_METADATA_SIZE = 2048
+ 
+ 
+ def restore_tp_heads(output, tp_group):
 @@ -115,6 +122,13 @@ def rotate_activation(x: torch.Tensor, hadamard: torch.Tensor) -> torch.Tensor:
      return hadamard_transform_ref(x, hadamard=hadamard, scale=hidden_size**-0.5)
  
@@ -2311,7 +2369,17 @@ index cc53a00c7..9a758416f 100644
  @dataclass
  class DSACPMetadata:
      """Context-parallel metadata for sequence-sharded DSA execution."""
-@@ -1381,23 +1381,19 @@ class AscendDSACPMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+@@ -1350,7 +1350,8 @@ class AscendDSACPMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+ 
+             metadata = metadata_op(**kw)
+         self.common_ratio_to_sas_metadata[cache_key] = metadata
+-        self.req_sas_metadata[:SAS_METADATA_SIZE] = metadata
++        self.req_sas_metadata.zero_()
++        self.req_sas_metadata[: metadata.numel()].copy_(metadata)
+         return self.req_sas_metadata[:SAS_METADATA_SIZE]
+ 
+     def _build_qli_metadata(
+@@ -1381,26 +1382,23 @@ class AscendDSACPMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
          metadata = self.common_ratio_to_sas_metadata.get(cache_key)
  
          if metadata is None:
@@ -2342,8 +2410,13 @@ index cc53a00c7..9a758416f 100644
 -                device=str(self.seqused_q.device),
              )
          self.common_ratio_to_sas_metadata[cache_key] = metadata
-         self.req_qli_metadata[:SAS_METADATA_SIZE] = metadata
-@@ -1528,6 +1524,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+-        self.req_qli_metadata[:SAS_METADATA_SIZE] = metadata
++        self.req_qli_metadata.zero_()
++        self.req_qli_metadata[: metadata.numel()].copy_(metadata)
+         return self.req_qli_metadata[:SAS_METADATA_SIZE]
+ 
+     def build_for_graph_capture(
+@@ -1528,6 +1526,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
              self.compressor_wkv = self.compressor.wkv
              self.compressor_wgate = self.compressor.wgate
              self.compressor_norm = self.compressor.norm
@@ -2351,7 +2424,7 @@ index cc53a00c7..9a758416f 100644
              self.compressor_norm_eps = self.compressor.norm_eps
  
      def _get_layer_metadata(
-@@ -1797,7 +1794,9 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -1797,7 +1796,9 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
              if isinstance(wo_a_method, AscendUnquantizedLinearMethod):
                  o = torch.bmm(o.transpose(0, 1), self._get_batched_wo_a_weight(o_proj_groups)).transpose(0, 1)
              else:
@@ -2362,7 +2435,7 @@ index cc53a00c7..9a758416f 100644
                  o = torch_npu.npu_transpose_quant_batchmatmul(
                      o,
                      self._get_batched_wo_a_weight(o_proj_groups),
-@@ -1881,7 +1880,9 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -1881,7 +1882,9 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
  
          if can_fuse_q_norm_mx_quant:
              q_a = self.wq_a(hidden_states_local)
@@ -2373,7 +2446,7 @@ index cc53a00c7..9a758416f 100644
              q = self.wq_b.quant_method.apply(
                  self.wq_b,
                  (q_b_quant, q_b_scale),
-@@ -1891,7 +1892,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -1891,7 +1894,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
              qr_pertoken_scale_local = None
          elif is_w8a8:
              q_a = self.wq_a(hidden_states_local)
@@ -2382,7 +2455,7 @@ index cc53a00c7..9a758416f 100644
                  q_a, self.q_norm.weight, epsilon=self.eps
              )
              q = torch_npu.npu_quant_matmul(
-@@ -1910,7 +1911,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -1910,7 +1913,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
          q = q.unflatten(-1, (self.num_heads, self.head_dim))
  
          q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
@@ -2391,7 +2464,7 @@ index cc53a00c7..9a758416f 100644
              q.unsqueeze(1),
              local_cos,
              local_sin,
-@@ -1924,7 +1925,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -1924,7 +1927,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
          kv = self.kv_norm(kv)
          assert self.rope_head_dim is not None
          kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
@@ -2400,7 +2473,7 @@ index cc53a00c7..9a758416f 100644
              kv.unsqueeze(1),
              cos[: kv.shape[0]],
              sin[: kv.shape[0]],
-@@ -1975,25 +1976,25 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -1975,25 +1978,25 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
              compress_cos, compress_sin, compress_slot_mapping = self._compute_compressor_metadata(
                  compressor_attn_metadata.req_metadata,
              )
@@ -2434,7 +2507,7 @@ index cc53a00c7..9a758416f 100644
              )
  
              if compressed_kv.numel() == 0:
-@@ -2028,6 +2029,11 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -2028,6 +2031,11 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
              **extra_attn_kwargs,
          )
  
@@ -2446,7 +2519,7 @@ index cc53a00c7..9a758416f 100644
          if self.compress_ratio <= 1:
              wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(swa_metadata.req_metadata.sas_metadata))
              record_attention_compute_start()
-@@ -2055,7 +2061,6 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -2055,7 +2063,6 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
                  ori_block_table=swa_metadata.req_metadata.block_table,
                  cmp_block_table=compressor_req_metadata.block_table,
                  metadata=req_metadata.sas_metadata,
@@ -2454,7 +2527,7 @@ index cc53a00c7..9a758416f 100644
                  **common_attn_kwargs,
              )[0]
          else:
-@@ -2074,7 +2079,6 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -2074,7 +2081,6 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
                  ori_block_table=swa_metadata.req_metadata.block_table,
                  cmp_block_table=compressor_req_metadata.block_table,
                  metadata=compressor_req_metadata.sas_metadata,
@@ -2462,7 +2535,7 @@ index cc53a00c7..9a758416f 100644
                  **common_attn_kwargs,
              )[0]
          return attn_output
-@@ -2089,17 +2093,16 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -2089,17 +2095,16 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
          assert attn_metadata.req_metadata is not None
          req_metadata = attn_metadata.req_metadata
          cp_metadata = req_metadata.cp_metadata
@@ -2482,7 +2555,7 @@ index cc53a00c7..9a758416f 100644
          )
  
          if self.tp_size == 1 or skip_all_to_all:
-@@ -2128,25 +2131,25 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -2128,25 +2133,25 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
          compressed_cos, compressed_sin, indexer_slot_mapping = self._compute_compressor_metadata(
              indexer_kv_scale_metadata.req_metadata,
          )
@@ -2516,16 +2589,18 @@ index cc53a00c7..9a758416f 100644
          )
  
          if kv.numel() == 0:
-@@ -2157,7 +2160,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -2157,8 +2162,9 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
          _, kv_scale = DeviceOperator.indexer_quant_scatter_part1(
              kv,
              indexer_k_cache,
 -            indexer_full_cache,
 +            indexer_scale_cache,
              indexer_slot_mapping,
++            self.indexer.use_mxfp4,
          )
          if kv_scale is not None:
-@@ -2198,7 +2201,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+             DeviceOperator.dsa_indexer_scatter_scale_part3(
+@@ -2198,7 +2204,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
          else:
              q = self.inderxer_wq_b(qr)
          q = q.view(-1, self.indexer_heads, self.indexcom_head_dim)
@@ -2534,7 +2609,13 @@ index cc53a00c7..9a758416f 100644
              q.unsqueeze(1),
              cos,
              sin,
-@@ -2213,15 +2216,9 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -2208,20 +2214,14 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+         q = rotate_activation(q, indexer_kv_scale_metadata.hadamard)
+         weights = self.weights_proj(x) * (self.indexer_softmax_scale * self.indexer_heads**-0.5)
+ 
+-        q, q_scale = DeviceOperator.indexer_quantize_query(q)
++        q, q_scale = DeviceOperator.indexer_quantize_query(q, self.indexer.use_mxfp4)
+ 
          assert indexer_kv_scale_metadata.req_metadata is not None
          dsa_meta = indexer_kv_scale_metadata.req_metadata
          wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(dsa_meta.qli_metadata))
@@ -2552,7 +2633,7 @@ index cc53a00c7..9a758416f 100644
              seqused_k=dsa_meta.qli_seqused_k,
              cmp_residual_k=dsa_meta.qli_cmp_residual_k,
              block_table=dsa_meta.block_table,
-@@ -2232,6 +2229,16 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
+@@ -2232,6 +2232,16 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
              cmp_ratio=4,
              return_value=0,
          )
@@ -2569,7 +2650,7 @@ index cc53a00c7..9a758416f 100644
          return topk_idxs
  
  
-@@ -2801,7 +2808,7 @@ class AscendDSAPCPImpl(dsa_v1.AscendDSAImpl):
+@@ -2801,7 +2811,7 @@ class AscendDSAPCPImpl(dsa_v1.AscendDSAImpl):
              1,
              self.nope_head_dim + self.rope_head_dim,
          )
@@ -2651,7 +2732,7 @@ index 27df5b256..068305b9e 100644
          applies_sparse_attn_runtime_kwargs=False,
      )
 diff --git a/vllm_ascend/attention/dsa_v1.py b/vllm_ascend/attention/dsa_v1.py
-index fbcc61288..20a06959f 100644
+index fbcc61288..e54a650bc 100644
 --- a/vllm_ascend/attention/dsa_v1.py
 +++ b/vllm_ascend/attention/dsa_v1.py
 @@ -6,6 +6,10 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
@@ -2674,8 +2755,14 @@ index fbcc61288..20a06959f 100644
  from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
  from vllm_ascend.ops.cv_linear import CVLinearWrapper
  from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
-@@ -82,6 +88,8 @@ else:
- DSA_METADATA_BUFFER_SIZE = 1024
+@@ -78,10 +84,12 @@ else:
+     triton_q_rms = None  # type: ignore
+ 
+ 
+-# The SAS and QLI metadata operators use a fixed 1024-element int32 layout.
+-DSA_METADATA_BUFFER_SIZE = 1024
++# The SAS and QLI metadata operators use a fixed 2048-element int32 layout.
++DSA_METADATA_BUFFER_SIZE = 2048
  CompressorMetadataOutput: TypeAlias = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
  
 +
@@ -2746,7 +2833,17 @@ index fbcc61288..20a06959f 100644
                  ori_win_left=ori_win_left,
                  ori_win_right=ori_win_right,
                  layout_q="TND",
-@@ -1057,23 +1068,17 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+@@ -1033,7 +1044,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+             )
+             metadata_cache[layer_name] = sas_metadata
+ 
+-        self.sas_metadata_buffer[:DSA_METADATA_BUFFER_SIZE] = sas_metadata
++        self.sas_metadata_buffer.zero_()
++        self.sas_metadata_buffer[: sas_metadata.numel()].copy_(sas_metadata)
+         return self.sas_metadata_buffer
+ 
+     def _build_qli_metadata(
+@@ -1057,27 +1069,22 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
  
          qli_metadata = metadata_cache.get("qli")
          if qli_metadata is None:
@@ -2778,7 +2875,13 @@ index fbcc61288..20a06959f 100644
              )
              metadata_cache["qli"] = qli_metadata
  
-@@ -1513,6 +1518,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+-        self.qli_metadata_buffer[:DSA_METADATA_BUFFER_SIZE] = qli_metadata
++        self.qli_metadata_buffer.zero_()
++        self.qli_metadata_buffer[: qli_metadata.numel()].copy_(qli_metadata)
+         return self.qli_metadata_buffer
+ 
+     def enable_device_metadata(self) -> None:
+@@ -1513,6 +1520,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
              sas_seq_lens = seq_lens
              if dspark_swa_indices is not None:
                  sas_seq_lens = torch.minimum(seq_lens, seq_lens_q + self.model_config.hf_config.sliding_window)
@@ -2789,7 +2892,7 @@ index fbcc61288..20a06959f 100644
              result = metadata_op(
                  **metadata_kwargs,
                  num_heads_q=n_local_heads,
-@@ -1528,7 +1537,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+@@ -1528,7 +1539,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                  batch_size=num_reqs,
                  cmp_ratio=1,
                  ori_mask_mode=0 if dspark_swa_indices is not None else 4,
@@ -2797,7 +2900,7 @@ index fbcc61288..20a06959f 100644
                  ori_win_left=ori_win_left,
                  ori_win_right=ori_win_right,
                  layout_q="TND",
-@@ -1764,7 +1772,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -1764,7 +1774,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
      def _wo_a_bmm(self, o_proj_input: torch.Tensor) -> torch.Tensor:
          """Project grouped activations with FP8 or BF16, preserving the 3D layout."""
          if self.support_fp8_attention and _has_weight_scale(self.wo_a):
@@ -2808,7 +2911,7 @@ index fbcc61288..20a06959f 100644
              return torch_npu.npu_transpose_quant_batchmatmul(
                  o_proj_input,
                  self.wo_a.weight,
-@@ -1945,15 +1955,14 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -1945,15 +1957,14 @@ class AscendDSAImpl(AttentionImplBase[Any]):
          cos = req_metadata.cos[layer_name]
          sin = req_metadata.sin[layer_name]
  
@@ -2826,7 +2929,7 @@ index fbcc61288..20a06959f 100644
          )
  
          # o
-@@ -1988,7 +1997,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -1988,7 +1999,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
  
          # q
          if _is_w8a8_dynamic(self.wq_b):
@@ -2835,7 +2938,7 @@ index fbcc61288..20a06959f 100644
                  q_a, self.q_norm.weight, epsilon=self.eps
              )
              q = torch_npu.npu_quant_matmul(
-@@ -2005,7 +2014,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -2005,7 +2016,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
              qr_pertoken_scale = None
          q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
  
@@ -2844,7 +2947,7 @@ index fbcc61288..20a06959f 100644
              q.unsqueeze(1),
              cos,
              sin,
-@@ -2030,7 +2039,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -2030,7 +2041,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
              assert self.rope_head_dim is not None
              kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
  
@@ -2853,7 +2956,7 @@ index fbcc61288..20a06959f 100644
                  kv.unsqueeze(1),
                  cos,
                  sin,
-@@ -2129,7 +2138,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -2129,7 +2140,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
          if can_fuse_q_norm_mx_quant:
              # Fuse q_norm with the MXFP8 dynamic quant (A5): one Vector kernel
              # instead of a BF16 RMSNorm followed by a separate quantize().
@@ -2864,7 +2967,7 @@ index fbcc61288..20a06959f 100644
              qr = None
              qr_pertoken_scale = None
          elif is_prefill:
-@@ -2137,7 +2148,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -2137,7 +2150,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
              q_b_quant, q_b_scale = self.cv_wq_b.quantize(qr)
              qr_pertoken_scale = None
          elif is_w8a8:
@@ -2873,7 +2976,7 @@ index fbcc61288..20a06959f 100644
                  wq_a_result, self.q_norm.weight, epsilon=self.eps
              )
              q_b_quant, q_b_scale = qr, qr_pertoken_scale
-@@ -2162,7 +2173,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -2162,7 +2175,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
              kv = self.kv_norm(kv)
              assert self.rope_head_dim is not None
              kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
@@ -2882,7 +2985,7 @@ index fbcc61288..20a06959f 100644
                  kv.unsqueeze(1),
                  cos,
                  sin,
-@@ -2204,11 +2215,13 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -2204,11 +2217,13 @@ class AscendDSAImpl(AttentionImplBase[Any]):
              with npu_stream_switch(aux_stream, enabled=True):
                  torch.npu.current_stream().wait_event(e_tail_start)
                  overlap_result = tail_overlap_fn()
@@ -2897,7 +3000,7 @@ index fbcc61288..20a06959f 100644
              q.unsqueeze(1),
              cos,
              sin,
-@@ -2319,7 +2332,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -2319,7 +2334,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
              _,
              _,
              _,
@@ -3015,10 +3118,19 @@ index 330ed6e33..c4518451f 100644
              logger.info(
                  "Enabling batch-invariant mode for vLLM on Ascend NPU.",
 diff --git a/vllm_ascend/device/device_op.py b/vllm_ascend/device/device_op.py
-index 857854b3e..6427cf0d8 100644
+index 857854b3e..e69636695 100644
 --- a/vllm_ascend/device/device_op.py
 +++ b/vllm_ascend/device/device_op.py
-@@ -91,16 +91,15 @@ class BaseDeviceAdaptor:
+@@ -39,8 +39,6 @@ if TYPE_CHECKING:
+ 
+ ACL_HOST_REG_MAPPED = 0x2
+ ACL_HOST_REG_PINNED = 0x10000000
+-
+-
+ if HAS_TRITON:
+     from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
+ else:
+@@ -91,16 +89,15 @@ class BaseDeviceAdaptor:
          """Adapt rank and inverse-RoPE arguments without copying the destination."""
          work = x.unsqueeze(-2) if x.ndim == 2 else x
          work = work.unsqueeze(1) if work.ndim == 3 else work
@@ -3040,7 +3152,7 @@ index 857854b3e..6427cf0d8 100644
          )
          return x
  
-@@ -262,6 +261,8 @@ class BaseDeviceAdaptor:
+@@ -262,6 +259,8 @@ class BaseDeviceAdaptor:
              expert_tokens_num_flag=expert_tokens_num_flag,
              active_expert_range=active_expert_range,
              quant_mode=quant_mode,
@@ -3049,7 +3161,7 @@ index 857854b3e..6427cf0d8 100644
          )
  
      @staticmethod
-@@ -283,9 +284,10 @@ class BaseDeviceAdaptor:
+@@ -283,9 +282,10 @@ class BaseDeviceAdaptor:
          eps: float = 1e-20,
          bias_opt: torch.Tensor | None = None,
      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -3062,7 +3174,7 @@ index 857854b3e..6427cf0d8 100644
              k_group=k_group,
              group_count=group_count,
              group_select_mode=group_select_mode,
-@@ -294,7 +296,6 @@ class BaseDeviceAdaptor:
+@@ -294,7 +294,6 @@ class BaseDeviceAdaptor:
              out_flag=out_flag,
              routed_scaling_factor=routed_scaling_factor,
              eps=eps,
@@ -3070,7 +3182,7 @@ index 857854b3e..6427cf0d8 100644
          )
          return topk_weights, topk_ids.to(torch.int32), out
  
-@@ -343,6 +344,22 @@ class BaseDeviceAdaptor:
+@@ -343,6 +342,22 @@ class BaseDeviceAdaptor:
  
          return hidden_states, dynamic_scale
  
@@ -3093,7 +3205,7 @@ index 857854b3e..6427cf0d8 100644
      @staticmethod
      def npu_grouped_matmul_swiglu_quant(
          *,
-@@ -615,7 +632,7 @@ class BaseDeviceAdaptor:
+@@ -615,7 +630,7 @@ class BaseDeviceAdaptor:
          # torch.cat allocates a fresh contiguous output, so no extra
          # .contiguous() pass is needed here.
          query = torch.cat([ql_nope, q_pe], dim=-1)
@@ -3102,7 +3214,7 @@ index 857854b3e..6427cf0d8 100644
              query=query,
              key=kv,
              value=kv,
-@@ -634,10 +651,34 @@ class BaseDeviceAdaptor:
+@@ -634,10 +649,34 @@ class BaseDeviceAdaptor:
              key_quant_mode=2,
              value_quant_mode=2,
              rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
@@ -3113,7 +3225,7 @@ index 857854b3e..6427cf0d8 100644
 +    @staticmethod
 +    def dsa_compressor(*args, **kwargs):
 +        from cann_ops_transformer.ops import compressor
-+        
++
 +        rope_head_dim = kwargs.pop("rope_head_dim")
 +        compressor_head_dim = kwargs.pop("compressor_head_dim")
 +        compressor_norm_weight = kwargs.pop("compressor_norm_weight")
@@ -3139,7 +3251,7 @@ index 857854b3e..6427cf0d8 100644
  
      @staticmethod
      def dsa_kv_compress_scatter(cache, x, slot_mapping):
-@@ -768,6 +809,7 @@ class BaseDeviceAdaptor:
+@@ -768,6 +807,7 @@ class BaseDeviceAdaptor:
          Non-A5: indexer_full_cache is always None.
          All devices: unused slots are None.
          """
@@ -3147,7 +3259,7 @@ index 857854b3e..6427cf0d8 100644
          idx_full = 6  # 7th element (indexer_full_cache), A5 only
          full_cache = kv_cache[idx_full] if len(kv_cache) > idx_full else None
          if compress_ratio == 4:
-@@ -1008,6 +1050,7 @@ class BaseDeviceAdaptor:
+@@ -1008,6 +1048,7 @@ class BaseDeviceAdaptor:
  
  
  class A5DeviceAdaptor(BaseDeviceAdaptor):
@@ -3155,7 +3267,7 @@ index 857854b3e..6427cf0d8 100644
      @staticmethod
      def compute_gate_logits(
          hidden_states: torch.Tensor,
-@@ -1015,9 +1058,11 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
+@@ -1015,9 +1056,11 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
          weight_fp32: torch.Tensor | None = None,
          prepared_input: torch.Tensor | None = None,
      ) -> torch.Tensor:
@@ -3170,7 +3282,7 @@ index 857854b3e..6427cf0d8 100644
          return torch_npu.npu_fused_matmul(
              hidden_states,
              weight.t(),
-@@ -1304,44 +1349,27 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
+@@ -1304,44 +1347,27 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
          return hidden_states, A5DeviceAdaptor.maybe_normalize_mxfp_scale_layout(dynamic_scale)
  
      @staticmethod
@@ -3234,7 +3346,7 @@ index 857854b3e..6427cf0d8 100644
          )
  
      @staticmethod
-@@ -1518,6 +1546,21 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
+@@ -1518,46 +1544,113 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
              value=value,
          )
  
@@ -3256,7 +3368,23 @@ index 857854b3e..6427cf0d8 100644
      # ===== Indexer Quant + Scatter =====
  
      @staticmethod
-@@ -1527,37 +1570,55 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
+-    def indexer_quantize_query(q):
+-        """Quantize indexer query. A5: fp8 quant, no extra scale conversion."""
++    def indexer_quantize_query(q, is_mxfp4: bool = False):
++        """Quantize indexer query in the selected A5 LI format."""
++        if is_mxfp4:
++            original_shape = q.shape
++            packed, scale = torch_npu.npu_dynamic_mx_quant(
++                q,
++                dst_type=torch_npu.float4_e2m1fn_x2,
++                axis=-1,
++                block_size=32,
++                round_mode="rint",
++                scale_alg=2,
++            )
++            scale = scale.view(*original_shape[:-1], original_shape[-1] // 64, 2)
++            return packed.view(torch.uint8), scale.view(torch.float8_e8m0fnu)
+         q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
          return q_quant, q_scale
  
      @staticmethod
@@ -3265,6 +3393,7 @@ index 857854b3e..6427cf0d8 100644
 -        On A5, the fused op handles kv quantization, k_cache scatter, and
 -        scale_cache scatter internally. q is quantized separately for use
 -        by lightning_indexer."""
+-        q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
 +    def indexer_quant_scatter(
 +        q,
 +        kv,
@@ -3272,10 +3401,11 @@ index 857854b3e..6427cf0d8 100644
 +        indexer_scale_cache,
 +        indexer_full_cache,
 +        slot_mapping,
++        is_mxfp4: bool = False,
 +    ):
 +        """Quantize q (fp8) and scatter kv via indexer_quant_cache.
 +        Uses separate k_cache and scale_cache tensors."""
-         q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
++        q, q_scale = DeviceOperator.indexer_quantize_query(q, is_mxfp4)
  
          kv_out = kv
          kv_scale_out = None
@@ -3285,6 +3415,16 @@ index 857854b3e..6427cf0d8 100644
 -                x=kv,
 -                slot_mapping=slot_mapping,
 -                layout=2,
++            if is_mxfp4:
++                torch.ops.cann_ops_transformer.indexer_quant_cache(
++                    cache=indexer_k_cache,
++                    cache_scale=indexer_scale_cache,
++                    x=kv.reshape(-1, kv.shape[-1]),
++                    slot_mapping=slot_mapping.view(-1),
++                    quant_mode="mxfp4",
++                    scale_alg=1,
++                )
++                return q, q_scale, kv, None
 +            quantized_kv, kv_scale = torch_npu.npu_dynamic_quant(kv, dst_type=torch.float8_e4m3fn)
 +            torch.ops.cann_ops_transformer.indexer_quant_cache(
 +                cache=indexer_k_cache,
@@ -3307,6 +3447,7 @@ index 857854b3e..6427cf0d8 100644
 +        indexer_k_cache,
 +        indexer_scale_cache,
 +        slot_mapping,
++        is_mxfp4: bool = False,
 +    ):
          """Part1 of multi-stream indexer scatter.
 -        A5: fused indexer_compress_epilog_v2 handles both k_cache and scale_cache.
@@ -3319,6 +3460,16 @@ index 857854b3e..6427cf0d8 100644
 -            x=kv,
 -            slot_mapping=slot_mapping,
 -            layout=2,
++        if is_mxfp4:
++            torch.ops.cann_ops_transformer.indexer_quant_cache(
++                cache=indexer_k_cache,
++                cache_scale=indexer_scale_cache,
++                x=kv.reshape(-1, kv.shape[-1]),
++                slot_mapping=slot_mapping.view(-1),
++                quant_mode="mxfp4",
++                scale_alg=1,
++            )
++            return kv, None
 +        torch.ops.cann_ops_transformer.indexer_quant_cache(
 +            cache=indexer_k_cache,
 +            cache_scale=indexer_scale_cache,
@@ -3330,7 +3481,7 @@ index 857854b3e..6427cf0d8 100644
          )
          return kv, None
  
-@@ -1570,14 +1631,18 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
+@@ -1570,14 +1663,18 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
      @staticmethod
      def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
          """Warmup profiling for indexer quant+scatter.
@@ -3356,6 +3507,25 @@ index 857854b3e..6427cf0d8 100644
          )
  
      # ===== Lightning Indexer Dtype Prep =====
+diff --git a/vllm_ascend/device/mxfp_compat.py b/vllm_ascend/device/mxfp_compat.py
+index 278c08aba..99193564b 100644
+--- a/vllm_ascend/device/mxfp_compat.py
++++ b/vllm_ascend/device/mxfp_compat.py
+@@ -18,6 +18,14 @@ QUANT_DTYPES = tuple(dtype for dtype in (FLOAT4_E2M1FN_X2_DTYPE, HIFLOAT8_DTYPE)
+ SCALE_DTYPES = tuple(dtype for dtype in (FLOAT8_E8M0FNU_DTYPE,) if dtype is not None)
+ 
+ 
++def resolve_transfer_dtype(dtype_name: str):
++    """Resolve the storage dtype used to unpack a transferred weight."""
++    # MXFP4 data and E8M0 scales are transferred as packed bytes.
++    if dtype_name in ("float4_e2m1fn_x2", "float8_e8m0fnu"):
++        return torch.uint8
++    return getattr(torch, dtype_name)
++
++
+ def _get_missing_symbols(symbols: tuple[str, ...]) -> list[str]:
+     return [symbol for symbol in symbols if not hasattr(torch_npu, symbol)]
+ 
 diff --git a/vllm_ascend/distributed/device_communicators/pyhccl_wrapper.py b/vllm_ascend/distributed/device_communicators/pyhccl_wrapper.py
 index a09ce3998..0b7f4c7df 100644
 --- a/vllm_ascend/distributed/device_communicators/pyhccl_wrapper.py
@@ -3462,6 +3632,36 @@ index fc383f2ef..24f423ce2 100644
      if _MC2:
          _MC2.destroy()
      _MC2 = None
+diff --git a/vllm_ascend/distributed/weight_transfer/hccl_engine.py b/vllm_ascend/distributed/weight_transfer/hccl_engine.py
+index 827dca0b1..cf1fc4711 100644
+--- a/vllm_ascend/distributed/weight_transfer/hccl_engine.py
++++ b/vllm_ascend/distributed/weight_transfer/hccl_engine.py
+@@ -19,6 +19,7 @@ from vllm.distributed.weight_transfer.base import (
+     WeightTransferUpdateInfo,
+ )
+ 
++from vllm_ascend.device.mxfp_compat import resolve_transfer_dtype
+ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
+     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+     DEFAULT_PACKED_NUM_BUFFERS,
+@@ -190,7 +191,7 @@ class HCCLWeightTransferEngine(WeightTransferEngine[HCCLWeightTransferInitInfo,
+             # Build iterator of (name, (shape, dtype)) from update_info
+             def state_dict_info_iterator():
+                 for name, dtype_name, shape in zip(update_info.names, update_info.dtype_names, update_info.shapes):
+-                    dtype = getattr(torch, dtype_name)
++                    dtype = resolve_transfer_dtype(dtype_name)
+                     yield (name, (shape, dtype))
+ 
+             packed_broadcast_consumer(
+@@ -204,7 +205,7 @@ class HCCLWeightTransferEngine(WeightTransferEngine[HCCLWeightTransferInitInfo,
+         else:
+             # Use simple one-by-one broadcasting
+             for name, dtype_name, shape in zip(update_info.names, update_info.dtype_names, update_info.shapes):
+-                dtype = getattr(torch, dtype_name)
++                dtype = resolve_transfer_dtype(dtype_name)
+                 weight = torch.empty(shape, dtype=dtype, device="npu")
+                 self.model_update_group.broadcast(weight, src=0, stream=torch.npu.current_stream())
+                 self.model.load_weights([(name, weight)])
 diff --git a/vllm_ascend/models/deepseek_v4/compressor.py b/vllm_ascend/models/deepseek_v4/compressor.py
 index 0aec2bc89..d121fa08d 100644
 --- a/vllm_ascend/models/deepseek_v4/compressor.py
@@ -3550,10 +3750,10 @@ index 0aec2bc89..d121fa08d 100644
 +        )
          return compressed_kv, slot_mapping
 diff --git a/vllm_ascend/models/deepseek_v4/indexer.py b/vllm_ascend/models/deepseek_v4/indexer.py
-index b2af97efd..09b71c070 100644
+index b2af97efd..48511e12d 100644
 --- a/vllm_ascend/models/deepseek_v4/indexer.py
 +++ b/vllm_ascend/models/deepseek_v4/indexer.py
-@@ -43,7 +43,17 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
+@@ -43,7 +43,12 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
  from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
  from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata, Compressor
  from vllm_ascend.ops.cv_linear import CVLinearWrapper
@@ -3562,16 +3762,11 @@ index b2af97efd..09b71c070 100644
 +    DSV4_MXFP4_QUANT_MODE,
 +)
  from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
-+from vllm_ascend.ops.lightning_indexer_mxfp4 import (
-+    MXFP4_BLOCK_SIZE,
-+    is_dsv4_mxfp4_indexer,
-+    quantize_mxfp4,
-+    scatter_mxfp4_cache,
-+)
++from vllm_ascend.ops.lightning_indexer_mxfp4 import MXFP4_BLOCK_SIZE, is_dsv4_mxfp4_indexer
  from vllm_ascend.quantization.methods import (
      AscendW8A8DynamicLinearMethod,
      AscendW8A8MXFP8DynamicLinearMethod,
-@@ -96,15 +106,9 @@ def _is_mxfp8_dynamic(linear) -> bool:
+@@ -96,15 +101,9 @@ def _is_mxfp8_dynamic(linear) -> bool:
  
  
  def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
@@ -3590,7 +3785,7 @@ index b2af97efd..09b71c070 100644
      supports_compressed_cache = get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
      default_kv_dtype = "fp8" if supports_compressed_cache else "int8"
      indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(default_kv_dtype)
-@@ -141,20 +145,25 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
+@@ -141,20 +140,25 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
          from vllm_ascend.models.layer.attention.layer import DSV4_BLOCK_SIZES
  
          storage_block_size = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]
@@ -3621,7 +3816,7 @@ index b2af97efd..09b71c070 100644
              **ratio_kwargs,
          )
  
-@@ -188,29 +197,37 @@ class IndexerOverlapPlan:
+@@ -188,30 +192,32 @@ class IndexerOverlapPlan:
  
  
  class AscendIndexerOps:
@@ -3637,10 +3832,9 @@ index b2af97efd..09b71c070 100644
          return self.device_operator.unpack_dsa_indexer_kv_cache(kv_cache)
  
 -    def quantize_query(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+-        return self.device_operator.indexer_quantize_query(query)
 +    def quantize_query(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
-+        if self.use_mxfp4:
-+            return quantize_mxfp4(query)
-         return self.device_operator.indexer_quantize_query(query)
++        return self.device_operator.indexer_quantize_query(query, self.use_mxfp4)
  
      def quantize_key_and_update_cache(
          self,
@@ -3650,20 +3844,17 @@ index b2af97efd..09b71c070 100644
 +        scale_cache: torch.Tensor | None,
          slot_mapping: torch.Tensor,
      ):
-+        if self.use_mxfp4:
-+            key, key_scale = quantize_mxfp4(key)
-+            scatter_mxfp4_cache(key, key_scale, key_cache, scale_cache, slot_mapping)
-+            # Both caches have already been updated, including overlap mode.
-+            return key, None
          return self.device_operator.indexer_quant_scatter_part1(
              key,
              key_cache,
 -            full_cache,
 +            scale_cache,
              slot_mapping,
++            self.use_mxfp4,
          )
  
-@@ -236,15 +253,9 @@ class AscendIndexerOps:
+     def update_scale_cache(
+@@ -236,15 +242,9 @@ class AscendIndexerOps:
          metadata: typing.Any,
      ) -> torch.Tensor:
          wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
@@ -3681,7 +3872,7 @@ index b2af97efd..09b71c070 100644
              seqused_k=metadata.qli_seqused_k,
              cmp_residual_k=metadata.qli_cmp_residual_k,
              block_table=metadata.block_table,
-@@ -252,9 +263,23 @@ class AscendIndexerOps:
+@@ -252,9 +252,23 @@ class AscendIndexerOps:
              layout_q="TND",
              layout_k="PA_BBND",
              mask_mode=3,
@@ -3706,7 +3897,7 @@ index b2af97efd..09b71c070 100644
          return topk_idxs
  
      def quantize_update_cache_and_select_topk(
-@@ -268,14 +293,19 @@ class AscendIndexerOps:
+@@ -268,14 +282,20 @@ class AscendIndexerOps:
          slot_mapping: torch.Tensor,
          metadata: typing.Any,
      ) -> torch.Tensor:
@@ -3730,11 +3921,12 @@ index b2af97efd..09b71c070 100644
 +                scale_cache,
 +                full_cache,
 +                slot_mapping,
++                self.use_mxfp4,
 +            )
          return self.select_topk(
              query,
              weights,
-@@ -325,7 +355,9 @@ class DeepseekV4Indexer(nn.Module):
+@@ -325,7 +345,9 @@ class DeepseekV4Indexer(nn.Module):
          self.topk_indices_buffer = topk_indices_buffer
          if self.skip_topk and self.topk_indices_buffer is None:
              raise ValueError("skip_topk requires topk_indices_buffer")
@@ -3745,7 +3937,7 @@ index b2af97efd..09b71c070 100644
          self.weights_proj = ReplicatedLinear(
              config.hidden_size,
              self.n_heads,
-@@ -395,7 +427,7 @@ class DeepseekV4Indexer(nn.Module):
+@@ -395,7 +417,7 @@ class DeepseekV4Indexer(nn.Module):
          _, key_scale = self.ops.quantize_key_and_update_cache(
              key,
              key_cache,
@@ -3754,7 +3946,7 @@ index b2af97efd..09b71c070 100644
              slot_mapping,
          )
          if key_scale is not None:
-@@ -541,12 +573,13 @@ class DeepseekV4Indexer(nn.Module):
+@@ -541,12 +563,13 @@ class DeepseekV4Indexer(nn.Module):
  
          # Aux: kv_quant + scatter_k_cache (parallel with main matmul + rope)
          if kv is not None:
@@ -3769,7 +3961,7 @@ index b2af97efd..09b71c070 100644
                      slot_mapping_indexer,
                  )
  
-@@ -569,7 +602,7 @@ class DeepseekV4Indexer(nn.Module):
+@@ -569,7 +592,7 @@ class DeepseekV4Indexer(nn.Module):
          q = q.view(-1, self.n_heads, self.head_dim)
  
          # ===== Part2: rope[V] (main only) =====
@@ -3778,7 +3970,7 @@ index b2af97efd..09b71c070 100644
              q.unsqueeze(1),
              cos,
              sin,
-@@ -625,6 +658,7 @@ class DeepseekV4Indexer(nn.Module):
+@@ -625,6 +648,7 @@ class DeepseekV4Indexer(nn.Module):
          with npu_stream_switch(aux_stream, enabled=True):
              torch.npu.current_stream().wait_event(weights_proj_start)
              weights_proj_output = self.weights_proj(hidden_states)
@@ -3786,7 +3978,7 @@ index b2af97efd..09b71c070 100644
              weights_proj_done = torch.npu.current_stream().record_event()
  
          q_quant, q_scale = self.ops.quantize_query(indexer_q)
-@@ -681,7 +715,7 @@ class DeepseekV4Indexer(nn.Module):
+@@ -681,7 +705,7 @@ class DeepseekV4Indexer(nn.Module):
              q = self.wq_b(qr)
          q = q.view(-1, self.n_heads, self.head_dim)  # [T, N, D]
  
@@ -4605,14 +4797,12 @@ index 03dbef0ff..da21ce060 100644
          x, residual = torch_npu.npu_rms_norm(x, self.weight, self.variance_epsilon)
 diff --git a/vllm_ascend/ops/lightning_indexer_mxfp4.py b/vllm_ascend/ops/lightning_indexer_mxfp4.py
 new file mode 100644
-index 000000000..0fde47c89
+index 000000000..8ff48267a
 --- /dev/null
 +++ b/vllm_ascend/ops/lightning_indexer_mxfp4.py
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,14 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-+
-+import torch
 +
 +MXFP4_BLOCK_SIZE = 32
 +
@@ -4625,51 +4815,6 @@ index 000000000..0fde47c89
 +    if enabled and not get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
 +        raise ValueError("DeepSeek V4 MXFP4 indexer cache requires A5")
 +    return enabled
-+
-+
-+def quantize_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-+    """Quantize BF16/FP16 indexer Q or K on device, using torchao_npu defaults.
-+
-+    Returns uint8 E2M1 packed bytes and E8M0 scales with paired trailing axes.
-+    ``scale_alg=2`` and nearest-even rounding match torchao_npu MXQuantizeConfig.
-+    Quantization acts on the final dimension; the indexer requires head_dim=128.
-+    """
-+    import torch_npu
-+
-+    original_shape = x.shape
-+    packed, scale = torch_npu.npu_dynamic_mx_quant(
-+        x,
-+        dst_type=torch_npu.float4_e2m1fn_x2,
-+        axis=-1,
-+        block_size=MXFP4_BLOCK_SIZE,
-+        round_mode="rint",
-+        scale_alg=2,
-+    )
-+    # CANN returns one E8M0 scale per 32-value block, represented as
-+    # ``[..., D/64, 2]`` for the packed FP4 stream.
-+    scale = scale.view(*original_shape[:-1], original_shape[-1] // (MXFP4_BLOCK_SIZE * 2), 2)
-+    return packed.view(torch.uint8), scale.view(torch.float8_e8m0fnu)
-+
-+
-+def scatter_mxfp4_cache(key, scale, key_cache, scale_cache, slot_mapping):
-+    """Write packed K and E8M0 bytes into the shared paged cache."""
-+    import torch_npu
-+
-+    num_rows = key.numel() // key.shape[-1]
-+    if num_rows == 0:
-+        return
-+    slots = slot_mapping.reshape(-1)
-+    block_size = key_cache.shape[1]
-+    # Keep page/offset indices: flattening these non-contiguous views would copy.
-+    # A5 CANN skips the negative page index corresponding to a padding slot (-1).
-+    indices = torch.stack((slots // block_size, slots % block_size, torch.zeros_like(slots)), dim=1)
-+
-+    torch_npu.npu_scatter_nd_update_(
-+        key_cache.view(torch.uint8), indices, key.view(torch.uint8).reshape(num_rows, -1)
-+    )
-+    torch_npu.npu_scatter_nd_update_(
-+        scale_cache.view(torch.uint8), indices, scale.view(torch.uint8).reshape(num_rows, -1)
-+    )
 diff --git a/vllm_ascend/ops/mm_encoder_attention.py b/vllm_ascend/ops/mm_encoder_attention.py
 index 498a08e57..b3ffd54c0 100644
 --- a/vllm_ascend/ops/mm_encoder_attention.py
@@ -5706,21 +5851,17 @@ index d65187dd5..017564c7f 100644
      raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 diff --git a/vllm_ascend/quantization/dsv4_mxfp4_config.py b/vllm_ascend/quantization/dsv4_mxfp4_config.py
 new file mode 100644
-index 000000000..38282e2ac
+index 000000000..a4cf2ed49
 --- /dev/null
 +++ b/vllm_ascend/quantization/dsv4_mxfp4_config.py
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,65 @@
 +"""DeepSeek V4 mixed MXFP8/MXFP4 quantization configuration for Ascend."""
 +
 +from typing import Any
 +
 +import torch
-+import torch_npu
-+from vllm.model_executor.layers.linear import LinearBase
 +from vllm.model_executor.layers.quantization import register_quantization_config
 +from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
-+
-+from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 +
 +from .dsv4_mxfp8_config import (
 +    _is_fused_moe_layer,
@@ -5735,6 +5876,10 @@ index 000000000..38282e2ac
 +@register_quantization_config(DEEPSEEK_V4_MXFP4_METHOD)
 +class AscendDeepseekV4MXFP4Config(AscendDeepseekV4MXFP8Config):
 +    """Use MXFP8 for ordinary Linear layers and MXFP4 for routed MoE."""
++
++    def _validate_config(self) -> None:
++        if self.quant_description.get("quant_method") != "compressed-tensors":
++            raise ValueError("DeepSeek V4 MXFP4 requires a compressed-tensors checkpoint.")
 +
 +    def __repr__(self) -> str:
 +        return "AscendDeepseekV4MXFP4Config:\n" + object.__repr__(self)
@@ -5756,11 +5901,11 @@ index 000000000..38282e2ac
 +    ) -> str | None:
 +        if not isinstance(hf_quant_cfg, dict):
 +            return None
-+        if hf_quant_cfg.get("quant_method") != "mxfp8":
++        if hf_quant_cfg.get("quant_method") != "compressed-tensors":
 +            return None
-+        if hf_quant_cfg.get("routed_expert_dtype") != "mxfp4":
++        if getattr(hf_config, "model_type", None) != "deepseek_v4":
 +            return None
-+        if getattr(hf_config, "model_type", None) == "deepseek_v4":
++        if hf_quant_cfg.get("config_groups", {}).get("group_1", {}).get("weights", {}).get("num_bits") == 4:
 +            return DEEPSEEK_V4_MXFP4_METHOD
 +        return None
 +
@@ -5770,19 +5915,17 @@ index 000000000..38282e2ac
 +        prefix: str,
 +        tid2eid=None,
 +    ) -> QuantizeMethodBase | None:
-+        if isinstance(layer, LinearBase):
-+            return super().get_quant_method(layer, prefix, tid2eid=tid2eid)
 +        if _is_fused_moe_layer(layer):
 +            layer.ascend_quant_method = DEEPSEEK_V4_MXFP4_METHOD
 +            scheme = AscendDSW4A8MXFPDynamicFusedMoEMethod()
 +            return AscendFusedMoEMethod(scheme, layer.moe_config, tid2eid=tid2eid)
-+        return None
++        return super().get_quant_method(layer, prefix, tid2eid=tid2eid)
 diff --git a/vllm_ascend/quantization/dsv4_mxfp8_config.py b/vllm_ascend/quantization/dsv4_mxfp8_config.py
 new file mode 100644
-index 000000000..7c9c1c736
+index 000000000..37d65e7ff
 --- /dev/null
 +++ b/vllm_ascend/quantization/dsv4_mxfp8_config.py
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,99 @@
 +"""DeepSeek V4 full-MXFP8 quantization configuration for Ascend."""
 +
 +from typing import Any
@@ -5862,8 +6005,6 @@ index 000000000..7c9c1c736
 +        hf_config: Any = None,
 +    ) -> str | None:
 +        if not isinstance(hf_quant_cfg, dict) or hf_quant_cfg.get("quant_method") != "mxfp8":
-+            return None
-+        if hf_quant_cfg.get("routed_expert_dtype") == "mxfp4":
 +            return None
 +        model_type = getattr(hf_config, "model_type", None)
 +        if model_type == "deepseek_v4":
@@ -6216,7 +6357,7 @@ index be66075bc..dbe9030c9 100644
  
  def get_default_buffer_config() -> dict:
 diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
-index dc9d2c2fc..63a050b2a 100644
+index dc9d2c2fc..f1b58697c 100644
 --- a/vllm_ascend/worker/v2/attn_utils.py
 +++ b/vllm_ascend/worker/v2/attn_utils.py
 @@ -669,7 +669,7 @@ def _adjust_dsv4_kv_layout(
@@ -6237,75 +6378,6 @@ index dc9d2c2fc..63a050b2a 100644
          page_stride = kv_cache_spec.page_size_bytes
      num_blocks = kv_cache_config.num_blocks
      allocation_bytes = raw_tensor.nbytes
-@@ -751,6 +753,16 @@ def _view_dsv4_cache(
-     overlap_full_kv_cache = False
- 
-     scale_dim = int(getattr(kv_cache_spec, "scale_dim", 0))
-+    # DeepSeek V4 MXFP4 writes K and scale through separate scatter calls.
-+    # Keep both regions contiguous in the one raw allocation; the A5 full-cache
-+    # overlap view is only needed by the non-MXFP4 fused path.
-+    is_mxfp4_li = (
-+        scale_dim > 0
-+        and (
-+            getattr(kv_cache_spec, "model_version", None) == "deepseek_v4"
-+            or getattr(kv_cache_spec, "cache_dtype_str", None) == "mxfp4"
-+        )
-+    )
-     if scale_dim:
-         scale_dtype = kv_cache_spec.scale_dtype
-         scale_shape = attn_backend.get_kv_cache_shape(
-@@ -761,7 +773,10 @@ def _view_dsv4_cache(
-         )
-         cache_shapes.append(scale_shape)
-         cache_dtypes.append(scale_dtype)
--        if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
-+        if (
-+            not is_mxfp4_li
-+            and get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
-+        ):
-             full_shape = attn_backend.get_kv_cache_shape(
-                 num_blocks,
-                 get_storage_block_size(kv_cache_spec),
-@@ -772,13 +787,32 @@ def _view_dsv4_cache(
-             cache_dtypes.append(kv_cache_spec.dtype)
-             overlap_full_kv_cache = True
- 
--    return _adjust_dsv4_kv_layout(
--        raw_tensor,
--        cache_shapes,
--        cache_dtypes,
--        page_stride,
--        overlap_full_kv_cache,
--    )
-+    if is_mxfp4_li:
-+        k_shape, scale_shape = cache_shapes[:2]
-+        k_dtype, scale_dtype = cache_dtypes[:2]
-+        k_bytes = math.prod(k_shape) * get_dtype_size(k_dtype)
-+        scale_bytes = math.prod(scale_shape) * get_dtype_size(scale_dtype)
-+        scale_start = _align_up(k_bytes, torch.empty((), dtype=scale_dtype).element_size())
-+        if raw_tensor.numel() < scale_start + scale_bytes:
-+            raise ValueError("MXFP4 LI cache allocation is smaller than its K/scale regions.")
-+        views = [
-+            raw_tensor[:k_bytes].view(k_dtype).reshape(k_shape),
-+            raw_tensor[scale_start : scale_start + scale_bytes].view(scale_dtype).reshape(scale_shape),
-+        ]
-+        # A5's DSA forward ABI always carries the third indexer cache slot.
-+        # MXFP4 LI does not use the fused full cache, so keep the slot as a
-+        # None placeholder instead of rebuilding a non-contiguous view.
-+        if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
-+            views.append(None)
-+    else:
-+        views = _adjust_dsv4_kv_layout(
-+            raw_tensor,
-+            cache_shapes,
-+            cache_dtypes,
-+            page_stride,
-+            overlap_full_kv_cache,
-+        )
-+    return views
- 
- 
- def _align_memory(tensor: torch.Tensor, alignment: int) -> torch.Tensor:
 diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
 index f78bea963..fe1ae3e48 100644
 --- a/vllm_ascend/worker/worker.py

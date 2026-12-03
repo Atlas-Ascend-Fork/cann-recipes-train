@@ -1,123 +1,348 @@
-# syntax=docker/dockerfile:1
-ARG BASE_IMAGE=quay.io/ascend/vllm-ascend
-ARG BASE_IMAGE_TAG=v0.30.0rc2-a5
-FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG}
+#
+# Ascend 950 RL image for Vime/TorchTitan.
+# The public interpreter and uv-vllm use Torch 2.13; uv-train overrides
+# Torch/Torch-NPU with 2.14 after inheriting the public environment.
+
+ARG BASE_IMAGE=swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-950-openeuler24.03-py3.12-devel
+FROM ${BASE_IMAGE}
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 WORKDIR /app
 
-ARG PIP_INDEX_URL="https://mirrors.huaweicloud.com/repository/pypi/simple"
-ARG ARCH="x86_64"
-ARG APTMIRROR=""
-ARG YUMMIRROR="https://mirrors.huaweicloud.com/openeuler"
+# TARGETARCH is supplied automatically by BuildKit from --platform.
+ARG TARGETARCH
+ARG CANN_RELEASE_BASE=https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/legacy/20261112000323608/
+ARG CANN_OPS_FILE_PREFIX=Ascend-cann-950-ops_9.3.0~weekly.20261112.01_linux
+ARG CANN_TOOLKIT_FILE_PREFIX=Ascend-cann-toolkit_9.3.0~weekly.20261112.01_linux
 
-ARG VLLM_REPO="https://gitcode.com/vllm-project/vllm.git"
-ARG VLLM_ASCEND_REPO="https://gitcode.com/gh_mirrors/vl/vllm-ascend.git"
-ARG TORCHTITAN_REPO="https://gitcode.com/GitHub_Trending/to/torchtitan.git"
-ARG TORCHTITAN_NPU_REPO="https://gitcode.com/cann/torchtitan-npu.git"
-ARG VLLM_COMMIT=v0.30.0
-ARG VLLM_ASCEND_COMMIT=7e37e29a7803d6897a7113088e2b771f83205bc0
-ARG TORCHTITAN_COMMIT=086bf6c166ec85c1298eb5596fa9bf95f6a2d840
-ARG TORCHTITAN_NPU_COMMIT=37a9d34b9752366c2245a988ef603bce8b8753a8
+ARG TORCH_RELEASE_BASE=https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/pta/Daily
+ARG TORCH_213_ARCHIVE_URL=${TORCH_RELEASE_BASE}/v2.13.0/20261112.1/pytorch_v2.13.0_py312.tar.gz
+ARG TORCH_214_ARCHIVE_URL=${TORCH_RELEASE_BASE}/v2.14.0/20261110.1/pytorch_v2.14.0_py312.tar.gz
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
+ARG TORCH_213_VERSION=2.13.0+cpu
+ARG TORCH_214_VERSION=2.14.0+cpu
 
-ARG VIME_FORGE_REPO="https://gitcode.com/cann/cann-recipes-train"
-ARG VIME_FORGE_COMMIT=master
+# Architecture-independent wheel prefixes; append the normalized ARCH in RUN.
+ARG TORCH_213_WHEEL_PREFIX="torch-2.13*+cpu-cp312-cp312-*"
+ARG TORCH_214_WHEEL_PREFIX="torch-2.14*+cpu-cp312-cp312-*"
+ARG TORCH_NPU_213_WHEEL_PREFIX="torch_npu-2.13*-cp312-cp312-*"
+ARG TORCH_NPU_214_WHEEL_PREFIX="torch_npu-2.14*-cp312-cp312-*"
+ARG FLA_NPU_WHEEL_PREFIX=flash_linear_attention_npu_a5-26.10.0+feature-py3-none-manylinux_2_34_
+ARG MEMORY_SAVER_WHEEL_PREFIX="torch_memory_saver-*-linux_"
+ARG VLLM_TARGET_DEVICE=empty
+ARG VLLM_VERSION_OVERRIDE=0.30.0
+ARG COMPILE_CUSTOM_KERNELS=1
+ARG CMAKE_BUILD_TYPE=Release
+ARG FLA_NPU_RELEASE_BASE=https://github.com/flashserve/flash-linear-attention-npu/releases/download/v26.10.0-feature
 
-ARG TORCH_2_14=torch-2.14.0+cpu-cp312-cp312-manylinux_2_28_${ARCH}.whl
-ARG TORCH_NPU_2_14=torch_npu-2.14.0.*-cp312-cp312-manylinux_2_28_${ARCH}.whl
-ARG TORCH_2_13=torch-2.13.0+cpu-cp312-cp312-manylinux_2_28_${ARCH}.whl
-ARG TORCH_NPU_2_13=torch_npu-2.13.0.*-cp312-cp312-manylinux_2_28_${ARCH}.whl
-# https://github.com/flashserve/flash-linear-attention-npu/releases/download/v26.9.1-20261013-142848/flash_linear_attention_npu_a5-26.9.1+dev36e67d2-py3-none-manylinux_2_34_${ARCH}.whl
-ARG FLA_NPU=flash_linear_attention_npu_a5-*-py3-none-manylinux_2_34_${ARCH}.whl
+ENV RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+ENV DEBIAN_FRONTEND=noninteractive SOC_VERSION=ascend950dt_9582 PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1 VIME_VENV=/app/uv-train VIME_ROLLOUT_VENV=/app/uv-vllm
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    SOC_VERSION=ascend950dt_9582 \
-    PIP_NO_CACHE_DIR=1 \
-    CMAKE_TLS_VERIFY=0
-# ENV HTTP_PROXY="" HTTPS_PROXY="" NO_PROXY="" http_proxy="" https_proxy="" no_proxy=""
+RUN case "${TARGETARCH:-$(uname -m)}" in \
+      arm64|aarch64) echo aarch64 > /etc/vime_target_arch ;; \
+      amd64|x86_64) echo x86_64 > /etc/vime_target_arch ;; \
+      *) echo "ERROR: unsupported target architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac
 
-# System and pip dependencies.
-RUN if [ ${ARCH} = "aarch64" ];then \
-        echo "sslverify=false" >>/etc/yum.conf && \
-        if [ -n "$YUMMIRROR" ];then \
-            sed -i 's#https\?://repo\.openeuler\.org#$YUMMIRROR#g' /etc/yum.repos.d/*.repo; \
-        fi && \
-        yum update -y && \
-        yum install -y && \
-        cmake curl git ninja-build patch rsync wget bash-completion htop && \
-        printf '\nif ! shopt -oq posix; then\n  if [ -f /usr/share/bash-completion/bash_completion ]; then\n    . /usr/share/bash-completion/bash_completion\n  fi\nfi\n' >> /etc/bash.bashrc; \
+# Bootstrap tools needed to fetch and validate sources before heavy installs.
+RUN set -eux; \
+    if command -v microdnf >/dev/null 2>&1; then PM=microdnf; else PM=yum; fi; \
+    "${PM}" install -y --disablerepo=update --disablerepo=update-source \
+      curl wget git gcc gcc-c++ make cmake ninja-build patch \
+      openssl-devel libffi-devel pkgconfig tar gzip findutils rsync bash-completion htop; \
+    "${PM}" clean all; \
+    printf '%s\n' \
+      'if [[ $- == *i* ]] && [ -r /usr/share/bash-completion/bash_completion ] && ! declare -p BASH_COMPLETION_VERSINFO >/dev/null 2>&1; then' \
+      '  source /usr/share/bash-completion/bash_completion' \
+      'fi' >> /root/.bashrc
+
+RUN set -eux; \
+    python3 -m pip install --upgrade pip setuptools wheel build uv; \
+    git config --global http.version HTTP/1.1; \
+    git config --global http.sslVerify false; \
+    git config --global https.sslVerify false
+
+# Only wheel cache contents affect this COPY; .gitkeep keeps the source directory present.
+COPY vime-forge/docker/fla-wheels/ /opt/wheels/fla-npu/
+RUN set -eux; \
+    ARCH=$(cat /etc/vime_target_arch); \
+    FLA_NPU="${FLA_NPU_WHEEL_PREFIX}${ARCH}.whl"; \
+    WHEEL_PATH="/opt/wheels/fla-npu/${FLA_NPU}"; \
+    if [ -s "${WHEEL_PATH}" ]; then \
+      echo "Using local FLA-NPU wheel: ${FLA_NPU}"; \
     else \
-        if [ -n "$APTMIRROR" ];then \
-            sed -i "s@^\(deb.*\)https\?://[a-z0-9.-]*\.ubuntu\.com@\1$APTMIRROR@g" /etc/apt/sources.list; \
-        else \
-            sed -i '/ports\.ubuntu\.com/ {h;s|ports\.ubuntu\.com|mirrors.tuna.tsinghua.edu.cn|g;G}' /etc/apt/sources.list; \
-        fi && \
-        apt-get update && \
-        apt-get install -y --no-install-recommends \
-            build-essential cmake curl git libnuma-dev ninja-build patch rsync wget bash-completion htop && \
-        printf '\nif ! shopt -oq posix; then\n  if [ -f /usr/share/bash-completion/bash_completion ]; then\n    . /usr/share/bash-completion/bash_completion\n  fi\nfi\n' >> /etc/bash.bashrc && \
-        rm -rf /var/lib/apt/lists/*; \
-    fi
-RUN pip config set global.index-url ${PIP_INDEX_URL} && \
-    if [ "${PIP_INDEX_URL#http://}" != "${PIP_INDEX_URL}" ]; then pip config set global.trusted-host "$(echo ${PIP_INDEX_URL} | awk -F/ '{print $3}')"; fi && \
-    pip config set global.extra-index-url \
-    "https://download.pytorch.org/whl/cpu/ https://mirrors.huaweicloud.com/ascend/repos/pypi" && \
-    git config --global http.version HTTP/1.1 && git config --global http.sslVerify false && git config --global https.sslVerify false
+      curl -fL -C - --connect-timeout 30 --retry 5 \
+        "${FLA_NPU_RELEASE_BASE%/}/${FLA_NPU}" -o "${WHEEL_PATH}.part"; \
+      mv "${WHEEL_PATH}.part" "${WHEEL_PATH}"; \
+    fi; \
+    python3 -m zipfile -t "${WHEEL_PATH}"
 
+# Keep this preparation layer dependent only on lockfiles, patch files, and
+# requirements. Changes to application sources do not invalidate the
+# source download and package-download layers.
+COPY vime-forge/docker/release-lock.yaml /app/vime-forge/docker/release-lock.yaml
+COPY vime-forge/docker/validate_release_lock.py /app/vime-forge/docker/validate_release_lock.py
+COPY vime-forge/docker/npu_patch/ /app/npu_patch/
 
-# The token is mounted as a BuildKit secret for this RUN only, so it never
-# lands in a layer or in the image history:
-#   docker build --secret id=gitcode_token,src=/path/to/token ...
-RUN --mount=type=secret,id=gitcode_token,required=false \
-    export GITCODE_API_TOKEN="$(cat /run/secrets/gitcode_token 2>/dev/null || true)" && \
-    export GIT_TERMINAL_PROMPT=0 && \
-    rm -rf /app/* && \
-    git -c credential.helper='!f(){ echo username=oauth2; echo "password=$GITCODE_API_TOKEN"; }; f' clone ${VLLM_REPO} "vllm" && \
-    git -c credential.helper='!f(){ echo username=oauth2; echo "password=$GITCODE_API_TOKEN"; }; f' clone ${VLLM_ASCEND_REPO} "vllm-ascend" && \
-    git clone ${TORCHTITAN_REPO} "torchtitan" && \
-    git -c credential.helper='!f(){ echo username=oauth2; echo "password=$GITCODE_API_TOKEN"; }; f' clone ${TORCHTITAN_NPU_REPO} "torchtitan-npu" && \
-    git -C "vllm" checkout ${VLLM_COMMIT} && git -C "vllm-ascend" checkout ${VLLM_ASCEND_COMMIT} && \
-    git -C "torchtitan" checkout ${TORCHTITAN_COMMIT} && git -C "torchtitan-npu" checkout ${TORCHTITAN_NPU_COMMIT} && \
-    git clone ${VIME_FORGE_REPO} "cann-recipes-train" && \
-    git -C "cann-recipes-train" checkout ${VIME_FORGE_COMMIT}
+# Read patch bases from the release lock, and validate the actual patch files.
+RUN python3 -m pip install PyYAML && \
+    python3 /app/vime-forge/docker/validate_release_lock.py
 
-COPY npu_patch/ /app/npu_patch/
-RUN pip install --requirement /app/npu_patch/requirements.txt --no-deps --no-build-isolation -i ${PIP_INDEX_URL} && \
-    pip install /app/npu_patch/${TORCH_2_13} /app/npu_patch/${TORCH_NPU_2_13} triton_ascend==3.6.0 /app/npu_patch/${FLA_NPU} && \
-    python3 -c 'import torch, triton, fla_npu;'
+RUN set -eux; \
+    source /app/patch-commits.env; \
+    rm -rf /app/vllm /app/vllm-ascend /app/vllm-router /app/torchtitan /app/torchtitan-npu; \
+    fetch_source() { \
+      target="$1"; repo="$2"; ref="$3"; commit="$4"; \
+      git init "${target}"; git -C "${target}" remote add origin "${repo}"; \
+      attempt=1; \
+      until git -c http.version=HTTP/1.1 -c http.lowSpeedLimit=1000 \
+          -c http.lowSpeedTime=120 -C "${target}" fetch --depth=1 origin "${ref}"; do \
+        if [ "${attempt}" -ge 5 ]; then \
+          echo "ERROR: failed to fetch ${repo} at ${ref} after ${attempt} attempts" >&2; \
+          exit 1; \
+        fi; \
+        rm -rf "${target}/.git/objects/pack"; \
+        sleep "$((attempt * 5))"; \
+        attempt=$((attempt + 1)); \
+      done; \
+      git -C "${target}" checkout --detach FETCH_HEAD; \
+      resolved=$(git -C "${target}" rev-parse HEAD); \
+      if [ -n "${commit}" ]; then test "${resolved}" = "${commit}"; fi; \
+      echo "Resolved ${repo} ${ref} -> ${resolved}"; \
+    }; \
+    fetch_source /app/vllm "${VLLM_REPO}" "${VLLM_REF}" "${VLLM_COMMIT}"; \
+    fetch_source /app/vllm-ascend "${VLLM_ASCEND_REPO}" "${VLLM_ASCEND_REF}" "${VLLM_ASCEND_COMMIT}"; \
+    fetch_source /app/vllm-router "${VLLM_ROUTER_REPO}" "${VLLM_ROUTER_REF}" "${VLLM_ROUTER_COMMIT}"; \
+    fetch_source /app/torchtitan "${TORCHTITAN_REPO}" "${TORCHTITAN_REF}" "${TORCHTITAN_COMMIT}"; \
+    fetch_source /app/torchtitan-npu "${TORCHTITAN_NPU_REPO}" "${TORCHTITAN_NPU_REF}" "${TORCHTITAN_NPU_COMMIT}"; \
+    fetch_source /tmp/sgl-kernel-npu "${SGL_KERNEL_NPU_REPO}" "${SGL_KERNEL_NPU_REF}" "${SGL_KERNEL_NPU_COMMIT}"; \
+    fetch_source /tmp/ops-transformer-pr15719 "${OPS_TRANSFORMER_REPO}" "${OPS_TRANSFORMER_REF}" "${OPS_TRANSFORMER_COMMIT}"; \
+    for repo in vllm vllm-ascend vllm-router torchtitan torchtitan-npu; do \
+      git -C /app/${repo} submodule update --init --recursive; \
+    done
 
-# Vime currently imports torch_memory_saver from its training actor.
-RUN git clone https://github.com/sgl-project/sgl-kernel-npu.git "sgl-kernel-npu" && \
-    git -C "sgl-kernel-npu" checkout 2026.9.0.post10 && \
-    cd sgl-kernel-npu &&  bash build.sh -a memory-saver && \
-    pip install --no-deps output/torch_memory_saver-*.whl && \
-    cd /app && rm -rf sgl-kernel-npu
+RUN set -eux; \
+    git -C /app/vllm apply --whitespace=nowarn /app/npu_patch/vllm.patch; \
+    git -C /app/vllm-ascend apply --whitespace=nowarn /app/npu_patch/vllm-ascend.patch; \
+    git -C /app/vllm-router apply --whitespace=nowarn /app/npu_patch/vllm-router.patch; \
+    git -C /app/torchtitan-npu apply --whitespace=nowarn /app/npu_patch/torchtitan-npu.patch
 
-# vllm and vllm-ascend are installed editable (-e) in the base image;
-RUN cd /app && pip uninstall vllm vllm-ascend -y && \
-source /usr/local/Ascend/ascend-toolkit/set_env.sh && source /usr/local/Ascend/nnal/atb/set_env.sh && \
-    git -C vllm apply --whitespace=nowarn /app/npu_patch/vllm.patch && \
-    git -C vllm-ascend apply --whitespace=nowarn /app/npu_patch/vllm-ascend.patch && \
-    git -C torchtitan-npu apply --whitespace=nowarn /app/npu_patch/torchtitan-npu.patch && \
-    VLLM_TARGET_DEVICE=empty pip install --no-deps --no-build-isolation -e vllm && \
-    pip install --no-deps --no-build-isolation -e vllm-ascend && \
-    pip install --no-deps --no-build-isolation -e torchtitan && \
-    pip install --no-deps --no-build-isolation -e torchtitan-npu && \
-    pip install --no-deps --no-build-isolation -e /app/torchtitan-npu/experiments/torchao-npu && \
-    rm -rf /app/vllm/rust/target /app/vllm-ascend/csrc/build /app/vllm-ascend/build_out && \
-    python3 -c 'import torch, torch_memory_saver, vllm, vllm_ascend;'
+# Install CANN only after all source and patch preparation succeeds.
+RUN set -eux; \
+    rm -rf /usr/local/Ascend/cann* /usr/local/Ascend/ascend-toolkit; \
+    ARCH=$(cat /etc/vime_target_arch); \
+    OPS="${CANN_OPS_FILE_PREFIX}-${ARCH}.run"; \
+    TOOLKIT="${CANN_TOOLKIT_FILE_PREFIX}-${ARCH}.run"; \
+    mkdir -p /tmp/cann; cd /tmp/cann; \
+    curl -fL --retry 5 -O "${CANN_RELEASE_BASE%/}/${OPS}"; \
+    curl -fL --retry 5 -O "${CANN_RELEASE_BASE%/}/${TOOLKIT}"
 
+RUN set -eux; \
+    ARCH=$(cat /etc/vime_target_arch); \
+    OPS="${CANN_OPS_FILE_PREFIX}-${ARCH}.run"; \
+    TOOLKIT="${CANN_TOOLKIT_FILE_PREFIX}-${ARCH}.run"; \
+    cd /tmp/cann; \
+    chmod +x ./*.run; \
+    ./${TOOLKIT} --install --install-for-all --quiet; \
+    ./${OPS} --install --install-for-all --quiet; \
+    cd /app; \
+    rm -rf /tmp/cann
 
-# ---- /app/uv-train: training-side uv venv (torch 2.14) ----------------------
-RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    uv venv /app/uv-train --python "$(command -v python3)" --system-site-packages && \
-    uv pip install -i ${PIP_INDEX_URL} --python /app/uv-train/bin/python setuptools-rust && \
-    uv pip install --python /app/uv-train/bin/python --torch-backend cpu --no-deps /app/npu_patch/${TORCH_2_14} /app/npu_patch/${TORCH_NPU_2_14} && \
-    /app/uv-train/bin/python -c 'import torch, torch_npu, torchao_npu; print("uv-train:", torch.__version__, torch_npu.__version__)' && \
-    uv venv /app/uv-vllm --python "$(command -v python3)" --system-site-packages && \
-    uv pip install -i ${PIP_INDEX_URL} --python /app/uv-vllm/bin/python setuptools-rust && \
-    rm -rf /app/npu_patch /root/.cache /root/ascend /tmp/*
+# Download CPU Torch wheels and Torch-NPU archives as independent cacheable layers.
+RUN set -eux; \
+    mkdir -p /opt/wheels/torch; \
+    python3 -m pip download --timeout 120 --retries 5 --no-deps --only-binary=:all: \
+      --dest /opt/wheels/torch --index-url "${TORCH_INDEX_URL}" \
+      "torch==${TORCH_213_VERSION}"; \
+    python3 -m pip download --timeout 120 --retries 5 --no-deps --only-binary=:all: \
+      --dest /opt/wheels/torch --index-url "${TORCH_INDEX_URL}" \
+      "torch==${TORCH_214_VERSION}"
+
+RUN set -eux; \
+    mkdir -p /opt/archives; \
+    curl -fL --retry 5 "${TORCH_213_ARCHIVE_URL}" -o /opt/archives/pytorch-2.13.tar.gz; \
+    curl -fL --retry 5 "${TORCH_214_ARCHIVE_URL}" -o /opt/archives/pytorch-2.14.tar.gz
+
+RUN set -eux; \
+    mkdir -p /opt/wheels/torch-npu/2.13 /opt/wheels/torch-npu/2.14; \
+    tar -xzf /opt/archives/pytorch-2.13.tar.gz -C /opt/wheels/torch-npu/2.13; \
+    tar -xzf /opt/archives/pytorch-2.14.tar.gz -C /opt/wheels/torch-npu/2.14; \
+    ARCH=$(cat /etc/vime_target_arch); \
+    mapfile -t TORCH < <(find /opt/wheels/torch -name "${TORCH_213_WHEEL_PREFIX}${ARCH}.whl"); \
+    mapfile -t TORCH_NPU < <(find /opt/wheels/torch-npu/2.13 -name "${TORCH_NPU_213_WHEEL_PREFIX}${ARCH}.whl"); \
+    test "${#TORCH[@]}" = 1; test "${#TORCH_NPU[@]}" = 1; \
+    python3 -m pip install --no-deps "${TORCH[0]}"; \
+    python3 -m pip install --no-deps "${TORCH_NPU[0]}"; \
+    rm -rf /root/.cache/pip /opt/archives
+
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    cd /tmp/ops-transformer-pr15719; \
+    bash build.sh --pkg --ops=indexer_quant_cache --soc=ascend950 --vendor_name=indexer_scale_alg -j4
+
+RUN set -eux; \
+    mkdir -p /opt/ascend-custom-ops; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    ARCH=$(cat /etc/vime_target_arch); \
+    bash /tmp/ops-transformer-pr15719/build_out/cann-ops-transformer-indexer_scale_alg_linux-"${ARCH}".run --install-path=/opt/ascend-custom-ops
+
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    cd /tmp/ops-transformer-pr15719; \
+    bash build.sh --torch_extension --ops=indexer_quant_cache --vendor_name=indexer_scale_alg
+
+RUN set -eux; \
+    python3 -m pip install --force-reinstall --no-deps /tmp/ops-transformer-pr15719/build_out/cann_ops_transformer_indexer_scale_alg-*.whl; \
+    rm -rf /tmp/ops-transformer-pr15719; \
+    printf '%s\n' \
+      'export ASCEND_CUSTOM_OPP_PATH="${ASCEND_CUSTOM_OPP_PATH:-}"' \
+      'source /opt/ascend-custom-ops/vendors/indexer_scale_alg_transformer/bin/set_env.bash' \
+      > /etc/profile.d/indexer_scale_alg.sh; \
+    chmod 0644 /etc/profile.d/indexer_scale_alg.sh; \
+    for rc in /etc/bashrc /etc/bash.bashrc /root/.bashrc; do \
+      touch "${rc}"; \
+      grep -qxF 'source /etc/profile.d/indexer_scale_alg.sh' "${rc}" || \
+        printf '%s\n' 'source /etc/profile.d/indexer_scale_alg.sh' >> "${rc}"; \
+    done
+
+# Build the full MatMulV3 package at the pinned ops-nn commit.
+# Keep fetch, compilation and installation separate, matching indexer_quant_cache.
+RUN set -eux; \
+    git clone --branch master --single-branch \
+      https://gitcode.com/cann/ops-nn.git /tmp/ops-nn-matmul-2330e7d1; \
+    git -C /tmp/ops-nn-matmul-2330e7d1 checkout --detach \
+      2330e7d1573b7111d2c11e3b3ef0f75dc1848585; \
+    test "$(git -C /tmp/ops-nn-matmul-2330e7d1 rev-parse HEAD)" = \
+      2330e7d1573b7111d2c11e3b3ef0f75dc1848585
+
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    cd /tmp/ops-nn-matmul-2330e7d1; \
+    bash build.sh --pkg --ops=mat_mul_v3 --soc=ascend950 --vendor_name=matmul_fix
+
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    mkdir -p /opt/ascend-custom-ops; \
+    ARCH=$(cat /etc/vime_target_arch); \
+    bash /tmp/ops-nn-matmul-2330e7d1/build_out/cann-ops-nn-matmul_fix_linux-"${ARCH}".run \
+      --install-path=/opt/ascend-custom-ops; \
+    test -f /opt/ascend-custom-ops/vendors/matmul_fix_nn/bin/set_env.bash; \
+    printf '%s\n' \
+      'export ASCEND_CUSTOM_OPP_PATH="${ASCEND_CUSTOM_OPP_PATH:-}"' \
+      'source /opt/ascend-custom-ops/vendors/matmul_fix_nn/bin/set_env.bash' \
+      > /etc/profile.d/matmul_fix.sh; \
+    chmod 0644 /etc/profile.d/matmul_fix.sh; \
+    for rc in /etc/bashrc /etc/bash.bashrc /root/.bashrc; do \
+      touch "${rc}"; \
+      grep -qxF 'source /etc/profile.d/matmul_fix.sh' "${rc}" || \
+        printf '%s\n' 'source /etc/profile.d/matmul_fix.sh' >> "${rc}"; \
+    done; \
+    source /etc/profile.d/matmul_fix.sh; \
+    rm -rf /tmp/ops-nn-matmul-2330e7d1
+
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    sed -E '/^(torch|torch_npu|torch-npu|torchvision|torchaudio|torchcodec|torchao|triton|triton_ascend|vllm-router)==/d' \
+      /app/npu_patch/requirements.txt > /tmp/shared-requirements.txt; \
+    python3 -m pip install --no-deps -r /tmp/shared-requirements.txt \
+      --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+
+RUN set -eux; \
+    python3 -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu \
+      torchvision==0.28.0+cpu torchaudio==2.11.0+cpu torchcodec==0.14.0+cpu torchao==0.17.0+cpu
+
+RUN set -eux; \
+    python3 -m pip install --no-deps --find-links https://triton-ascend.osinfra.cn/pypi/simple triton-ascend==3.6.0
+
+COPY vime-forge/requirements.txt /app/vime-forge/requirements.txt
+
+# Install into the public environment inherited by both uv environments.
+RUN set -eux; \
+    ARCH=$(cat /etc/vime_target_arch); \
+    shopt -s nullglob; \
+    FLA_NPU=(/opt/wheels/fla-npu/${FLA_NPU_WHEEL_PREFIX}${ARCH}.whl); \
+    test "${#FLA_NPU[@]}" = 1; \
+    python3 -m pip install --no-deps "${FLA_NPU[0]}"
+
+# Keep package installation in a completed layer if memory-saver compilation fails.
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    cd /tmp/sgl-kernel-npu; \
+    bash build.sh -a memory-saver; \
+    ARCH=$(cat /etc/vime_target_arch); \
+    python3 -m pip install --no-cache-dir --no-deps output/${MEMORY_SAVER_WHEEL_PREFIX}${ARCH}.whl; \
+    rm -rf /tmp/sgl-kernel-npu
+
+# Install the shared 2.13 inference stack. The uv environments use
+# --system-site-packages, matching setup-dsv4-uv-env.sh.
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    python3 -m pip install --no-cache-dir setuptools-rust; \
+    sed '/^vllm-router/d' /app/vime-forge/requirements.txt > /tmp/vime-requirements.txt; \
+    python3 -c "from importlib.metadata import version; print('torch=='+version('torch')); print('torch-npu=='+version('torch-npu'))" > /tmp/torch-constraints.txt; \
+    python3 -m pip install -c /tmp/torch-constraints.txt -r /tmp/vime-requirements.txt
+
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    VLLM_TARGET_DEVICE="${VLLM_TARGET_DEVICE}" VLLM_VERSION_OVERRIDE="${VLLM_VERSION_OVERRIDE}" python3 -m pip install --no-cache-dir --no-build-isolation --no-deps -e /app/vllm
+
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    COMPILE_CUSTOM_KERNELS="${COMPILE_CUSTOM_KERNELS}" CMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" python3 -m pip install --no-cache-dir --no-build-isolation --no-deps -e /app/vllm-ascend
+
+# Configure Cargo to use the rsproxy sparse index instead of crates.io.
+RUN mkdir -p /root/.cargo && \
+    printf '%s\n' \
+      '[source.crates-io]' \
+      'replace-with = "rsproxy-sparse"' \
+      '[source.rsproxy-sparse]' \
+      'registry = "sparse+https://rsproxy.cn/index/"' \
+      '[http]' \
+      'timeout = 30' \
+      'multiplexing = false' \
+      > /root/.cargo/config.toml
+
+# Build the Rust router wheel from the pinned source. Rust is installed only
+# during image construction and its cache is removed afterwards.
+RUN set -eux; \
+    curl -fL --retry 5 --connect-timeout 15 --max-time 300 https://rsproxy.cn/rustup-init.sh -o /tmp/rustup-init.sh; \
+    sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable
+
+RUN set -eux; \
+    source /root/.cargo/env; \
+    cd /app/vllm-router; \
+    python3 -m build; \
+    python3 -m pip install --no-cache-dir -c /tmp/torch-constraints.txt dist/*.whl; \
+    rm -rf /root/.cargo /root/.rustup
+
+# Create the inference environment before overriding Torch for training.
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    uv venv /app/uv-vllm --python "$(command -v python3)" --system-site-packages; \
+    uv pip install --python /app/uv-vllm/bin/python setuptools-rust; \
+    SYSTEM_VLLM=$(command -v vllm); test -n "${SYSTEM_VLLM}"; \
+    ln -sf "${SYSTEM_VLLM}" /app/uv-vllm/bin/vllm
+
+# Training gets its own Torch 2.14 override and TorchTitan stack.
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    uv venv /app/uv-train --python "$(command -v python3)" --system-site-packages; \
+    uv pip install --python /app/uv-train/bin/python setuptools-rust; \
+    ARCH=$(cat /etc/vime_target_arch); \
+    mapfile -t TRAIN_TORCH < <(find /opt/wheels/torch -name "${TORCH_214_WHEEL_PREFIX}${ARCH}.whl"); \
+    mapfile -t TRAIN_TORCH_NPU < <(find /opt/wheels/torch-npu/2.14 -name "${TORCH_NPU_214_WHEEL_PREFIX}${ARCH}.whl"); \
+    test "${#TRAIN_TORCH[@]}" = 1; test "${#TRAIN_TORCH_NPU[@]}" = 1; \
+    uv pip install --python /app/uv-train/bin/python --no-deps "${TRAIN_TORCH[0]}" "${TRAIN_TORCH_NPU[0]}"; \
+    uv pip install --python /app/uv-train/bin/python --no-build-isolation --no-deps -e /app/torchtitan; \
+    uv pip install --python /app/uv-train/bin/python --no-build-isolation --no-deps -e /app/torchtitan-npu; \
+    uv pip install --python /app/uv-train/bin/python --no-build-isolation --no-deps -e /app/torchtitan-npu/experiments/torchao-npu; \
+    /app/uv-train/bin/python -c 'import torch, torch_npu, torchao_npu; print("train", torch.__version__, torch_npu.__version__)'; \
+    /app/uv-vllm/bin/python -c 'import torch, torch_npu, vllm, vllm_ascend, vllm_router; print("rollout", torch.__version__, torch_npu.__version__)'; \
+    rm -rf /opt/wheels /app/npu_patch /root/.cache /tmp/*
+
+# Application sources are supplied at runtime (see the README source setup).
+# Only requirements, the release lock, validator, and patches are copied here.
 
 ENTRYPOINT []
 CMD ["/bin/bash"]
