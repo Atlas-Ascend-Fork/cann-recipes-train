@@ -132,10 +132,12 @@ Atlas A3系列产品。
 
     参考[SandboxFusion/README.md](https://github.com/bytedance/SandboxFusion/blob/feat/runtime/README.md)准备Sandbox服务，该分支README中提供了`Docker`和`Manual`两种安装方法，`Docker`安装方法需要获取服务器支持的镜像，如果无法获取，建议采用`Manual`安装方法，具体流程如下：
 
-    1）在`qwen3_tool_agent/verl/recipe/retool`目录执行以下命令。
+    Sandbox服务在宿主机部署。训练容器所在的终端记为终端1，保持不动；新开一个宿主机终端（记为终端2）执行以下步骤。
+
+    1）在终端2执行以下命令，下载SandboxFusion源码。
 
     ```shell
-    cd ../../../
+    cd ${HOST_WORKSPACE}/cann-recipes-train/agent_rl/qwen3_tool_agent
     git clone --branch feat/runtime https://github.com/bytedance/SandboxFusion.git
     cd SandboxFusion
     ```
@@ -163,12 +165,7 @@ Atlas A3系列产品。
     INFO:     Uvicorn running on http://0.0.0.0:8080 (Press CTRL+C to quit)
     ```
 
-    Sandbox服务启动后不要关闭，重新打开一个终端并执行以下命令进入容器和`qwen3_tool_agent/verl/recipe/retool`目录，继续后续训练步骤。
-
-    ```shell
-    docker exec -it ${YOUR_CONTAINER_NAME} bash
-    cd ${HOST_WORKSPACE}/cann-recipes-train/agent_rl/qwen3_tool_agent/verl/recipe/retool
-    ```
+    Sandbox服务启动后终端2不要关闭，回到终端1继续后续训练步骤。终端1未做过目录切换，仍位于`qwen3_tool_agent/verl/recipe/retool`目录。
 
 2. 准备训练数据集和验证数据集。国内网络环境先设置`HF_ENDPOINT`，然后执行下载命令。
 
