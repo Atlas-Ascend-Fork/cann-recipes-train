@@ -24,8 +24,8 @@ if TYPE_CHECKING:
 FLA_CI_ENV = os.getenv("FLA_CI_ENV") == "1"
 FLA_CACHE_RESULTS = os.getenv('FLA_CACHE_RESULTS', '1') == '1'
 FLA_DISABLE_TENSOR_CACHE = os.getenv('FLA_DISABLE_TENSOR_CACHE', '0') == '1'
-TRITON_ABOVE_3_4_0 = version.parse(triton.__version__) >= version.parse("3.4.0")
-TRITON_ABOVE_3_5_1 = version.parse(triton.__version__) >= version.parse("3.5.1")
+TRITON_ABOVE_3_4_0 = packaging_version.parse(triton.__version__) >= packaging_version.parse("3.4.0")
+TRITON_ABOVE_3_5_1 = packaging_version.parse(triton.__version__) >= packaging_version.parse("3.5.1")
 
 
 SUPPORTS_AUTOTUNE_CACHE = "cache_results" in inspect.signature(triton.autotune).parameters
@@ -48,8 +48,8 @@ def check_environments():
             "Please consider using a Linux environment for compatibility.",
         )
 
-    triton_version = version.parse(triton.__version__)
-    required_triton_version = version.parse("3.2.0")
+    triton_version = packaging_version.parse(triton.__version__)
+    required_triton_version = packaging_version.parse("3.2.0")
 
     if triton_version < required_triton_version:
         logger.warning(
@@ -59,8 +59,8 @@ def check_environments():
         )
 
     # Check Python version
-    py_version = version.parse(f"{sys.version_info.major}.{sys.version_info.minor}")
-    required_py_version = version.parse("3.11")
+    py_version = packaging_version.parse(f"{sys.version_info.major}.{sys.version_info.minor}")
+    required_py_version = packaging_version.parse("3.11")
 
     if py_version < required_py_version:
         logger.warning(
@@ -220,8 +220,8 @@ def deprecate_kwarg(
     raise_if_both_names: bool = False,
     additional_message: str | None = None,
 ):
-    deprecated_version = packaging_version.parse(version)
-    current_version = packaging_version.parse(__version__)
+    deprecated_version = packaging_packaging_version.parse(version)
+    current_version = packaging_packaging_version.parse(__version__)
     is_greater_or_equal_version = current_version >= deprecated_version
 
     if is_greater_or_equal_version:
@@ -308,7 +308,7 @@ def checkpoint(fn):
 
 @functools.cache
 def check_pytorch_version(version_s: str = '2.4') -> bool:
-    return version.parse(torch.__version__) >= version.parse(version_s)
+    return packaging_version.parse(torch.__version__) >= packaging_version.parse(version_s)
 
 
 def _cpu_device_warning():
