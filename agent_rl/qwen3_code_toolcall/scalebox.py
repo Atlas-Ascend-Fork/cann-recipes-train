@@ -86,14 +86,14 @@ def _parse_test_cases(ground_truth):
 
     try:
         test_cases = json.loads(test_cases)
-    except json.JSONDecodeError as e1: # For LiveCodeBench compatibility
+    except (json.JSONDecodeError, TypeError):  # For LiveCodeBench compatibility
         try:
             import pickle
             import zlib
             import base64
             test_cases = json.loads(pickle.loads(zlib.decompress(base64.b64decode(test_cases.encode("utf-8")))))
-        except json.JSONDecodeError as e2:
-            logger.error("Failed to parse test_cases JSON: %s", e)
+        except Exception as e2:
+            logger.error("Failed to parse test_cases JSON: %s", e2)
             return None, (0.0, [{"error": "Invalid test_cases JSON format"}])
 
     if not test_cases or "input" not in test_cases or "output" not in test_cases:
