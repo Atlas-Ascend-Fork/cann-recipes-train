@@ -88,14 +88,19 @@ def main():
     parser.add_argument("--num_test", type=int, default=20)
     parser.add_argument("--output_dir", type=str, default="data")
     args = parser.parse_args()
+    if args.num_train < 0 or args.num_test < 0:
+        parser.error("--num_train and --num_test must be non-negative")
 
     random.seed(args.seed)
 
     words = _load_wordle_words()
-    if len(words) < args.num_test:
+    # With training examples to draw, the train pool needs at least one word left over.
+    min_words = args.num_test + (1 if args.num_train > 0 else 0)
+    if len(words) < min_words:
         raise ValueError(
             f"Not enough 5-letter words in TextArena: {len(words)} available, "
             f"{args.num_test} needed for test set"
+            + (", plus at least 1 for the train pool" if args.num_train > 0 else "")
         )
 
     random.shuffle(words)
