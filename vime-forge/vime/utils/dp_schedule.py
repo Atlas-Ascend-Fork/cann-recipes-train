@@ -47,6 +47,31 @@ from vime.utils.seqlen_balancing import expand_bins_by_splitting, first_fit_pack
 
 logger = logging.getLogger(__name__)
 
+# Per-sample train-data fields that get partitioned across DP ranks and must
+# therefore be extended by ghost padding.
+PER_SAMPLE_TRAIN_DATA_KEYS = (
+    "tokens",
+    "multimodal_train_inputs",
+    "response_lengths",
+    "rewards",
+    "truncated",
+    "loss_masks",
+    "round_number",
+    "sample_indices",
+    "rollout_ids",
+    "rollout_mask_sums",
+    "rollout_log_probs",
+    "rollout_top_p_token_ids",
+    "rollout_top_p_token_offsets",
+    "rollout_routed_experts",
+    "source_names",
+    "prompt",
+    "teacher_log_probs",
+)
+
+# Whole-batch fields still indexed by ``partition`` on the train side.
+_PARTITION_INDEXED_WHOLE_KEYS = ("raw_reward", "total_lengths")
+
 
 def _calculate_workloads(step_lengths, args):
     return [calculate_fwd_flops([sl], args) for sl in step_lengths]
@@ -207,3 +232,76 @@ def build_dp_schedule(
                 micro_batch_indices[r].append(list(range(local_start, local_start + len(mbs_locals))))
 
     return partitions, micro_batch_indices, num_microbatches, global_batch_sizes
+
+
+def _append_ghost_entries(
+    data: dict,
+    pad_keys: list[str],
+    host: int,
+    host_response_length: int,
+    ghost_id: int,
+) -> None:
+    """Append one ghost sample's per-key entries, cloned from ``host``."""
+    for key in pad_keys:
+        if key == "loss_masks":
+            data[key].append([0] * host_response_length)
+        elif key == "sample_indices":
+            data[key].append(ghost_id)
+        else:
+            data[key].append(data[key][host])
+
+
+def pad_train_data_for_dp_alignment(
+    args: Any,
+    train_parallel_config: dict,
+    data: dict,
+) -> int:
+    """Extend each training step with zero-gradient ghost samples so
+    ``build_dp_schedule`` can always align the mbs count, then return the
+    number of ghosts added.
+
+    A ghost is a sample cloned from the step's first real sample with an
+    all-zero ``loss_masks`` (no loss/gradient contribution) and a unique
+    negative ``sample_indices`` id. Only keys in
+    :data:`PER_SAMPLE_TRAIN_DATA_KEYS` and
+    :data:`_PARTITION_INDEXED_WHOLE_KEYS` are extended;
+    ``data["num_ghost_samples"]`` records the total for ``log_passrate``.
+    """
+    dp_size = train_parallel_config["dp_size"]
+    vpp_size = train_parallel_config["vpp_size"]
+    mb_group = train_parallel_config["microbatch_group_size_per_vp_stage"]
+    multiple = dp_size * (mb_group if vpp_size > 1 else 1)
+    if not args.use_dynamic_batch_size:
+        micro_batch_size = getattr(args, "micro_batch_size", None)
+        assert micro_batch_size is not None, "static path needs args.micro_batch_size"
+        multiple *= micro_batch_size
+
+    for required in ("rollout_ids", "response_lengths", "loss_masks"):
+        assert required in data, f"train data is missing {required!r}; cannot pad ghost samples"
+
+    pad_keys = [key for key in (*PER_SAMPLE_TRAIN_DATA_KEYS, *_PARTITION_INDEXED_WHOLE_KEYS) if key in data]
+
+    # Same step grouping as build_dp_schedule: rollouts by first occurrence,
+    # global_batch_size rollouts per step, trailing rollouts dropped (their
+    # samples are never scheduled, so they are never padded either).
+    rollout_id_to_samples: dict[int, list[int]] = {}
+    for sample_pos, rid in enumerate(data["rollout_ids"]):
+        rollout_id_to_samples.setdefault(rid, []).append(sample_pos)
+    rollout_ids = list(rollout_id_to_samples.keys())
+
+    num_steps = len(rollout_ids) // args.global_batch_size
+    num_ghosts = 0
+    for step_i in range(num_steps):
+        step_rollouts = rollout_ids[step_i * args.global_batch_size:(step_i + 1) * args.global_batch_size]
+        step_positions = [pos for rid in step_rollouts for pos in rollout_id_to_samples[rid]]
+        n = len(step_positions)
+        target = ((n + multiple - 1) // multiple) * multiple
+        if target <= n:
+            continue
+        host = step_positions[0]
+        host_response_length = data["response_lengths"][host]
+        for _ in range(target - n):
+            _append_ghost_entries(data, pad_keys, host, host_response_length, -(num_ghosts + 1))
+            num_ghosts += 1
+    data["num_ghost_samples"] = num_ghosts
+    return num_ghosts

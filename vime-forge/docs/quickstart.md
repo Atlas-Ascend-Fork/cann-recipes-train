@@ -177,7 +177,7 @@ export VIME_RL_SAVE_INTERVAL=off            # 本次只验证一次更新，不�
 cd /path/to/cann-recipes-train-rl/vime-forge
 
 RUN_NAME=qwen35-tmax-harbor-4x8-$(date +%Y%m%d-%H%M%S) \
-bash examples/terminal_agent_rl/run-qwen35-4B-tbench-torchtitan.sh \
+bash examples/terminal_agent_rl/run-qwen35-tbench-torchtitan.sh \
   --local "$HOME/.config/vime/tmax.local.sh" \
   --bundle /data/agenticrl/prepared/tmax-2048 \
   --agent codex \

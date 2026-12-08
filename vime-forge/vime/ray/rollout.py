@@ -26,7 +26,11 @@ from vime.rollout.base_types import call_rollout_fn
 from vime.rollout.reward_normalization import normalize_rewards_by_trajectory
 from vime.rollout.sample_hooks import set_current_rollout_id
 from vime.utils.data import get_source
-from vime.utils.dp_schedule import build_dp_schedule
+from vime.utils.dp_schedule import (
+    PER_SAMPLE_TRAIN_DATA_KEYS,
+    build_dp_schedule,
+    pad_train_data_for_dp_alignment,
+)
 from vime.utils.health_monitor import RolloutHealthMonitor
 from vime.utils.http_utils import init_http_client
 from vime.utils.misc import Box, load_function
@@ -505,10 +509,12 @@ class RolloutManager:
         total_lengths = [len(t) for t in data["tokens"]]
         data["total_lengths"] = total_lengths
 
+        pad_train_data_for_dp_alignment(self.args, self.train_parallel_config, data)
+
         partitions, micro_batch_indices, num_microbatches, global_batch_sizes = build_dp_schedule(
             self.args,
             self.train_parallel_config,
-            total_lengths,
+            data["total_lengths"],
             global_batch_size=self.args.global_batch_size,
             rollout_indices=data["rollout_ids"],
         )
@@ -518,30 +524,12 @@ class RolloutManager:
         for r in range(dp_size):
             partition = partitions[r]
             rollout_data = {"partition": partition}
-            for key in [
-                "tokens",
-                "multimodal_train_inputs",
-                "response_lengths",
-                "rewards",
-                "truncated",
-                "loss_masks",
-                "round_number",
-                "sample_indices",
-                "rollout_ids",
-                "rollout_mask_sums",
-                "rollout_log_probs",
-                "rollout_top_p_token_ids",
-                "rollout_top_p_token_offsets",
-                "rollout_routed_experts",
-                "source_names",
-                "prompt",
-                "teacher_log_probs",
-            ]:
+            for key in PER_SAMPLE_TRAIN_DATA_KEYS:
                 if key not in data:
                     continue
                 rollout_data[key] = [data[key][j] for j in partition]
             # keys that need to be splited at train side
-            for key in ["raw_reward", "total_lengths"]:
+            for key in ["raw_reward", "total_lengths", "num_ghost_samples"]:
                 if key not in data:
                     continue
                 rollout_data[key] = data[key]

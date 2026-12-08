@@ -13,15 +13,57 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Qwen3.5-4B asynchronous GRPO parameters; execution belongs to the shared launcher.
+# Qwen3.5-4B / Qwen3.5-9B asynchronous GRPO parameters; execution belongs to the shared launcher.
+# --model (default qwen35-4b) selects the model defaults and keeps the former per-model checkpoint directory.
 set -euo pipefail
 
-# AgenticRL entries configure the run before sourcing this model script.
+# AgenticRL entries parse --model and configure the run before sourcing this model script.
+MODEL=${MODEL:-qwen35-4b}
 if [[ "${RUN_CONFIGURED:-0}" != 1 ]]; then
     SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
     source "${SCRIPT_DIR}/common/launcher.sh"
+    MODEL_ARGS=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --model)    need_val "$@"; MODEL="$2"; shift 2 ;;
+            -h|--help)  cli_help
+                        printf '\nModel options (before --):\n  --model qwen35-4b|qwen35-9b    model defaults (default: qwen35-4b)\n'
+                        exit 0 ;;
+            --)         MODEL_ARGS+=("$@"); break ;;
+            *)          MODEL_ARGS+=("$1"); shift ;;
+        esac
+    done
+    set -- "${MODEL_ARGS[@]}"
+    case "$MODEL" in
+        qwen35-4b) RUN_NAME="${RUN_NAME:-run-qwen35-4B}" ;;
+        qwen35-9b) RUN_NAME="${RUN_NAME:-run-qwen35-9B}" ;;
+        *) die "unknown --model: $MODEL (qwen35-4b | qwen35-9b)" ;;
+    esac
     MODE=${MODE:-async}
     configure_run "$@"
+fi
+if [[ "$MODEL" == qwen35-9b ]]; then
+    export MODEL_PATH="${MODEL_PATH:-${VIME_MODEL_ROOT}/Qwen3.5-9B}"
+
+    # TP=2/DP=2 shards the full-vocab logits over two ranks on four training
+    # devices. TP=1/DP=4 keeps the logits unsharded (~20GB per card at the 32768
+    # packing budget) and is not validated at 9B; if training OOMs, prefer the
+    # 16-die layout over lowering the packing budget.
+    TRAIN_TP=${TRAIN_TP:-2}
+    TRAIN_DP=${TRAIN_DP:-2}
+    QWEN35_TITAN_BASE=${QWEN35_TITAN_BASE:-vime_qwen35_9b}
+    # Each TP=1 engine resident-holds the full ~18GB bf16 weights, so the 9B rollout
+    # memory fraction stays at 0.7; Qwen3.5 gated-delta layers keep KV cache cheap,
+    # which keeps TP=1 viable. On engine OOM switch to VLLM_RANKS_PER_ENGINE=2, or
+    # go to the 16-die layout: TRAIN_DP=4 ROLLOUT_GPUS=8.
+    VLLM_RANKS_PER_ENGINE=${VLLM_RANKS_PER_ENGINE:-1}
+    ROLLOUT_MEMORY_FRACTION=${ROLLOUT_MEMORY_FRACTION:-0.7}
+    # The 16x16 defaults keep the TMax parity group size (16 attempts per prompt) on a
+    # 256-trajectory global batch; single-turn runs override them after --.
+    ROLLOUT_BATCH=${ROLLOUT_BATCH:-16}
+    N_SAMPLES=${N_SAMPLES:-16}
+    # Recipe value; the clip stays inert while the KL-Cov guard owns the ratio.
+    EPS_CLIP_HIGH=${EPS_CLIP_HIGH:-0.32}
 fi
 ENABLE_OPD=${ENABLE_OPD:-0}
 TEACHER_MODEL=${TEACHER_MODEL:-}
@@ -40,11 +82,12 @@ train_world_size=$((TRAIN_TP * TRAIN_DP * TRAIN_CP))
 TRAIN_GPUS=${TRAIN_GPUS:-$train_world_size}
 [[ "$TRAIN_GPUS" == "$train_world_size" ]] || \
     die "TRAIN_GPUS=$TRAIN_GPUS must equal TP × DP × CP ($TRAIN_TP × $TRAIN_DP × $TRAIN_CP = $train_world_size)"
+QWEN35_TITAN_BASE=${QWEN35_TITAN_BASE:-vime_qwen35_4b}
 if (( TRAIN_CP > 1 )); then
     [[ "$TRAIN_TP" == 1 ]] || die "Qwen3.5 Ascend CP requires TRAIN_TP=1"
-    TITAN_CONFIG=${TITAN_CONFIG:-vime_qwen35_4b_cp}
+    TITAN_CONFIG=${TITAN_CONFIG:-${QWEN35_TITAN_BASE}_cp}
 else
-    TITAN_CONFIG=${TITAN_CONFIG:-vime_qwen35_4b}
+    TITAN_CONFIG=${TITAN_CONFIG:-$QWEN35_TITAN_BASE}
 fi
 ROLLOUT_GPUS=${ROLLOUT_GPUS:-4}
 VLLM_RANKS_PER_ENGINE=${VLLM_RANKS_PER_ENGINE:-4}
@@ -168,7 +211,7 @@ GRPO_ARGS=(
     --kl-loss-coef 0.0
     --entropy-coef 0.0
     --eps-clip 0.2
-    --eps-clip-high 0.28
+    --eps-clip-high "${EPS_CLIP_HIGH:-0.28}"
     --calculate-per-token-loss
 )
 if [[ "$ENABLE_OPD" == 1 ]]; then

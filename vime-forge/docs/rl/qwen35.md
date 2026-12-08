@@ -1,6 +1,6 @@
 # Qwen3.5-4B 单轮 RL 训练
 
-[Qwen3.5-4B 模型入口](../../scripts/torchtitan/run-qwen35-4B.sh)使用 TorchTitan-NPU 训练、vLLM 推理，运行单轮 GRPO。环境准备见[快速开始](../quickstart.md#11-准备-npu-运行环境)，启动参数见[TorchTitan 启动器](../torchtitan-launcher.md)。
+[Qwen3.5 模型入口](../../scripts/torchtitan/run-qwen35.sh)（默认 Qwen3.5-4B，`--model qwen35-9b` 切换到 Qwen3.5-9B）使用 TorchTitan-NPU 训练、vLLM 推理，运行单轮 GRPO。环境准备见[快速开始](../quickstart.md#11-准备-npu-运行环境)，启动参数见[TorchTitan 启动器](../torchtitan-launcher.md)。
 
 ## 训练数据
 

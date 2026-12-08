@@ -509,6 +509,7 @@ def log_rollout_data(
                 "num_microbatches",
                 "micro_batch_indices",
                 "kl_cov_selected",
+                "num_ghost_samples",
             ]:
                 continue
             # Emit (sum, count) so _gather_log_data can do a weighted average across DP ranks.
@@ -698,9 +699,13 @@ def log_passrate(
     problems, and log it on TP rank 0."""
     if _is_tp_rank0(parallel_dims):
         log_dict = {}
+        # Drop the ghost-pad tail before the pass@k reshape.
+        num_ghosts = int(rollout_data.get("num_ghost_samples", 0) or 0)
         for key, val in rollout_data.items():
             if key != "raw_reward":
                 continue
+            if num_ghosts:
+                val = val[: max(len(val) - num_ghosts, 0)]
             log_dict |= compute_pass_rate(
                 flat_rewards=val,
                 group_size=args.n_samples_per_prompt,

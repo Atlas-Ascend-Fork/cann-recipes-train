@@ -30,4 +30,4 @@ configure_agentic_runtime
 source "$AGENTIC_COMMON_DIR/agenticrl.default.sh"
 AGENTIC_ARGS+=(--vllm-tool-call-parser qwen3_coder --vllm-reasoning-parser qwen3)
 
-source "$AGENTIC_REPO_ROOT/scripts/torchtitan/run-qwen35-4B.sh" "$@"
+source "$AGENTIC_REPO_ROOT/scripts/torchtitan/run-qwen35.sh" "$@"

@@ -754,7 +754,9 @@ async def generate_rollout_async(
             assert len(group) == args.n_samples_per_prompt
             all_data.append(group)
 
-            dynamic_filter_output = call_dynamic_filter(dynamic_filter, args, group)
+            # The dynamic filter contract is a flat list[Sample]; agent rollouts
+            # fan out into list[list[Sample]] (see generate_and_rm_group).
+            dynamic_filter_output = call_dynamic_filter(dynamic_filter, args, _flat)
             if should_drop_dynamic_filter_output(
                 dynamic_filter_output,
                 remaining_batch_size=state.remaining_batch_size,

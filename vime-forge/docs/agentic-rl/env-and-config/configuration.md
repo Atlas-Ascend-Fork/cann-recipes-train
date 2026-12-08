@@ -3,7 +3,7 @@
 本文说明 SWE-Gym 与 Terminal／TMax 共用的配置入口、环境变量和参数覆盖规则。两个任务的训练入口如下。
 
 - [SWE-Gym 训练入口](../../../examples/swe_agent_rl/run-qwen35-4B-swegym-torchtitan.sh)
-- [Terminal／TMax 训练入口](../../../examples/terminal_agent_rl/run-qwen35-4B-tbench-torchtitan.sh)
+- [Terminal／TMax 训练入口](../../../examples/terminal_agent_rl/run-qwen35-tbench-torchtitan.sh)（默认 Qwen3.5-4B，`--model qwen35-9b` 切换到 9B）
 
 下文列出**通过这两个任务入口启动**时的默认值；单轮 RL 和独立导入 Python 模块的默认值见各自启动脚本。
 

@@ -18,7 +18,7 @@ Qwen3.5-4B 训练入口使用 TorchTitan-NPU 训练、vLLM-Ascend 推理，支�
 
 ## 代码入口
 
-- [训练脚本](run-qwen35-4B-swegym-torchtitan.sh) 加载 SWE-Gym 任务配置，调用公共 Qwen3.5-4B 训练脚本。
+- [训练脚本](run-qwen35-4B-swegym-torchtitan.sh) 加载 SWE-Gym 任务配置，调用公共 Qwen3.5 启动脚本（默认 Qwen3.5-4B）。
 - [数据准备脚本](prepare_swegym.py) 检查源数据、准备模板、验证任务并导出训练数据包。
 - [轨迹生成器](generate.py) 创建任务沙箱、运行Agent Harness，将交互轨迹和奖励交给训练框架。
 - [任务评测代码](swe.py) 提取模型补丁，在独立沙箱中执行测试并计算奖励。

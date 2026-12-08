@@ -747,11 +747,12 @@ class TitanEngine:
             skip_update = False
             if per_token or args.use_opd:
                 # This step's global token count; all ranks take part in the all-reduce.
+                # Clamp at the step total only, so zero-mask samples (ghost pads
+                # and remove_sample'd ones) don't inflate the divisor.
                 step_sample_ids = [i for mb in mbi[mb_offset : mb_offset + step_num_mb] for i in mb]
-                token_counts = [rd["loss_masks"][i].float().sum() for i in step_sample_ids]
-                if not args.use_opd:
-                    token_counts = [count.clamp(min=1.0) for count in token_counts]
-                local_tokens = torch.stack(token_counts).sum()
+                local_tokens = torch.stack(
+                    [rd["loss_masks"][i].float().sum() for i in step_sample_ids]
+                ).sum()
                 if dp_mesh is not None:
                     dist.all_reduce(local_tokens, group=dp_mesh.get_group())
                 if args.use_opd:

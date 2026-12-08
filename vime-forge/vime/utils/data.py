@@ -256,12 +256,12 @@ class Dataset:
             else:
                 output_prompt = prompt
 
-            if processor:
+            if processor and isinstance(prompt, list):
+                # A processor loaded from a multimodal-capable checkpoint does not
+                # imply multimodal data: text-only tasks keep string prompts, and
+                # vision info is only extractable from conversation-format prompts.
                 from vime.utils.processing_utils import process_vision_info
 
-                assert isinstance(
-                    prompt, list
-                ), f"prompt must be a list when processor is not None, got {type(prompt)} instead"
                 multimodal_inputs = process_vision_info(prompt, processor)
             else:
                 multimodal_inputs = None

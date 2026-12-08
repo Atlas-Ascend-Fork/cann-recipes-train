@@ -176,6 +176,7 @@ def log_rollout_data(
             "kl_cov_selected",
             "source_names",
             "local_raw_reward",
+            "num_ghost_samples",
         }
         per_rollout_mean_keys = {
             "log_probs",
@@ -347,8 +348,12 @@ def log_passrate(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -
         return
 
     log_dict = {}
+    # Drop the ghost-pad tail before the pass@k reshape.
+    num_ghosts = int(rollout_data.get("num_ghost_samples", 0) or 0)
     for key, value in rollout_data.items():
         if key == "raw_reward":
+            if num_ghosts:
+                value = value[: max(len(value) - num_ghosts, 0)]
             log_dict |= compute_pass_rate(
                 flat_rewards=value,
                 group_size=args.n_samples_per_prompt,

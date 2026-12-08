@@ -18,7 +18,7 @@
 
 同时确认 NPU 到 CPU 的控制连接、沙箱到 NPU 的模型回调，以及沙箱到安装包服务的下载连接分别可用。启动脚本不负责建立隧道、下载全量任务镜像或部署安装包服务。
 
-SWE 任务 (`swegym`) 的样例训练入口为 [run-qwen35-4B-swegym-torchtitan.sh](../../../examples/swe_agent_rl/run-qwen35-4B-swegym-torchtitan.sh)。然后复用 [run-qwen35-4B.sh](../../../scripts/torchtitan/run-qwen35-4B.sh) 和 TorchTitan 公共 launcher。
+SWE 任务 (`swegym`) 的样例训练入口为 [run-qwen35-4B-swegym-torchtitan.sh](../../../examples/swe_agent_rl/run-qwen35-4B-swegym-torchtitan.sh)。然后复用 [run-qwen35.sh](../../../scripts/torchtitan/run-qwen35.sh) 和 TorchTitan 公共 launcher。
 
 ## 2. AgenticRL 外部配置
 
