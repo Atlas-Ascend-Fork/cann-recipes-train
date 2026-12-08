@@ -8,7 +8,7 @@
 
 ## 硬件与软件要求
 
-### DeepSeek-V4.1-Flash 模型基于[master分支](https://gitcode.com/cann/torchtitan-npu)的硬件与软件要求
+### DeepSeek-V4.1-Flash 模型基于[0.3.0 分支](https://gitcode.com/cann/torchtitan-npu/tree/0.3.0)的硬件与软件要求
 | 项目 | 要求 |
 | --- | --- |
 | 产品型号 | Ascend 950 系列 |
@@ -33,9 +33,9 @@
 
 ```shell
 mkdir -p /home/code && cd /home/code/
-git clone -b master https://gitcode.com/cann/torchtitan-npu.git
+git clone -b 0.3.0 https://gitcode.com/cann/torchtitan-npu.git
 cd torchtitan-npu
-git checkout b780d3ae1cca755c7f55c236772f4e1c7c0f3019
+git checkout c787b59ed6e3bb33f8c85a4d28cac0c659606e39
 ```
 
  cann-recipes 仓不归档对应的训练拉起脚本, 直接使用 torchtitan-npu 仓 examples/deepseek_v4_1 目录下拉起脚本
@@ -170,12 +170,12 @@ python3 convert_bf16.py \
 
 ### DeepSeek-V4.1-Flash 训练配置
 
-- 本次训练多机使用配置文件 CONFIG=deepseek_v4_1_flash
+- A5 多机训练默认使用 `CONFIG=deepseek_v4_1_flash_deepep`。设置 `USE_GOLDEN=1` 时，默认使用 `CONFIG=deepseek_v4_1_flash`。
 - 拉起训练前请重点确认数据集、模型词表以及权重路径配置与实际环境一致。
 
 ## 启动 CPT 训练
 
-* 根据使用实际的网卡、节点 IP等，修改多机训练脚本配置，参考 `torchtitan-npu` [快速上手](https://gitcode.com/cann/torchtitan-npu/blob/master/docs/user-guides/quickstart.md) 文档中的“[多机训练任务](https://gitcode.com/cann/torchtitan-npu/blob/master/docs/user-guides/quickstart.md#多机训练任务)”一节。
+* 根据实际网卡和节点 IP 配置多机训练。 [TorchTitan-NPU 0.3.0 快速上手](https://gitcode.com/cann/torchtitan-npu/blob/0.3.0/docs/user-guides/quickstart.md) · [Flash 完整主干多机训练](https://gitcode.com/cann/torchtitan-npu/blob/0.3.0/examples/deepseek_v4_1/readme.md#flash-完整主干多机训练)
 
 
 * 进入各节点上的 `torchtitan-npu` 源码目录后，在所有参与训练的节点上同时执行如下命令，即可启动 `DeepSeek-V4.1-Flash` 多机CPT训练任务，默认使能 MXFP8 低精度, 默认使能 compile AutoFuse：
@@ -191,9 +191,25 @@ DeepSeek-V4.1-Flash 加载完整权重进行 200 step 训练曲线如下：
 
 SFT 的数据适配与官方 encoding 解耦：Encoder 动态调用模型目录内 `encoding/encoding.py` 的 `encode_messages` 接口，保持原始编码规则，训练侧生成 assistant loss mask。
 
-典型数据集可从 Hugging Face 获取：[LLaVA-Instruct-150K 开源数据集下载链接](https://huggingface.co/datasets/liuhaotian/LLaVA-Instruct-150K/resolve/main/conversation_58k.json)。
+典型数据集可从 Hugging Face 获取：[LLaVA-Instruct-150K 开源数据集下载链接](https://huggingface.co/datasets/liuhaotian/LLaVA-Instruct-150K/resolve/9d451dc7629cfe0469f6ae4432b765cd603d5fcb/conversation_58k.json)。
 
-按前文 CPT 一致多机训练方式配置实际网卡、节点 IP 和权重路径，再在各节点容器内依次执行：
+训练前在共享目录完成数据准备，以下命令执行一次即可。已有完整的 `train2017/` 可复用。
+
+```shell
+(
+  set -e
+  llava_dir=/data/sft/llava
+  mkdir -p "$llava_dir"
+  curl -fL --retry 3 -o "$llava_dir/conversation_58k.json.part" \
+    https://huggingface.co/datasets/liuhaotian/LLaVA-Instruct-150K/resolve/9d451dc7629cfe0469f6ae4432b765cd603d5fcb/conversation_58k.json
+  mv "$llava_dir/conversation_58k.json.part" "$llava_dir/conversation_58k.json"
+  curl -fL --retry 3 -o "$llava_dir/train2017.zip" \
+    https://s3.amazonaws.com/images.cocodataset.org/zips/train2017.zip
+  unzip -oq "$llava_dir/train2017.zip" -d "$llava_dir"
+)
+```
+
+按 TorchTitan-NPU 0.3.0 的[多机训练说明](https://gitcode.com/cann/torchtitan-npu/blob/0.3.0/examples/deepseek_v4_1/readme.md#flash-完整主干多机训练)配置实际网卡、节点 IP 和权重路径，再在各节点容器内依次执行：
 
 1. 进入源码目录。
 
@@ -203,16 +219,27 @@ SFT 的数据适配与官方 encoding 解耦：Encoder 动态调用模型目录�
 
 2. 设置模型资源与数据集路径。
 
+   `HF_ASSETS_PATH` 指向包含 tokenizer 和 `encoding/encoding.py` 的模型资源目录。
+
+   16 机示例的 IP 范围为 `192.0.2.1` 至 `192.0.2.16`。各节点用同一范围生成 `NODE_IPS`，并设定本机训练网卡。地址不连续时，按 rank 填写逗号分隔的列表。从 BF16 权重起跑时，使用各节点可写的空共享输出目录。
+
    ```shell
-   export HF_ASSETS_PATH=/data/models/DeepSeek-V4.1-Flash/deepseek_v41_tokenizer
-   export DATASET_PATH=/path/to/train.jsonl
+   export Network_Interface=eth0
+   NODE_IPS=$(seq -f '192.0.2.%g' 1 16 | paste -sd, -)
+   export NODE_IPS
+   export HF_ASSETS_PATH=/data/models/DeepSeek-V4.1-Flash
+   export CKPT_INIT_LOAD_PATH=/data/models/DeepSeek-V4.1-Flash-bf16
+   export CKPT_SAVE_LOAD_PATH=/data/checkpoints/deepseek-v4.1-flash-llava-sft
+   export DATASET_PATH=/data/sft/llava/conversation_58k.json
    ```
 
 3. 在所有参与训练的节点上同时启动 SFT。
 
    ```shell
+   EXTRA_CLI_OVERRIDE='torchtitan_npu.override.deepseek_v4_1.vision_language_dataloader.sft={"image_root": "/data/sft/llava/train2017"}' \
    bash examples/deepseek_v4_1/deepseek_v4_1_flash_sft_4k_a5.sh \
-     --training.steps 128 --lr-scheduler.total-steps 128
+     --training.steps 128 --lr-scheduler.total-steps 128 \
+     --checkpoint.no-load-only --checkpoint.interval 128
    ```
 
 配置参数可在命令末尾覆盖。
