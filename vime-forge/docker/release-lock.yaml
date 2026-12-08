@@ -1,7 +1,7 @@
-﻿schema: 1
+schema: 1
 release:
   name: cann-recipes-train
-  version: master_20261203
+  version: master_20261208
 
 components:
   # Temporary fork for indexer_quant_cache MXFP4 scale support.
@@ -42,8 +42,8 @@ components:
   python: '3.12'
 
 environment:
-  image: ascend_rl_cann9.3.0_dsv4_aarch_950_image:master
-  image_id: sha256:837b9f740a3e846cc9416e272cd693b23429049922d3b05053c2ca0dbc69c7d2
+  image: ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_20261208
+  image_id: sha256:799ba8e7ee46817c2f8e8704696ba17ad780a39b47f50e127a449a2096f7ba07
   architecture: aarch64
 
 patches:

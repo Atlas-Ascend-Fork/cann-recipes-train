@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Mooncake Store architecture. Vector redraw of mooncake-store-preview.png
+     (2039x975). All geometry is plain rects/paths and all labels stay live
+     text, so the file remains editable. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="2039" height="975" viewBox="0 0 2039 975" font-family='"Century Gothic", "CenturyGothic", "URW Gothic", "Avant Garde", "Futura", "Poppins", "Trebuchet MS", sans-serif' fill="#1f1f1f" stroke-linecap="round" stroke-linejoin="round">
+  <title>Mooncake Store architecture</title>
+  <desc>Master Service control plane fans out to Prefill/Decode vLLM instances; every Mooncake Store instance shares one logical memory pool that the transfer engine fills with zero-copy transfers.</desc>
+  <rect width="2039" height="975" fill="#ffffff"/>
+
+  <!-- ===================== Prefill / Decode processes ===================== -->
+  <g id="processes" fill="none" stroke="#000000" stroke-width="3.2">
+    <rect x="353.5" y="335.5" width="354" height="514" rx="12"/>
+    <rect x="795" y="335.5" width="354" height="514" rx="12"/>
+    <rect x="1236.5" y="335.5" width="354" height="514" rx="12"/>
+  </g>
+
+  <!-- ========================= vLLM inference engines ======================= -->
+  <g id="engines" stroke="#000000" stroke-width="3.2">
+    <rect x="384" y="388" width="298" height="113.5" rx="9" fill="#F0F4FD"/>
+    <rect x="823" y="388" width="298" height="113.5" rx="9" fill="#F0F4FD"/>
+    <rect x="1264" y="388" width="298" height="113.5" rx="9" fill="#F0F4FD"/>
+  </g>
+
+  <!-- ========================= Mooncake Store instances ====================== -->
+  <!-- The cream boxes run on underneath the memory-pool bar, exactly as in the
+       source image, so their bottom edge is clipped by the pool. -->
+  <g id="stores" stroke="#000000" stroke-width="3.2">
+    <rect x="384" y="599.5" width="298" height="158" rx="9" fill="#FEF1CE"/>
+    <rect x="823" y="599.5" width="298" height="158" rx="9" fill="#FEF1CE"/>
+    <rect x="1264" y="599.5" width="298" height="158" rx="9" fill="#FEF1CE"/>
+    <rect x="1705" y="599.5" width="298" height="158" rx="9" fill="#FEF1CE"/>
+  </g>
+
+  <!-- ============================= Master Service ============================ -->
+  <rect id="master" x="136.5" y="159.5" width="297" height="89" rx="9" fill="#FEF1CE" stroke="#000000" stroke-width="3.8"/>
+
+  <!-- ======================== put() / get() traffic ========================= -->
+  <!-- Each arrow spans engine -> store (put) and store -> engine (get); the
+       labels below are painted on top of the shafts with a white halo. -->
+  <g id="put-get-arrows" stroke="#000000" stroke-width="3.2" fill="none">
+    <path d="M470.5 503 V 584"/>
+    <path d="M458.5 572 L 470.5 588 L 482.5 572"/>
+    <path d="M607 594 V 514"/>
+    <path d="M595 519 L 607 505 L 619 519"/>
+    <path d="M904.5 503 V 584"/>
+    <path d="M892.5 572 L 904.5 588 L 916.5 572"/>
+    <path d="M1032.5 594 V 514"/>
+    <path d="M1020.5 519 L 1032.5 505 L 1044.5 519"/>
+    <path d="M1348.5 503 V 584"/>
+    <path d="M1336.5 572 L 1348.5 588 L 1360.5 572"/>
+    <path d="M1476.5 594 V 514"/>
+    <path d="M1464.5 519 L 1476.5 505 L 1488.5 519"/>
+  </g>
+
+  <!-- ========================== logical memory pool ========================= -->
+  <rect id="memory-pool" x="384.5" y="750.5" width="1618" height="73" rx="9" fill="#DFF6E6" stroke="#000000" stroke-width="3.8"/>
+
+  <!-- ============================ control plane ============================= -->
+  <g id="control-plane" fill="none" stroke="#846CC4" stroke-width="3.6">
+    <path d="M436 204 H 601"/>
+    <path d="M821 204 H 1622 Q 1638 204 1638 220"/>
+    <path d="M285 248 V 690 Q 285 710 305 710 H 373"/>
+    <path d="M757 204 V 690 Q 757 710 777 710 H 812"/>
+    <path d="M1181 204 V 690 Q 1181 710 1201 710 H 1253"/>
+    <path d="M1638 220 V 690 Q 1638 710 1658 710 H 1694"/>
+    <path d="M361 697 L 375 710 L 361 723"/>
+    <path d="M800 697 L 814 710 L 800 723"/>
+    <path d="M1241 697 L 1255 710 L 1241 723"/>
+    <path d="M1682 697 L 1696 710 L 1682 723"/>
+  </g>
+
+  <!-- ====================== annotation arrows (black) ======================= -->
+  <g id="annotation-arrows" stroke="#000000" stroke-width="3.2" fill="none">
+    <path d="M131 92 L 169 148"/>
+    <path d="M152 141 L 169 148 L 169 130"/>
+    <path d="M178 794 L 345 743"/>
+    <path d="M328 734 L 345 743 L 336 759"/>
+  </g>
+
+  <!-- ==================== transfer engine (zero-copy) ======================= -->
+  <g id="transfer-engine" stroke="#000000" stroke-width="3.2" fill="none">
+    <path d="M530 828 V 921 Q 530 937 546 937 H 1848 Q 1860 937 1860 925 V 838"/>
+    <path d="M1845 846 L 1860 830 L 1875 846"/>
+    <path d="M982 937 V 840"/>
+    <path d="M967 846 L 982 830 L 997 846"/>
+    <path d="M1416 937 V 840"/>
+    <path d="M1401 846 L 1416 830 L 1431 846"/>
+  </g>
+
+  <!-- ================================ labels ================================ -->
+  <g id="labels" fill="#1f1f1f" font-size="26.9">
+    <text x="16" y="78" text-anchor="start">Seperate Process</text>
+    <text x="285" y="216" text-anchor="middle">Master Service</text>
+    <rect x="604" y="186" width="214" height="36" fill="#ffffff"/>
+    <text x="711" y="216" text-anchor="middle" font-size="29" font-weight="bold" font-family='"Helvetica Neue", Arial, "Liberation Sans", Helvetica, sans-serif'>Control Plane</text>
+    <text x="535" y="314" text-anchor="middle" font-size="29" font-weight="bold" font-family='"Helvetica Neue", Arial, "Liberation Sans", Helvetica, sans-serif'>Prefill</text>
+    <text x="985" y="314" text-anchor="middle" font-size="29" font-weight="bold" font-family='"Helvetica Neue", Arial, "Liberation Sans", Helvetica, sans-serif'>Decode</text>
+    <text x="1416" y="314" text-anchor="middle" font-size="29" font-weight="bold" font-family='"Helvetica Neue", Arial, "Liberation Sans", Helvetica, sans-serif'>Decode</text>
+    <text x="530" y="436" text-anchor="middle">vLLM Inference</text>
+    <text x="534" y="477" text-anchor="middle">Engine</text>
+    <text x="968" y="436" text-anchor="middle">vLLM Inference</text>
+    <text x="972" y="477" text-anchor="middle">Engine</text>
+    <text x="1410" y="436" text-anchor="middle">vLLM Inference</text>
+    <text x="1414" y="477" text-anchor="middle">Engine</text>
+    <text x="530.5" y="703" text-anchor="middle">Mooncake Store</text>
+    <text x="534" y="744" text-anchor="middle">Instance</text>
+    <text x="969.5" y="703" text-anchor="middle">Mooncake Store</text>
+    <text x="973" y="744" text-anchor="middle">Instance</text>
+    <text x="1410.5" y="703" text-anchor="middle">Mooncake Store</text>
+    <text x="1414" y="744" text-anchor="middle">Instance</text>
+    <text x="1852" y="703" text-anchor="middle">Mooncake Store</text>
+    <text x="1855.5" y="744" text-anchor="middle">Instance</text>
+    <text x="1194" y="798" text-anchor="middle">(Logical) Memory Pool</text>
+    <text x="47" y="829">vLLM &amp; Client share</text>
+    <text x="47" y="869">the same process</text>
+    <rect x="418.5" y="524" width="104" height="42" fill="#ffffff"/>
+    <text x="470.5" y="556" text-anchor="middle">put(k,t)</text>
+    <rect x="567" y="527" width="80" height="42" fill="#ffffff"/>
+    <text x="607" y="561" text-anchor="middle">get(k)</text>
+    <rect x="852.5" y="524" width="104" height="42" fill="#ffffff"/>
+    <text x="904.5" y="556" text-anchor="middle">put(k,t)</text>
+    <rect x="992.5" y="527" width="80" height="42" fill="#ffffff"/>
+    <text x="1032.5" y="561" text-anchor="middle">get(k)</text>
+    <rect x="1296.5" y="524" width="104" height="42" fill="#ffffff"/>
+    <text x="1348.5" y="556" text-anchor="middle">put(k,t)</text>
+    <rect x="1436.5" y="527" width="80" height="42" fill="#ffffff"/>
+    <text x="1476.5" y="561" text-anchor="middle">get(k)</text>
+    <rect x="758" y="914" width="518" height="46" fill="#ffffff"/>
+    <text x="1015" y="947" text-anchor="middle" font-size="29" font-weight="bold" font-family='"Helvetica Neue", Arial, "Liberation Sans", Helvetica, sans-serif'>Transfer Engine&#39;s zero-copy transfer</text>
+  </g>
+</svg>

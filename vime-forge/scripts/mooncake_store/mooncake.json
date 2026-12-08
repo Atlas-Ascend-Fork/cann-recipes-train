@@ -1,0 +1,12 @@
+{
+  "metadata_server": "P2PHANDSHAKE",
+  "protocol": "ascend",
+  "device_name": "",
+  "master_server_address": "127.0.0.1:50088",
+  "global_segment_size": "32GB",
+  "preferred_segment": false,
+  "prefer_alloc_in_same_node": true,
+  "enable_ssd_offload": true,
+  "ssd_offload_path": "/home/mooncake/offload",
+  "tenant_id": "default"
+}

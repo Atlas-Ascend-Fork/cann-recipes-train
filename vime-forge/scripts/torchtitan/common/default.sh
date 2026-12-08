@@ -46,6 +46,7 @@ VIME_CANN_HOME="${VIME_CANN_HOME:-/usr/local/Ascend/ascend-toolkit}"
 VIME_NNAL_HOME="${VIME_NNAL_HOME:-/usr/local/Ascend/nnal/atb}"
 VIME_TRAIN_ENV="${VIME_TRAIN_ENV:-}"                 # trainer + vime python env
 VIME_VLLM_ENV="${VIME_VLLM_ENV:-}"                   # vllm python env; empty => same as train
+MOONCAKE_ENV="${MOONCAKE_ENV:-}"                     # optional Mooncake environment file for rollout workers
 ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 VIME_NOFILE_LIMIT="${VIME_NOFILE_LIMIT:-65535}"
 MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
@@ -102,9 +103,10 @@ RT_ENV=(
    CUDA_DEVICE_MAX_CONNECTIONS=1                       # carried over from the original script;
                                                        #   no evidence torchtitan depends on it
    FLA_NPU_DISABLE_PTH="${FLA_NPU_DISABLE_PTH:-1}"     # disable fla_npu pth
-   HCCL_ASYNC_ERROR_HANDLING=0                         # disable HCCL watchdog 
+   HCCL_ASYNC_ERROR_HANDLING=0                         # disable HCCL watchdog
    HCCL_DETERMINISTIC="strict"
    LCCL_DETERMINISTIC=1
+   PYTHONHASHSEED="${PYTHONHASHSEED:-0}"
 )
 
 # ── Launcher/process environment ─────────────────────────────────────

@@ -154,6 +154,8 @@ TRAIN_ARGS=(
 | `VIME_VLLM_ENV` | 同训练环境 | vLLM 侧 python 环境；设成不同环境即双环境 |
 | `TRAIN_PYTHON` | 训练环境的 `bin/python`，或 `PATH` 中的 `python3` | 非空时显式覆盖训练 Python，不改变环境激活或 Ray 的选择 |
 | `VIME_VLLM_EXECUTABLE` | 推理环境的 `bin/vllm`，或 `PATH` 中的 `vllm` | 非空时显式覆盖 vLLM 入口，不改变推理 Python 的选择 |
+| `MOONCAKE_ENV` | 空 | 可选的 Mooncake 环境文件路径；由 launcher 透传到 Ray runtime env |
+| `PYTHONHASHSEED` | `0` | 固定哈希种子，默认关闭 Python 内置 hash 随机化 |
 | `VIME_NOFILE_LIMIT` | `65535` | `ulimit -n`；过低会让 raylet 因 EMFILE 中止 |
 | `ASCEND_RT_VISIBLE_DEVICES` | `0,…,7` | 本机可用的卡；如何分给训练与 rollout 在 `run-qwen3-4B.sh` |
 | **开关** | | |

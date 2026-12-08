@@ -1,4 +1,4 @@
-﻿# DeepSeek-V4 RL 训练部署
+# DeepSeek-V4 RL 训练部署
 
 ## 概述
 
@@ -37,11 +37,11 @@ npu-smi info   # 检查设备、驱动及固件状态
 
 ### 2.1.1 获取镜像
 
-使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchtitan、torchtitan-npu、vllm、vllm-ascend及所有python依赖 和 CANN 运行环境。从[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261203.tar)
+使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchtitan、torchtitan-npu、vllm、vllm-ascend及所有python依赖 和 CANN 运行环境。从[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261208.tar)
 下载 docker 镜像，上传到 950 服务器的每个节点，并在每个节点执行：
 
 ```bash
-docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261203.tar
+docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261208.tar
 ```
 
 ### 2.1.2 从 Dockerfile 构建镜像
@@ -101,7 +101,7 @@ bash vime-forge/docker/build-flat-image.sh \
 
 ### 2.2 启动容器
 
-在各个节点上通过如下脚本拉起容器，默认容器名为`ascend_rl`。请将权重路径和源码路径挂载到容器中。以下命令默认使用当天日期的镜像；若使用预构建镜像或其他日期构建的镜像，请将 `$(date +%Y%m%d)` 替换为该镜像的实际日期（例如 `20261203`）。
+在各个节点上通过如下脚本拉起容器，默认容器名为`ascend_rl`。请将权重路径和源码路径挂载到容器中。以下命令默认使用当天日期的镜像；若使用预构建镜像或其他日期构建的镜像，请将 `$(date +%Y%m%d)` 替换为该镜像的实际日期（例如 `20261208`）。
 
 ```bash
 docker run -u root -itd --ulimit nproc=65535:65535 --ipc=host \

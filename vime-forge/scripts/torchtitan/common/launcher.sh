@@ -173,6 +173,30 @@ rt_env_add() {
     done
 }
 
+# Load Mooncake environment variables into the Ray job environment.
+rt_env_add_file() {
+    local path="${1:-}" line key value
+    [[ -z "$path" ]] && return 0
+    [[ -f "$path" ]] || die "MOONCAKE_ENV does not exist: $path"
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        # Accept files produced on Windows without carrying the CR into values.
+        line="${line%$'\r'}"
+        line="${line#${line%%[![:space:]]*}}"
+        [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
+        if [[ "$line" == export[[:space:]]* ]]; then
+            line="${line#export}"
+            line="${line#${line%%[![:space:]]*}}"
+        fi
+        [[ "$line" == *=* ]] || die "invalid Mooncake env line in $path: $line"
+        key="${line%%=*}"
+        value="${line#*=}"
+        [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || \
+            die "invalid environment variable name in $path: $key"
+        rt_env_add "$key=$value"
+    done < "$path"
+}
+
 rt_env_init() { RT_ENV_KEYS=(); RT_ENV_VALS=(); }
 
 configure_colocation() {
@@ -573,7 +597,10 @@ start_run() {
                "ASCEND_CACHE_PATH=${ASCEND_CACHE_PATH}" \
                "no_proxy=${no_proxy}" \
                "NO_PROXY=${NO_PROXY}"
-               
+
+    # Add Mooncake environment to the Ray runtime.
+    rt_env_add_file "${MOONCAKE_ENV}"
+
     # ⚠ Must match the rollout side: vllm_ascend's batch-invariant path forces the
     # rollout worker to strict, and a training side left at "true" deadlocks the
     # HCCL collective used for cross-process weight transfer.
