@@ -1,11 +1,19 @@
 cd "$(dirname "$0")" || exit 1
 
-args=$@
-for arg in $args; do
-  case "$arg" in
-    *=*) eval "$arg" ;;
-    *) echo "WARNING: ignoring malformed arg: $arg" ;;
-  esac
+# Arguments use the key=value form. Iterate over "$@" and assign directly
+# so values such as path="/data/my run" are not split or executed again.
+for arg in "$@"; do
+  if [[ "$arg" != *=* ]]; then
+    echo "WARNING: ignoring malformed arg: $arg"
+    continue
+  fi
+  key=${arg%%=*}
+  value=${arg#*=}
+  if [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    printf -v "$key" '%s' "$value"
+  else
+    echo "WARNING: ignoring malformed arg: $arg"
+  fi
 done
 
 echo "model:            ${model:=openai-community/gpt2-medium}"
@@ -64,50 +72,61 @@ if [ ! -f "$cache/dataset_info.json" ] && [ ! -f "$cache/state.json" ]; then
   exit 1
 fi
 
-params="--model_name_or_path $model \
-    --tokenizer $tokenizer \
-    --use_fast_tokenizer \
-    --do_train \
-    --dataset $data \
-    --cache_dir $cache \
-    --context_length $context \
-    --preprocessing_num_workers $preprocessing \
-    --dataloader_num_workers $workers \
-    --dataloader_prefetch_factor $prefetch \
-    --output_dir $path \
-    --overwrite_output_dir \
-    --logging_steps $logging \
-    --include_num_input_tokens_seen \
-    --save_steps $save \
-    --save_total_limit $limit \
-    --learning_rate $lr \
-    --lr_scheduler_type $scheduler \
-    --warmup_steps $warmup \
-    --optim $optim \
-    --weight_decay $decay \
-    --adam_beta1=$beta1 \
-    --adam_beta2=$beta2 \
-    --max_grad_norm $norm \
-    --num_train_epochs $epochs \
-    --per_device_train_batch_size $batch \
-    --gradient_accumulation_steps $update \
-    --seed $seed \
-    --logging_steps $logging \
-    --log_level info \
-    --bf16"
+# $path is both the copy destination and run.py's --output_dir; require it
+# so an empty value cannot fall back to the current directory or split argv.
+if [ -z "$path" ]; then
+  echo "ERROR: path is required (output directory for checkpoints and run files)."
+  echo "  Example: path=\"/path/to/output dir\""
+  exit 1
+fi
 
-if [ $steps -gt 0 ]; then
-    params+=" --max_steps $steps"
+# Build argv with arrays; expanding a concatenated string would split paths
+# containing spaces (including --output_dir).
+params=(
+    --model_name_or_path "$model"
+    --tokenizer "$tokenizer"
+    --use_fast_tokenizer
+    --do_train
+    --dataset "$data"
+    --cache_dir "$cache"
+    --context_length "$context"
+    --preprocessing_num_workers "$preprocessing"
+    --dataloader_num_workers "$workers"
+    --dataloader_prefetch_factor "$prefetch"
+    --output_dir "$path"
+    --overwrite_output_dir
+    --logging_steps "$logging"
+    --include_num_input_tokens_seen
+    --save_steps "$save"
+    --save_total_limit "$limit"
+    --learning_rate "$lr"
+    --lr_scheduler_type "$scheduler"
+    --warmup_steps "$warmup"
+    --optim "$optim"
+    --weight_decay "$decay"
+    --adam_beta1="$beta1"
+    --adam_beta2="$beta2"
+    --max_grad_norm "$norm"
+    --num_train_epochs "$epochs"
+    --per_device_train_batch_size "$batch"
+    --gradient_accumulation_steps "$update"
+    --seed "$seed"
+    --log_level info
+    --bf16
+)
+
+if [ "$steps" -gt 0 ]; then
+    params+=(--max_steps "$steps")
 fi
 
 if [ "$name" != "" ]; then
-  params+=" --dataset_name $name"
+  params+=(--dataset_name "$name")
 fi
 if [ "$varlen" == "true" ]; then
-  params+=" --varlen"
+  params+=(--varlen)
 fi
 if [ "$checkpoint" != "" ]; then
-  params+=" --resume_from_checkpoint $checkpoint"
+  params+=(--resume_from_checkpoint "$checkpoint")
 fi
 # if [ "$WANDB_DISABLED" != "true" ]; then
 #   params+=" --report_to wandb \
@@ -117,17 +136,17 @@ fi
 # fi
 
 echo "Launching training..."
-accelerate_params=""
+accelerate_params=()
 if [ "$rank" != "" ]; then
-  accelerate_params+=" --machine_rank $rank  \
-    --num_processes $((nodes * gpus)) \
-    --num_machines $nodes \
-    --main_process_ip $ip \
-    --main_process_port $port \
-    --same_network"
+  accelerate_params+=(--machine_rank "$rank"
+    --num_processes "$((nodes * gpus))"
+    --num_machines "$nodes"
+    --main_process_ip "$ip"
+    --main_process_port "$port"
+    --same_network)
 fi
 
-if [[ $config == *"deepspeed"* ]]; then
+if [[ "$config" == *deepspeed* ]]; then
 cat <<EOF > "configs/ds_config.json"
 {
   "train_batch_size": "auto",
@@ -149,7 +168,7 @@ cat <<EOF > "configs/ds_config.json"
   }
 }
 EOF
-cat <<EOF > $config
+cat <<EOF > "$config"
 compute_environment: LOCAL_MACHINE
 distributed_type: DEEPSPEED
 deepspeed_config:
@@ -162,8 +181,8 @@ num_processes: $gpus
 use_cpu: false
 EOF
 fi
-if [[ $config == *"fsdp"* ]]; then
-cat <<EOF > $config
+if [[ "$config" == *fsdp* ]]; then
+cat <<EOF > "$config"
 compute_environment: LOCAL_MACHINE
 distributed_type: FSDP
 fsdp_config:
@@ -190,14 +209,20 @@ use_cpu: false
 EOF
 fi
 
-cat $config
+cat "$config"
 
 set -x
-mkdir -p $path
-cp * $path
-cp -r configs $path
-cp -r flame   $path
-# cp -r ../fla $path
+mkdir -p "$path" || { echo "ERROR: failed to create output directory: $path" >&2; exit 1; }
+# Copy top-level files only; the two recursive copies below handle directories.
+# The old `cp *` reported directory errors and continued anyway.
+for f in *; do
+  [ -e "$f" ] || continue
+  [ -d "$f" ] && continue
+  cp "$f" "$path" || { echo "ERROR: failed to copy $f to $path" >&2; exit 1; }
+done
+cp -r configs "$path" || { echo "ERROR: failed to copy configs/ to $path" >&2; exit 1; }
+cp -r flame   "$path" || { echo "ERROR: failed to copy flame/ to $path" >&2; exit 1; }
+# cp -r ../fla "$path"
 
 export TRANSFORMERS_OFFLINE=1
 export HF_DATASETS_OFFLINE=1
@@ -209,6 +234,6 @@ fi
 # export WANDB_PROJECT=$project
 # export WANDB_RUN_ID="$WANDB_NAME-$date"
 
-accelerate launch $accelerate_params --config_file $config run.py $params
+accelerate launch "${accelerate_params[@]}" --config_file "$config" run.py "${params[@]}"
 
 echo "RUNNING DONE!"
