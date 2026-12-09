@@ -22,7 +22,7 @@ from torch import nn
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 
-from .weight_quantization import iter_named_tensors, quantize_and_gather_weight, view_as_uint8
+from .weight_quantization import iter_block_mx_tensors, iter_named_tensors, quantize_and_gather_weight, view_as_uint8
 
 
 def _state_dict_chunks(model, *, fsdp_param_dtypes=None):
@@ -166,11 +166,14 @@ def get_hf_per_tensor(
     parallel_dims=None,
     raw_params=None,
     yield_experts_on_all_ranks=False,
+    use_block_mx_quant: bool = False,
 ) -> Callable[[], Iterator[tuple[str, torch.Tensor]]]:
     """Return a reusable HF weight factory; all ranks must consume each iterator.
 
     Use either a uniform ``param_dtype`` or collected per-parameter FSDP dtypes.
     """
+    format_tensors = iter_block_mx_tensors if use_block_mx_quant else iter_named_tensors
+
     def _iter_weights():
         ep_group, ep_size = _get_ep_group(parallel_dims)
         param_dtypes = param_dtype if param_dtype is not None else fsdp_param_dtypes
@@ -200,10 +203,10 @@ def get_hf_per_tensor(
                 saw_lm_head = saw_lm_head or name == "lm_head.weight"
                 if name == "model.embed_tokens.weight":
                     tied_embedding = export_tensors
-                yield from iter_named_tensors(name, export_tensors)
+                yield from format_tensors(name, export_tensors)
 
         if tied_embedding is not None and not saw_lm_head:
-            yield from iter_named_tensors("lm_head.weight", tied_embedding)
+            yield from format_tensors("lm_head.weight", tied_embedding)
         if ep_group is not None:
             ep_names = [None] * ep_size
             dist.all_gather_object(ep_names, [name for name, _ in expert_params], group=ep_group)
@@ -218,7 +221,7 @@ def get_hf_per_tensor(
                 gathered = [_ep_all_gather(tensor, ep_group, ep_size) for tensor in export_tensors]
                 if is_src or yield_experts_on_all_ranks:
                     for ep_rank, expert_tensors in enumerate(zip(*gathered)):
-                        yield from iter_named_tensors(ep_names[ep_rank][index], expert_tensors)
+                        yield from format_tensors(ep_names[ep_rank][index], expert_tensors)
 
     return _iter_weights
 

@@ -261,14 +261,24 @@ def get_data_iterator(rollout_data: RolloutBatch) -> list[DataIterator]:
     return [DataIterator(rollout_data, rollout_data["micro_batch_indices"])]
 
 
+def get_packed_lengths(total_lengths, per_sample_alignment, pad_to_multiple):
+    """Return sample padding, padded sample lengths and row-tail padding for one microbatch."""
+    pad_lengths = [(-length) % per_sample_alignment for length in total_lengths]
+    padded_lengths = [length + pad for length, pad in zip(total_lengths, pad_lengths, strict=True)]
+    tail_pad = (-sum(padded_lengths)) % pad_to_multiple
+    return pad_lengths, padded_lengths, tail_pad
+
+
 def build_packed_microbatch(
     tokens_list,
     device,
     response_lengths=None,
     pad_to_multiple=1,
+    per_sample_alignment=1,
 ):
     """Pack the sequences of one micro-batch into a single flat token stream (THD).
-    Round the global stream up to pad_to_multiple.
+    Pad each sample to ``per_sample_alignment`` and then round the row up to
+    ``pad_to_multiple``. Real lengths stay separate from physical lengths.
 
     Returns dict:
       - packed_ids:   LongTensor[T]      -- all sequences concatenated, plus the optional tail pad
@@ -283,15 +293,33 @@ def build_packed_microbatch(
     """
     if pad_to_multiple is None or int(pad_to_multiple) < 1:
         raise ValueError("pad_to_multiple must be a positive integer")
-    seqlens = [int(t.numel()) for t in tokens_list]
-    ids = torch.cat([t.to(device=device, dtype=torch.long).view(-1) for t in tokens_list])
-    positions = torch.cat([torch.arange(L, device=device, dtype=torch.long) for L in seqlens])
-    T = int(ids.numel())
-    pad = (-T) % int(pad_to_multiple)
-    if pad:
-        ids = torch.cat([ids, torch.zeros(pad, dtype=torch.long, device=device)])
-        positions = torch.cat([positions, torch.arange(pad, device=device, dtype=torch.long)])
-        seqlens = seqlens + [pad]  # tail pad is a dummy document, excluded from loss
+    if per_sample_alignment is None or int(per_sample_alignment) < 1:
+        raise ValueError("per_sample_alignment must be a positive integer")
+    total_lengths = [t.numel() for t in tokens_list]
+    pad_lengths, padded_lengths, tail_pad = get_packed_lengths(
+        total_lengths, int(per_sample_alignment), int(pad_to_multiple)
+    )
+    seqlens = padded_lengths.copy()
+    if tail_pad:
+        seqlens.append(tail_pad)  # The row tail is a separate dummy document.
+
+    # Reuse prefix views for every sample and the row tail, then concatenate each output once.
+    max_pad = max(tail_pad, max(pad_lengths, default=0))
+    chunks = [tokens.to(device=device, dtype=torch.long).view(-1) for tokens in tokens_list]
+    if max_pad:
+        padding = torch.zeros(max_pad, dtype=torch.long, device=device)
+        padded_chunks = []
+        for chunk, pad in zip(chunks, pad_lengths, strict=True):
+            padded_chunks.append(chunk)
+            if pad:
+                padded_chunks.append(padding[:pad])
+        if tail_pad:
+            padded_chunks.append(padding[:tail_pad])
+        chunks = padded_chunks
+    ids = torch.cat(chunks) if chunks else torch.empty(0, dtype=torch.long, device=device)
+    positions = torch.arange(max(seqlens, default=0), device=device, dtype=torch.long)
+    if len(seqlens) > 1:
+        positions = torch.cat([positions[:length] for length in seqlens])
     cu = [0]
     for L in seqlens:
         cu.append(cu[-1] + L)
@@ -305,11 +333,21 @@ def build_packed_microbatch(
     if response_lengths is not None:
         offsets = []
         start = 0
-        for length, response_length in zip(seqlens[: len(response_lengths)], response_lengths, strict=True):
-            offsets.append((start + length - int(response_length), start + length))
-            start += length
+        for physical_length, real_length, response_length in zip(
+            padded_lengths, total_lengths, response_lengths, strict=True
+        ):
+            offsets.append((start + real_length - int(response_length), start + real_length))
+            start += physical_length
         result["response_offsets"] = offsets
     return result
+
+
+def packed_row_alignment(args, parallel_dims, sequence_padding_multiple):
+    # Each contiguous CP shard must satisfy both the model and TP packing requirements.
+    tp = max(int(parallel_dims.tp), 1)
+    return max(int(parallel_dims.cp), 1) * math.lcm(
+        sequence_padding_multiple, int(getattr(args, "packed_seq_alignment", 1)) * tp
+    )
 
 
 def get_batch(
@@ -364,22 +402,14 @@ def get_batch(
         # todo: bshd not supported
         raise ValueError("qkv_format='bshd' is not supported by the torchtitan backend")
 
-    # Combine model-required alignment with the configured CP/TP alignment.
-    # Each contiguous CP shard must satisfy the model's sequence padding multiple.
-    # Tail padding remains a dummy document outside the sample response loss.
-    packed_seq_alignment = int(getattr(args, "packed_seq_alignment", 1))
     response_lengths = batch.get("response_lengths")
     cp_size = max(int(parallel_dims.cp), 1)
-    tp_size = max(int(parallel_dims.tp), 1)
-    pad_to_multiple = cp_size * math.lcm(
-        sequence_padding_multiple,
-        packed_seq_alignment * tp_size,
-    )
     packed_mb = build_packed_microbatch(
         tokens_list,
         device,
         response_lengths=response_lengths,
-        pad_to_multiple=pad_to_multiple,
+        pad_to_multiple=packed_row_alignment(args, parallel_dims, sequence_padding_multiple),
+        per_sample_alignment=args.per_sample_alignment,
     )
     batch.update(packed_mb)  # adds packed_ids, cu_seqlens, position_ids, seqlens
     if mm_build is not None:

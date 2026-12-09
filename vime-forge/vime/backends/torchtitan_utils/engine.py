@@ -50,7 +50,7 @@ from vime.utils.routing_replay import apply_routing_replay_patch
 
 from . import checkpoint as ckpt
 from ._titan_compat import assert_model_matches_checkpoint, enable_fsdp_gradient_division
-from .data import get_batch, restore_global_response_fields
+from .data import get_batch, get_packed_lengths, packed_row_alignment, restore_global_response_fields
 from .loss import loss_function
 from .multimodal import assert_vision_parallelism, vision_input_builder
 from .quantization import apply_training_quantization, validate_quantized_model
@@ -83,6 +83,8 @@ def build_titan_config(args):
         "--module", args.module,
         "--config", args.config,
     ]
+    if getattr(args, "enable_engram", False):
+        argv += ["--checkpoint.initial_load_in_hf_quantized"]
     # The checkpoint directory. An absolute folder replaces dump_folder in torchtitan's join, so
     # dump_folder keeps its own default and holds only what torchtitan writes there.
     if args.save:
@@ -184,7 +186,6 @@ class TitanEngine:
         self.recipe = args.config
         model_spec = apply_training_quantization(config)
         assert model_spec is not None, "model_spec must be set by the config_registry recipe"
-        self.sequence_padding_multiple = 64 if model_spec.name == "qwen3_5" else 1
 
         self.device = tt_utils.get_local_device()
         tt_utils.device_module.set_device(self.device)
@@ -193,6 +194,14 @@ class TitanEngine:
         # mesh derivation is kept. world_size is a vime value; dp_shard=-1 is derived from it.
         self.parallel_dims = pd = ParallelDims.from_config(config.parallelism, world_size=args.world_size)
         pd.build_mesh()
+        ratios = getattr(model_spec.model, "compress_ratios", None)
+        if ratios is not None:
+            required_alignment = pd.cp * math.lcm(*(ratio for ratio in ratios if ratio > 0))
+            if args.per_sample_alignment % required_alignment:
+                raise ValueError(
+                    f"--per-sample-alignment={args.per_sample_alignment} must be a multiple of "
+                    f"{required_alignment} for the model's compression ratios with CP={pd.cp}"
+                )
         logger.info(
             "ParallelDims: dp_shard=%d dp_replicate=%d tp=%d cp=%d pp=%d ep=%d",
             pd.dp_shard, pd.dp_replicate, pd.tp, pd.cp, pd.pp, pd.ep,
@@ -232,6 +241,15 @@ class TitanEngine:
             model_config = model_spec.model  # an override may have replaced the model config node
 
         # After the overrides, so the dumped config is the one that gets built.
+        layers = getattr(model_config, "layers", ())
+        has_delta_net = any(getattr(layer, "delta_net", None) is not None for layer in layers)
+        self.sequence_padding_multiple = 64 if has_delta_net else 1
+        has_engram = any(getattr(layer, "engram", None) is not None for layer in layers)
+        if has_engram != getattr(args, "enable_engram", False):
+            raise ValueError("--enable-engram and the selected recipe must agree on whether to use Engram")
+        attentions = (getattr(layer, "attention", None) for layer in layers)
+        inner_attentions = (getattr(attention, "inner_attention", None) for attention in attentions)
+        self.has_indexer_loss = any(getattr(inner, "aux_loss", None) is not None for inner in inner_attentions)
         self._validate(config)
         config._validate_cuda_graphs()
         self.model_config = model_config
@@ -302,6 +320,13 @@ class TitanEngine:
         for mp in self.model_parts:
             # Set this even for dp_size == 1 so correctness does not depend on the upstream default.
             enable_fsdp_gradient_division(mp, self.dp_size)
+            if self.has_indexer_loss:
+                from torchtitan_npu.models.deepseek_v4.indexer_loss import IndexerLoss
+
+                # Indexer gradients bypass the RL loss's DP multiplier. Keep the metric denominator global.
+                for module in mp.modules():
+                    if isinstance(module, IndexerLoss):
+                        module.coeff *= self.dp_size
 
         self.sd_adapter = (
             model_spec.state_dict_adapter(model_config, config.hf_assets_path)
@@ -419,6 +444,17 @@ class TitanEngine:
                             param.requires_grad = False
                             break
 
+        if getattr(self.args, "enable_engram", False):
+            from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
+
+            if any(
+                isinstance(module, HostEngramTable) and module.weight.requires_grad
+                for model in self.model_parts for module in model.modules()
+            ):
+                raise ValueError(
+                    r"Engram RL requires frozen lookup tables: --freeze-params-name-list '(^|\.)engram\.table\.weight$'"
+                )
+
     # -- forward / training ------------------------------------------------------------------
 
     def _forward(self, batch):
@@ -439,16 +475,12 @@ class TitanEngine:
     def _forward_model(self, tokens, positions, **extra_model_kwargs):
         """Run the model after constructing the attention metadata for packed tokens."""
         model = self.model_parts[0]
-        build_attention_masks = getattr(model, "build_attention_masks", None)
-        if build_attention_masks is not None:
-            # RL targets are prepared separately; pass independent placeholder labels.
-            cp_mesh = self.parallel_dims.get_mesh("cp") if self.parallel_dims.cp_enabled else None
-            tokens, _, model_kwargs = build_attention_masks(
-                tokens,
-                torch.zeros_like(tokens),
-                {"positions": positions},
-                cp_mesh=cp_mesh,
-                load_balancer_type=self.config.parallelism.context_parallel_load_balancer if cp_mesh is not None else None,
+        preprocess_inputs = getattr(model, "preprocess_inputs", None)
+        has_preprocessor = callable(preprocess_inputs)
+        if has_preprocessor:
+            tokens, _, model_kwargs = preprocess_inputs(
+                {"input": tokens, "positions": positions}, torch.zeros_like(tokens),
+                parallel_dims=self.parallel_dims, device=self.device, parallelism=self.config.parallelism,
             )
         else:
             model_kwargs = {
@@ -465,7 +497,7 @@ class TitanEngine:
                     self.config.parallelism.context_parallel_load_balancer,
                     getattr(self.config.parallelism, "context_parallel_ptrr_mask_key", None),
                 )
-        if self.config.parallelism.spmd_backend == "spmd_types":
+        if not has_preprocessor and self.config.parallelism.spmd_backend == "spmd_types":
             from torchtitan.distributed.spmd_types import annotate_input_spmd_types
 
             # Input preparation has already sliced CP inputs and positions exactly
@@ -763,6 +795,20 @@ class TitanEngine:
             else:
                 # Per-rollout mean: per-mb loss = reducer_sum * dp_size / step_global_batch_size.
                 divisor = float(max(global_batch_sizes[step_id], 1))
+            if self.has_indexer_loss:
+                from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
+
+                # The indexer scores the packed query rows, including each microbatch's own tail.
+                row_alignment = packed_row_alignment(args, self.parallel_dims, self.sequence_padding_multiple)
+                queries = 0
+                for batch in mbi[mb_offset: mb_offset + step_num_mb]:
+                    lengths = [rd["tokens"][i].numel() for i in batch]
+                    _, padded_lengths, tail_pad = get_packed_lengths(lengths, args.per_sample_alignment, row_alignment)
+                    queries += sum(padded_lengths) + tail_pad
+                count = torch.tensor(float(queries), device=self.device)
+                if dp_mesh is not None:
+                    dist.all_reduce(count, group=dp_mesh.get_group())
+                AuxLoss.set_step_denominator(count.clamp_min_(1.0))
             mb_offset += step_num_mb
 
             grad_norm, metric_keys, metric_sums = self.train_one_step(
@@ -792,6 +838,8 @@ class TitanEngine:
         args = self.args
         if args.save_hf is None:
             return
+        if getattr(args, "enable_engram", False):
+            raise ValueError("Use DCP to save the complete native Engram policy")
 
         is_rank0 = (not dist.is_initialized()) or dist.get_rank() == 0
         path = args.save_hf.format(rollout_id=rollout_id)

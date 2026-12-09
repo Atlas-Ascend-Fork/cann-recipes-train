@@ -62,6 +62,14 @@ def _add_vime_operational_args(parser):
         default=False,
         help="Collect garbage and release device cache during training to reduce memory pressure.",
     )
+    # vLLM-Ascend loaders expect either the default .weight_scale layout or the BlockMX .scale layout.
+    # This flag selects BlockMX for rollout weight updates when the loader expects that format.
+    _safe_add(
+        parser,
+        "--use-block-mx-quant",
+        action="store_true",
+        help="Export rollout weights with 32x32 FP8 block scales and packed FP4 weights.",
+    )
     # Checkpoint loading. --load and --save come from the common parser: --save is the checkpoint
     # directory, --load names a different one to read from. These two say which step and how much.
     _safe_add(parser, "--load-step", type=int, default=None)  # default: the largest step present

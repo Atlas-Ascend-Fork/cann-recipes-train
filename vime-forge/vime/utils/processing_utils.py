@@ -31,15 +31,19 @@ def _get_model_type(name_or_path: str) -> str | None:
 
 
 def load_tokenizer(name_or_path: str, **kwargs):
-    if _get_model_type(name_or_path) == "deepseek_v4":
+    model_type = _get_model_type(name_or_path)
+
+    if model_type in ("deepseek_v4", "deepseek_v41"):
         try:
-            from vllm.tokenizers.deepseek_v4 import DeepseekV4Tokenizer
+            if model_type == "deepseek_v4":
+                from vllm.tokenizers.deepseek_v4 import DeepseekV4Tokenizer as tokenizer_cls
+            else:
+                from vllm.tokenizers.deepseek_v41 import DeepseekV41Tokenizer as tokenizer_cls
         except ImportError as exc:
             raise RuntimeError(
-                "DeepSeek-V4 tokenizer requires the vLLM package so VIME can "
-                "share vLLM's encode_messages implementation."
+                f"Loading {model_type} requires a vLLM package with vllm.tokenizers.{model_type}"
             ) from exc
-        return DeepseekV4Tokenizer.from_pretrained(name_or_path, **kwargs)
+        return tokenizer_cls.from_pretrained(name_or_path, **kwargs)
 
     try:
         tokenizer = AutoTokenizer.from_pretrained(name_or_path, **kwargs)

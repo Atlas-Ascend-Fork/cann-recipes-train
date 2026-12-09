@@ -51,6 +51,7 @@ _HF_MODEL_TYPE_TO_TORCHTITAN_NAME = {
     "llama4": "llama4",
     "deepseek_v3": "deepseek_v3",
     "deepseek_v4": "deepseek_v4",
+    "deepseek_v41_text": "deepseek_v4_1",
     "gpt_oss": "gpt_oss",
 }
 

@@ -17,11 +17,12 @@
 from dataclasses import replace
 
 from torchtitan.components.optimizer import LRSchedulersContainer
-from torchtitan.config import OverrideConfig, ParallelismConfig
+from torchtitan.config import OverrideConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan_npu.config.configs import (
     ExtensionConfig,
     KVNormQuantizationConfig,
+    ParallelismConfig,
     QuantizationExtensionConfig,
     TrainingConfig,
 )
@@ -37,11 +38,9 @@ _VIME_OVERRIDES = [
     "torchtitan_npu.override.common.rope.asc_partial",
     "torchtitan_npu.override.common.swiglu_group.asc",
     "torchtitan_npu.override.common.swiglu_group.asc_shared_experts",
-    "torchtitan_npu.override.deepseek_v4.sparse_attn.asc_metadata",
     "torchtitan_npu.override.deepseek_v4.sparse_attn.asc",
     "torchtitan_npu.override.deepseek_v4.compressor.asc",
-    "torchtitan_npu.override.deepseek_v4.sparse_attn.asc_li_metadata",
-    "torchtitan_npu.override.deepseek_v4.sparse_attn.asc_li",
+    "torchtitan_npu.override.deepseek_v4.lightning_indexer.asc",
     "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre",
     "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post",
     "torchtitan_npu.override.common.token_dispatcher.asc_deepep",

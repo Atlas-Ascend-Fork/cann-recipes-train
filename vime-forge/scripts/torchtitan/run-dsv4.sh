@@ -155,6 +155,7 @@ PERF_ARGS=(
    --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}"
    --parallelism.expert_parallel_degree "${EP_DEGREE}"
    --parallelism.context_parallel_degree "${CP_DEGREE}"
+   --per-sample-alignment "$((128 * CP_DEGREE))"
    --parallelism.spmd_backend "${SPMD_BACKEND}"
    --use-rollout-routing-replay
 )

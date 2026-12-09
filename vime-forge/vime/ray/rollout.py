@@ -508,6 +508,8 @@ class RolloutManager:
         dp_size = self.train_parallel_config["dp_size"]
         total_lengths = [len(t) for t in data["tokens"]]
         data["total_lengths"] = total_lengths
+        per_sample_alignment = self.args.per_sample_alignment
+        packing_lengths = [length + (-length) % per_sample_alignment for length in total_lengths]
 
         pad_train_data_for_dp_alignment(self.args, self.train_parallel_config, data)
 
@@ -517,6 +519,7 @@ class RolloutManager:
             data["total_lengths"],
             global_batch_size=self.args.global_batch_size,
             rollout_indices=data["rollout_ids"],
+            packing_lengths=packing_lengths,
         )
 
         # Package per-rank rollout_data

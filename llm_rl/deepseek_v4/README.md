@@ -37,11 +37,11 @@ npu-smi info   # 检查设备、驱动及固件状态
 
 ### 2.1.1 获取镜像
 
-使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchtitan、torchtitan-npu、vllm、vllm-ascend及所有python依赖 和 CANN 运行环境。从[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261208.tar)
+使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchtitan、torchtitan-npu、vllm、vllm-ascend及所有python依赖 和 CANN 运行环境。从[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261209.tar)
 下载 docker 镜像，上传到 950 服务器的每个节点，并在每个节点执行：
 
 ```bash
-docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261208.tar
+docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261209.tar
 ```
 
 ### 2.1.2 从 Dockerfile 构建镜像

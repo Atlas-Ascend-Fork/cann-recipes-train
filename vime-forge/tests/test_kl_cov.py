@@ -336,6 +336,8 @@ def test_torchtitan_packing_keeps_selection_aligned_after_reordering():
         "vime/backends/torchtitan_utils/data.py",
         {
             "DataIterator",
+            "get_packed_lengths",
+            "packed_row_alignment",
             "build_packed_microbatch",
             "get_batch",
         },
@@ -350,7 +352,7 @@ def test_torchtitan_packing_keeps_selection_aligned_after_reordering():
     iterator = scope["DataIterator"](data, [[1], [0]])
     batches = [
         scope["get_batch"](
-            SimpleNamespace(), iterator, SimpleNamespace(cp=1, tp=1), "cpu"
+            SimpleNamespace(per_sample_alignment=1), iterator, SimpleNamespace(cp=1, tp=1), "cpu"
         )
         for _ in range(2)
     ]

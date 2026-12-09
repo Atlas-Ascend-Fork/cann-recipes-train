@@ -48,6 +48,7 @@ def apply_training_quantization(config):
         config.model_spec,
         quantization,
         model_compile_enabled=model_compile_enabled,
+        override_config=config.override,
     )
     config.model_spec = converted
     return converted
@@ -69,7 +70,7 @@ def validate_quantized_model(model, config) -> None:
     targets = [
         (name, module)
         for name, module in model.named_modules()
-        if name.endswith("attention.wq_a")
+        if name.endswith(("attention.wq_a", "engram.gate.wkv"))
     ]
     if not targets:
         raise RuntimeError("Quantized training was enabled, but no DSV4 attention.wq_a module was built")
@@ -82,7 +83,7 @@ def validate_quantized_model(model, config) -> None:
             unconverted.append(f"{name}.weight={type(weight).__name__}")
     if unconverted:
         raise RuntimeError(
-            "Quantized training was enabled, but DSV4 wq_a modules remained unquantized: "
+            "Quantized training was enabled, but training projections remained unquantized: "
             + ", ".join(unconverted[:4])
         )
-    logger.info("Verified %d wq_a weights use %s", len(targets), expected_type.__name__)
+    logger.info("Verified %d projection weights use %s", len(targets), expected_type.__name__)

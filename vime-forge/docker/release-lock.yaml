@@ -1,7 +1,7 @@
 schema: 1
 release:
   name: cann-recipes-train
-  version: master_20261208
+  version: master_20261209
 
 components:
   # Temporary fork for indexer_quant_cache MXFP4 scale support.
@@ -28,7 +28,7 @@ components:
     ref: refs/tags/v0.3.0
   torchtitan_npu:
     repo: https://gitcode.com/cann/torchtitan-npu.git
-    commit: 37a9d34b9752366c2245a988ef603bce8b8753a8
+    commit: 5684262a32b1df5236be73152d8064bc92931971
   sgl_kernel_npu:
     repo: https://github.com/sgl-project/sgl-kernel-npu.git
     ref: refs/tags/2026.6.0
@@ -42,8 +42,8 @@ components:
   python: '3.12'
 
 environment:
-  image: ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_20261208
-  image_id: sha256:799ba8e7ee46817c2f8e8704696ba17ad780a39b47f50e127a449a2096f7ba07
+  image: ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_20261209
+  image_id: sha256:22dac46a816d9f8979d47e9635f843bee11b215b6e29e3f8a1041dc5734a42ff
   architecture: aarch64
 
 patches:

@@ -45,7 +45,15 @@ def _reshard(model) -> None:
 def _live_tensors(model) -> dict[str, torch.Tensor]:
     # Non-persistent buffers included on purpose: the MoE expert bias and token counts are updated
     # in place by every forward, and a ref or old_actor forward must not leave its counts behind.
-    return {**dict(model.named_parameters()), **dict(model.named_buffers())}
+    tensors = {**dict(model.named_parameters()), **dict(model.named_buffers())}
+    for name, module in model.named_modules():
+        if getattr(module, "uses_host_offload", False):
+            for attr in ("_quantized_storage", "_quantized_scale"):
+                tensor = getattr(module, attr, None)
+                if tensor is not None:
+                    # restore() uses copy_ and does not trigger the table's checkpoint load hook.
+                    tensors[f"{name}.{attr}"] = tensor.view(torch.uint8)
+    return tensors
 
 
 class TitanWeightsBackuper:

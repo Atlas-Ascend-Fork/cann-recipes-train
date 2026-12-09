@@ -2680,7 +2680,7 @@ index 27df5b256..068305b9e 100644
              torch_npu.npu_scatter_nd_update_(flat_cache, indices, updates)
 -            return
 -        if not self.uses_kv_compress_epilog:
-+
++            
 +        elif not self.uses_kv_compress_epilog:
              torch.ops._C_ascend.npu_scatter_nd_update_sk(cache, slot_mapping, x)
 -            return
@@ -3662,6 +3662,26 @@ index 827dca0b1..cf1fc4711 100644
                  weight = torch.empty(shape, dtype=dtype, device="npu")
                  self.model_update_group.broadcast(weight, src=0, stream=torch.npu.current_stream())
                  self.model.load_weights([(name, weight)])
+diff --git a/vllm_ascend/distributed/weight_transfer/packed_tensor.py b/vllm_ascend/distributed/weight_transfer/packed_tensor.py
+index a35d9af8d..2ca418b09 100644
+--- a/vllm_ascend/distributed/weight_transfer/packed_tensor.py
++++ b/vllm_ascend/distributed/weight_transfer/packed_tensor.py
+@@ -120,10 +120,11 @@ def packed_broadcast_consumer(
+     ) -> list[tuple[str, torch.Tensor]]:
+         """Unpack a packed uint8 tensor into a list of typed tensors."""
+         unpacked_tensors = packed_tensor.split(tensor_sizes)
+-        unpacked_list = [
+-            (name, tensor.contiguous().view(dtype).view(*shape))
+-            for name, shape, dtype, tensor in zip(names, shapes, dtypes, unpacked_tensors)
+-        ]
++        unpacked_list = []
++        for name, shape, dtype, tensor in zip(names, shapes, dtypes, unpacked_tensors):
++            if tensor.storage_offset() % dtype.itemsize:
++                tensor = tensor.clone()
++            unpacked_list.append((name, tensor.contiguous().view(dtype).view(*shape)))
+         return unpacked_list
+
+     target_packed_tensor_size = buffer_size_bytes
 diff --git a/vllm_ascend/models/deepseek_v4/compressor.py b/vllm_ascend/models/deepseek_v4/compressor.py
 index 0aec2bc89..d121fa08d 100644
 --- a/vllm_ascend/models/deepseek_v4/compressor.py
@@ -3988,7 +4008,7 @@ index b2af97efd..48511e12d 100644
              cos,
              sin,
 diff --git a/vllm_ascend/models/deepseek_v4/model.py b/vllm_ascend/models/deepseek_v4/model.py
-index ffa240bbc..54f223c7b 100644
+index ffa240bbc..0e04186e7 100644
 --- a/vllm_ascend/models/deepseek_v4/model.py
 +++ b/vllm_ascend/models/deepseek_v4/model.py
 @@ -29,6 +29,7 @@ from collections.abc import Callable, Iterable
@@ -4169,49 +4189,46 @@ index ffa240bbc..54f223c7b 100644
          if enable_custom_op():
              return torch.ops._C_ascend.npu_rms_norm_cast(
                  hidden_states,
-@@ -748,17 +791,33 @@ class DeepseekV4DecoderLayer(nn.Module):
+@@ -748,17 +791,30 @@ class DeepseekV4DecoderLayer(nn.Module):
          return hidden_states, hidden_states.float()
 
      def hc_pre(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
 -        y = torch.ops._C_ascend.npu_hc_pre_v2(
 -            x, hc_fn, hc_scale, hc_base, self.hc_mult, self.hc_sinkhorn_iters, self.norm_eps, self.hc_eps
-+        # Keep the model-facing TND shape while using the split NPU operators.
-+        # ``out_flag=1`` retains the intermediates required by their backward path.
++        # Keep the model-facing TND shape while using the fused CANN operator.
 +        x_4d = x.unsqueeze(1).contiguous()
 +        hc_fn = hc_fn.to(torch.float32)
 +        hc_scale = hc_scale.to(torch.float32)
 +        hc_base = hc_base.to(torch.float32)
-+        y, post, comb, _, _, _ = torch_npu.npu_mhc_pre(
++
++        y, post, comb, *_ = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
 +            x_4d,
 +            hc_fn,
 +            hc_scale,
 +            hc_base,
-+            norm_eps=self.norm_eps,
-+            hc_eps=self.hc_eps,
-+            out_flag=1,
++            self.hc_mult,
++            self.hc_sinkhorn_iters,
++            self.hc_eps,
++            self.norm_eps,
++            outFlag=False,
          )
 -        return y
--
--    def hc_post(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor):
--        y = torch.ops._C_ascend.npu_hc_post(
--            x.unsqueeze(dim=0), residual.unsqueeze(dim=0), post.unsqueeze(dim=0), comb.unsqueeze(dim=0)
-+        comb, _, _ = torch_npu.npu_mhc_sinkhorn(
-+            comb,
-+            eps=self.hc_eps,
-+            num_iters=self.hc_sinkhorn_iters,
-+            out_flag=1,
-         )
--        return y.squeeze(dim=0)
++        comb = comb.unflatten(-1, (self.hc_mult, self.hc_mult))
 +        return y.squeeze(1).type_as(x), post.squeeze(1), comb.squeeze(1)
 
-+    def hc_post(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor):
+     def hc_post(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor):
+-        y = torch.ops._C_ascend.npu_hc_post(
+-            x.unsqueeze(dim=0), residual.unsqueeze(dim=0), post.unsqueeze(dim=0), comb.unsqueeze(dim=0)
+-        )
+-        return y.squeeze(dim=0)
+-
 +        # MHC post 迁移到 cann_ops_transformer.mhc_post（docs/ops_migration.md #6）；
 +        # schema: mhc_post(Tensor x, Tensor? hRes, Tensor hOut, Tensor hPost)
 +        return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post)
      def forward(
          self,
          positions: torch.Tensor,
-@@ -905,11 +964,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+@@ -905,11 +961,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
      def hc_head(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
          shape, dtype = x.size(), x.dtype
@@ -4227,7 +4244,7 @@ index ffa240bbc..54f223c7b 100644
          return y.to(dtype)
 
      def forward(
-@@ -1227,11 +1286,16 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+@@ -1227,11 +1283,16 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
                      continue
                  param = params_dict[name]
                  if enable_dsa_cp():
@@ -4247,6 +4264,32 @@ index ffa240bbc..54f223c7b 100644
                  loaded_params.add(name)
                  continue
 
+diff --git a/vllm_ascend/models/deepseek_v41/indexer.py b/vllm_ascend/models/deepseek_v41/indexer.py
+index 83a5a014b..903ff0fa1 100644
+--- a/vllm_ascend/models/deepseek_v41/indexer.py
++++ b/vllm_ascend/models/deepseek_v41/indexer.py
+@@ -131,6 +131,7 @@ class DeepseekV41Indexer(nn.Module):
+                 and torch_npu.get_npu_format(self.wk.weight.data) != ACL_FORMAT_FRACTAL_NZ
+             ):
+                 self.wk.weight.data = torch_npu.npu_format_cast(self.wk.weight.data, ACL_FORMAT_FRACTAL_NZ)
++            self.wk.ascend_reload_weight_in_nz = True
+         else:
+             # Non-quantized caches keep the eager chain: follow the global policy.
+             self.wk.weight.data = maybe_trans_nz(self.wk.weight.data)
+diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
+index ae04ea314..ec821ec2d 100644
+--- a/vllm_ascend/models/deepseek_v41/model.py
++++ b/vllm_ascend/models/deepseek_v41/model.py
+@@ -2045,6 +2045,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
+                             continue
+
+                         param = params_dict[name_mapped]
++                        # HCCL transfers E8M0 scales as raw bytes.
++                        if weight_to_load.dtype == torch.uint8 and param.dtype == torch.float8_e8m0fnu:
++                            weight_to_load = weight_to_load.view(param.dtype)
+                         # We should ask the weight loader to return success or
+                         # not here since otherwise we may skip experts with
+                         # other available replicas.
 diff --git a/vllm_ascend/models/layer/attention/layer.py b/vllm_ascend/models/layer/attention/layer.py
 index 3aaabed57..552352e39 100644
 --- a/vllm_ascend/models/layer/attention/layer.py
@@ -4612,7 +4655,7 @@ index 871d05a0d..1754244b1 100644
          return SharedExpertMLPPath.LINEAR_WRAPPER
 
 diff --git a/vllm_ascend/ops/fused_moe/token_dispatcher.py b/vllm_ascend/ops/fused_moe/token_dispatcher.py
-index 22fc9633b..9423258cb 100644
+index 22fc9633b..4a03550c4 100644
 --- a/vllm_ascend/ops/fused_moe/token_dispatcher.py
 +++ b/vllm_ascend/ops/fused_moe/token_dispatcher.py
 @@ -21,18 +21,20 @@
@@ -4670,7 +4713,7 @@ index 22fc9633b..9423258cb 100644
 
 
  def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
-@@ -333,6 +361,98 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
+@@ -333,6 +361,83 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
          return combined_output
 
 
@@ -4685,8 +4728,6 @@ index 22fc9633b..9423258cb 100644
 +        vllm_config = get_current_vllm_config()
 +        ep_group = get_dsv4_elastic_group()
 +        hf_config = vllm_config.model_config.hf_text_config
-+        self._row_ids_cache: dict[tuple[str, int | None, int], torch.Tensor] = {}
-+
 +        # The prepare stage may slice tokens across TP ranks.
 +        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
 +        tp_size = vllm_config.parallel_config.tensor_parallel_size
@@ -4700,14 +4741,6 @@ index 22fc9633b..9423258cb 100644
 +                num_topk=self.top_k,
 +            )
 +        self.elastic_buffer = _DSV4_ELASTIC_BUFFER
-+
-+    def _get_row_ids(self, num_rows: int, device: torch.device) -> torch.Tensor:
-+        key = (device.type, device.index, num_rows)
-+        row_ids = self._row_ids_cache.get(key)
-+        if row_ids is None:
-+            row_ids = torch.arange(num_rows, dtype=torch.int64, device=device)
-+            self._row_ids_cache[key] = row_ids
-+        return row_ids
 +
 +    def token_dispatch(self, token_dispatch_input: MoETokenDispatchInput):
 +        if token_dispatch_input.routing.log2phy is not None:
@@ -4751,11 +4784,6 @@ index 22fc9633b..9423258cb 100644
 +    def token_combine(self, hidden_states, combine_metadata, bias=None):
 +        assert bias is None, "Bias is not supported by ElasticBuffer."
 +        handle = combine_metadata.handle
-+        actual_rows = handle.num_recv_tokens_per_expert.sum()
-+        row_ids = self._get_row_ids(hidden_states.shape[0], hidden_states.device)
-+        valid_rows = (row_ids < actual_rows).unsqueeze(-1)
-+        hidden_states.masked_fill_(~valid_rows, 0)
-+        handle.recv_src_metadata.masked_fill_(~valid_rows, 0)
 +
 +        combined_output, _ = self.elastic_buffer.combine(
 +            hidden_states.contiguous(),
@@ -5640,24 +5668,25 @@ index f5dd4d403..60a2c39e7 100644
 
 diff --git a/vllm_ascend/patch/worker/patch_process_weights_after_loading.py b/vllm_ascend/patch/worker/patch_process_weights_after_loading.py
 new file mode 100644
-index 000000000..c690a8a86
+index 000000000..0c0477cfa
 --- /dev/null
 +++ b/vllm_ascend/patch/worker/patch_process_weights_after_loading.py
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,62 @@
 +import torch
 +import torch_npu
 +from torch import nn
 +from vllm.model_executor.model_loader.reload import layerwise
 +
++ACL_FORMAT_FRACTAL_ND = 2
 +ACL_FORMAT_FRACTAL_NZ = 29
 +ACL_FORMAT_FRACTAL_NZ_C0_16 = 50
 +
 +# Keep vLLM's normal reload behavior for every existing quantization path.
-+# The physical NZ copy is needed only by the DSV4 MXFP4 routed-expert path.
++# The physical NZ copy is needed by DSV4 MXFP4 experts and the packed V4.1 indexer.
 +_original_copy_and_restore_kernel_tensors = layerwise._copy_and_restore_kernel_tensors
 +
 +
-+def _copy_reloaded_tensor(dst: torch.Tensor, src: torch.Tensor) -> None:
++def _copy_reloaded_tensor(dst: torch.Tensor, src: torch.Tensor, *, cast_to_nz: bool = False) -> None:
 +    if dst.device.type != "npu" or torch_npu.get_npu_format(dst) not in (
 +        ACL_FORMAT_FRACTAL_NZ,
 +        ACL_FORMAT_FRACTAL_NZ_C0_16,
@@ -5668,10 +5697,16 @@ index 000000000..c690a8a86
 +        dst.device != src.device
 +        or dst.dtype != src.dtype
 +        or dst.shape != src.shape
-+        or dst.stride() != src.stride()
 +        or dst.storage_offset() != 0
 +        or src.storage_offset() != 0
-+        or torch_npu.get_npu_format(dst) != torch_npu.get_npu_format(src)
++    ):
++        raise ValueError("NZ weight reload requires identical device, dtype and shape with zero storage offsets")
++    dst_format = torch_npu.get_npu_format(dst)
++    if cast_to_nz and torch_npu.get_npu_format(src) == ACL_FORMAT_FRACTAL_ND:
++        src = torch_npu.npu_format_cast(src, dst_format)
++    if (
++        dst.stride() != src.stride()
++        or dst_format != torch_npu.get_npu_format(src)
 +        or dst.untyped_storage().nbytes() != src.untyped_storage().nbytes()
 +    ):
 +        raise ValueError("NZ weight reload requires identical device, dtype, shape and physical storage layout")
@@ -5679,7 +5714,8 @@ index 000000000..c690a8a86
 +
 +
 +def _copy_and_restore_kernel_tensors(layer: nn.Module, info) -> None:
-+    if getattr(layer, "ascend_quant_method", None) != "deepseek_v4_mxfp4":
++    cast_weight_to_nz = getattr(layer, "ascend_reload_weight_in_nz", False)
++    if not cast_weight_to_nz and getattr(layer, "ascend_quant_method", None) != "deepseek_v4_mxfp4":
 +        _original_copy_and_restore_kernel_tensors(layer, info)
 +        return
 +    assert info.kernel_tensors is not None
@@ -5687,7 +5723,7 @@ index 000000000..c690a8a86
 +    non_persistent = info.kernel_non_persistent_buffers
 +    loaded_tensor_names = {name for name, _ in info.loaded_weights}
 +    for name, param in parameters.items():
-+        _copy_reloaded_tensor(param.data, getattr(layer, name))
++        _copy_reloaded_tensor(param.data, getattr(layer, name), cast_to_nz=cast_weight_to_nz and name == "weight")
 +    for name, buffer in buffers.items():
 +        if name not in layer._buffers:
 +            continue

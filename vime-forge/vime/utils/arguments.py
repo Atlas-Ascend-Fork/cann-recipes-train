@@ -257,6 +257,12 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 "--log-probs-chunk-size", type=int, default=-1, help="Chunk size to compute log probs to save memory"
             )
             parser.add_argument(
+                "--enable-engram",
+                action=argparse.BooleanOptionalAction,
+                default=False,
+                help="Enable Engram for training and rollout with an Engram model recipe.",
+            )
+            parser.add_argument(
                 "--only-train-params-name-list",
                 type=str,
                 nargs="*",
@@ -779,6 +785,12 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                     "For example, if we have 3 samples, with the length of 100, 200, and 300, and the max_tokens_per_gpu is 300, when enabling "
                     "dynamic batch size, vime will make 2 micro batches, i.e. [100, 200], [300]."
                 ),
+            )
+            parser.add_argument(
+                "--per-sample-alignment",
+                type=int,
+                default=1,
+                help="Pad each training sample to a multiple of this many tokens when packing TorchTitan batches.",
             )
             parser.add_argument(
                 "--max-tokens-per-gpu",
@@ -1854,6 +1866,9 @@ def parse_args(add_custom_arguments=None):
         for key, value in vars(vllm_ns).items():
             setattr(args, key, value)
 
+    if args.enable_engram:
+        args.vllm_engram_config = {"cpu_offload": True, "dp_shared_memory": True}
+
     vime_validate_args(args)
 
     if pre.train_backend == "megatron" and not args.debug_rollout_only:
@@ -2133,6 +2148,8 @@ def vime_validate_args(args):
                 "get_mismatch_metrics is set; For metrics calculation, the log probs will still be recomputed by training engine. One more forward pass will be applied."
             )
 
+    if args.per_sample_alignment < 1:
+        raise ValueError("--per-sample-alignment must be a positive integer")
     if args.use_dynamic_batch_size:
         assert args.max_tokens_per_gpu is not None, "max_tokens_per_gpu must be set when use_dynamic_batch_size is set"
         if args.log_probs_max_tokens_per_gpu is None:

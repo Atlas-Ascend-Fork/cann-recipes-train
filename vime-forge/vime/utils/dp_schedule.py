@@ -111,6 +111,7 @@ def build_dp_schedule(
     *,
     global_batch_size: int,
     rollout_indices: list[int],
+    packing_lengths: list[int] | None = None,
 ) -> tuple[list[list[int]], list[list[list[int]]], list[int], list[int]]:
     """Compute the per-rank DP partition and micro-batch schedule.
 
@@ -121,7 +122,9 @@ def build_dp_schedule(
             ``max_tokens_per_gpu``, ``balance_data``.
         train_parallel_config: ``{"dp_size", "cp_size", "vpp_size",
             "microbatch_group_size_per_vp_stage"}``.
-        total_lengths: token count per sample, indexed globally.
+        total_lengths: real token count per sample, indexed globally.
+        packing_lengths: optional physical token cost per sample used only for
+            dynamic packing. This keeps loss metadata in real-token units.
         global_batch_size: number of rollouts (NOT training samples) per
             training step. Number of training steps =
             ``num_rollouts // global_batch_size``; trailing rollouts whose
@@ -138,6 +141,8 @@ def build_dp_schedule(
     cp_size = train_parallel_config["cp_size"]
     vpp_size = train_parallel_config["vpp_size"]
     mb_group = train_parallel_config["microbatch_group_size_per_vp_stage"]
+    if packing_lengths is None:
+        packing_lengths = total_lengths
 
     max_per_bin = None
     if args.use_dynamic_batch_size:
@@ -171,7 +176,7 @@ def build_dp_schedule(
     for step_i in range(num_steps):
         step_rollouts = rollout_ids[step_i * global_batch_size : (step_i + 1) * global_batch_size]
         sample_indices = [pos for rid in step_rollouts for pos in rollout_id_to_samples[rid]]
-        step_lengths = [total_lengths[i] for i in sample_indices]
+        step_lengths = [packing_lengths[i] for i in sample_indices]
         global_batch_sizes.append(global_batch_size)
         assert len(sample_indices) >= dp_size, (
             f"step {step_i}: {len(sample_indices)} samples < dp_size {dp_size}; "

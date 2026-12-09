@@ -77,6 +77,24 @@ def iter_named_tensors(name: str, tensors):
         yield name.removesuffix(".weight") + ".weight_scale", tensors[1]
 
 
+def iter_block_mx_tensors(name: str, tensors):
+    """Export FP8 with one FP32 scale per 32x32 block, or packed FP4 with E8M0 scales."""
+    weight = tensors[0]
+    if weight.dtype == torch.float4_e2m1fn_x2:
+        weight = weight.view(torch.uint8)
+    yield name, weight
+    if len(tensors) == 2:
+        scale = tensors[1]
+        if weight.dtype == torch.float8_e4m3fn:
+            # BlockMX exposes one copy per output row of each 32x32 block.
+            codes = scale[..., ::32, :].contiguous().view(torch.uint8).to(torch.int32)
+            bits = torch.where(codes == 0, 0x00400000, codes << 23)
+            scale = torch.where(codes == 255, 0x7fc00000, bits).view(torch.float32)
+        elif weight.dtype == torch.uint8:
+            scale = scale.view(torch.float8_e8m0fnu)
+        yield name.removesuffix(".weight") + ".scale", scale
+
+
 def view_as_uint8(tensor: torch.Tensor) -> torch.Tensor:
     """View MX dtypes as uint8 because HCCL does not support their collectives."""
     return tensor.view(torch.uint8) if tensor.dtype in _MX_TRANSPORT_DTYPES else tensor

@@ -52,7 +52,7 @@ from vime.utils.routing_replay import RoutingReplay
 from vime.utils.types import RolloutBatch
 
 from . import checkpoint as ckpt
-from .data import build_packed_microbatch, get_data_iterator, log_perf_data, log_rollout_data
+from .data import get_data_iterator, log_perf_data, log_rollout_data, packed_row_alignment
 from .engine import TitanEngine
 from .loss import compute_advantages_and_returns, get_log_probs_and_entropy
 from .opd import teacher_checkpoint_path, teacher_forward_context
@@ -208,6 +208,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
                 fsdp_param_dtypes=self.engine.fsdp_param_dtypes,
                 parallel_dims=self.engine.parallel_dims,
                 yield_experts_on_all_ranks=args.colocate,
+                use_block_mx_quant=args.use_block_mx_quant,
             ),
         )
 
@@ -594,6 +595,8 @@ class TorchTitanTrainRayActor(TrainRayActor):
             iterator.reset()
 
         num_experts = self.args.num_experts
+        pd = self.engine.parallel_dims
+        pad_to_multiple = packed_row_alignment(self.args, pd, self.engine.sequence_padding_multiple)
 
         def pad_func(experts, pad):
             """Pad routing with ``arange % num_experts``: spreading the pad tokens over valid
@@ -616,23 +619,21 @@ class TorchTitanTrainRayActor(TrainRayActor):
                     f"experts seq={experts.shape[0]}, tokens seq={toks.shape[0]}"
                 )
 
-            # padding: seq_len-1 → seq_len (pad one token; loss_mask will mask it out)
-            padded = [pad_func(r, 1) for r in routed]
+            # Match the model's physical token layout, including per-document and tail padding.
+            # Tail-padding only the concatenated real rows would shift later documents' routing.
+            padded = []
+            for experts, toks in zip(routed, tokens, strict=True):
+                real_len = toks.numel()
+                physical_len = real_len + (-real_len) % self.args.per_sample_alignment
+                padded.append(pad_func(experts, physical_len - int(experts.shape[0])))
 
-            # Concatenate along the token dimension: [total_seq_len, num_layers, topk],
-            # where total_seq_len = sum(seq_len_i) = T of the packed router input.
             packed = torch.cat(padded, dim=0).to(torch.int64)
+            tail_pad = (-packed.shape[0]) % pad_to_multiple
+            packed = pad_func(packed, tail_pad)
 
-            pd = self.engine.parallel_dims
             if pd.cp > 1:
                 from torchtitan.distributed.context_parallel import cp_shard
 
-                # Match get_batch's global padding before sharding route input rows.
-                packed_mb = build_packed_microbatch(
-                    tokens, "cpu",
-                    pad_to_multiple=int(getattr(self.args, "packed_seq_alignment", 1)) * pd.cp * max(int(pd.tp), 1),
-                )
-                packed = pad_func(packed, packed_mb["packed_ids"].numel() - packed.shape[0])
                 (packed,), _ = cp_shard(
                     pd.get_mesh("cp"),
                     (packed.to(self.engine.device).unsqueeze(0),),
