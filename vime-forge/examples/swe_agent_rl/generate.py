@@ -43,7 +43,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
-
 from vime.agent.adapters import AnthropicAdapter, ResponsesAdapter
 from vime.agent.aiohttp_threaded import FilteredAccessLogger, run_app_in_thread
 from vime.agent.config import bundle_path, effective_sandbox_env, rl_value, sandbox_backend, validate_sandbox_config
@@ -257,6 +256,7 @@ class _AdapterService(metaclass=SingletonMeta):
             model_profile=self.model_profile,
             fork_threshold_tokens=CONFIG.fork_merge_threshold,
             max_turns_per_sid=CONFIG.max_turns_per_session,
+            require_routed_experts=bool(getattr(args, "use_rollout_routing_replay", False)),
         )
         # handler_cancellation=True so a client disconnect cancels the handler
         # coroutine, tearing down the in-flight engine ``/inference/v1/generate``

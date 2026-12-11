@@ -222,6 +222,7 @@ class _AdapterService(metaclass=SingletonMeta):
             model_profile=self.model_profile,
             fork_threshold_tokens=CONFIG.fork_merge_threshold,
             max_turns_per_sid=CONFIG.max_turns_per_session,
+            require_routed_experts=bool(getattr(args, "use_rollout_routing_replay", False)),
         )
         # handler_cancellation=True so a client disconnect cancels the handler
         # coroutine, tearing down the in-flight engine ``/inference/v1/generate``

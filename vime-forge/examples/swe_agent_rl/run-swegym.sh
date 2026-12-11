@@ -14,20 +14,14 @@
 # limitations under the License.
 
 
-# Qwen3.5-4B + swegym: configure the experiment, then reuse the model entry.
+# Configure the SWE-Gym experiment, then reuse the selected model entry.
 set -euo pipefail
 AGENTIC_ENTRY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$AGENTIC_ENTRY_DIR/../common/agenticrl.runtime.sh"
 source "$AGENTIC_REPO_ROOT/scripts/torchtitan/common/launcher.sh"
 VIME_RL_TASK="${VIME_RL_TASK:-swegym}"
-AGENTIC_RUN_PREFIX=qwen35-4B
 configure_run "$@"
-
-# These settings belong to this Qwen Agent experiment, not to the model interface.
-export VIME_AGENT_CODEX_MODEL_PROFILE="${VIME_AGENT_CODEX_MODEL_PROFILE:-Qwen3.5-4B}"
 configure_agentic_runtime
 
 source "$AGENTIC_COMMON_DIR/agenticrl.default.sh"
-AGENTIC_ARGS+=(--vllm-tool-call-parser qwen3_coder --vllm-reasoning-parser qwen3)
-
-source "$AGENTIC_REPO_ROOT/scripts/torchtitan/run-qwen35.sh" "$@"
+source "$AGENTIC_REPO_ROOT/scripts/torchtitan/$AGENTIC_MODEL_SCRIPT"

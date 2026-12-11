@@ -268,7 +268,9 @@ class TitanEngine:
 
         # vime: forward hooks on the router modules.
         if getattr(args, "use_routing_replay", False):
-            apply_routing_replay_patch(model)
+            apply_routing_replay_patch(
+                model, mask_placeholder_scores=getattr(args, "use_rollout_routing_replay", False)
+            )
 
         model = model_spec.parallelize_fn(
             model,

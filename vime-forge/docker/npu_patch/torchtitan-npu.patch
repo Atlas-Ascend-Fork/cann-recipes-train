@@ -10,3 +10,49 @@ index ffcd17643e938528db18283c237ee2c3be024791..5e1477e738648ce6b6416ef02e443240
          ),
          routed_experts=make_routed_experts_config(
              dim=dim,
+diff --git a/torchtitan_npu/override/common/token_dispatcher.py b/torchtitan_npu/override/common/token_dispatcher.py
+index 53a9a296bb447f0d83e1b1f2e6c9a80b548a314e..32ad7158c3b2b1c5ff33a0aebf6f6026a4a9d925 100644
+--- a/torchtitan_npu/override/common/token_dispatcher.py
++++ b/torchtitan_npu/override/common/token_dispatcher.py
+@@ -403,4 +403,5 @@ class AscDeepEPTokenDispatcher(DeepEPTokenDispatcher):
+     """Use a process-global CANN ElasticBuffer on its exclusive DeepEP communication domain."""
+
++    skips_routing_replay_placeholders = True
+     _buffers: ClassVar[dict[tuple["ProcessGroup", int, int, int, int], "ElasticBuffer"]] = {}
+
+@@ -493,5 +494,9 @@ class AscDeepEPTokenDispatcher(DeepEPTokenDispatcher):
+     ) -> tuple[torch.Tensor, torch.Tensor, "DispatchState"]:
+         del num_local_tokens_per_expert_E
+-        return self.dispatch_experts(x_TD, topk_scores_TK, topk_expert_ids_TK, num_experts=self.num_experts)
++        placeholder_rows = topk_expert_ids_TK.eq(0).all(dim=-1, keepdim=True) & (
++            topk_scores_TK.eq(0).all(dim=-1, keepdim=True)
++        )
++        dispatch_ids = topk_expert_ids_TK.masked_fill(placeholder_rows, -1)
++        return self.dispatch_experts(x_TD, topk_scores_TK, dispatch_ids, num_experts=self.num_experts)
+
+     def dispatch_experts(
+@@ -572,4 +577,7 @@ class AscMoonEPTokenDispatcher(AscDeepEPTokenDispatcher):
+     """Add MoonEP planning and weight transport to the NPU DeepEP path."""
+
++    # MoonEP plans virtual assignments from the original expert IDs and counts.
++    skips_routing_replay_placeholders = False
++
+     @dataclass(kw_only=True, slots=True)
+     class Config(AscDeepEPTokenDispatcher.Config):
+diff --git a/torchtitan_npu/patches/torchtitan/models/common/moe.py b/torchtitan_npu/patches/torchtitan/models/common/moe.py
+index df63500c9b731d7022f4e4bec63911d2faf636c9..b329d0f42af09396ece46ce7a0e6856862bbf45f 100644
+--- a/torchtitan_npu/patches/torchtitan/models/common/moe.py
++++ b/torchtitan_npu/patches/torchtitan/models/common/moe.py
+@@ -253,8 +253,11 @@ class HashMoE(MoE):
+         )
+
++        placeholder_rows = topk_expert_ids_BLK.eq(0).all(dim=-1, keepdim=True) & (
++            topk_scores_BLK.eq(0).all(dim=-1, keepdim=True)
++        )
+         routing_map_BLE = torch.zeros_like(scores_BLE, dtype=torch.bool).scatter_(
+             -1,
+             topk_expert_ids_BLK,
+-            True,
++            ~placeholder_rows.expand_as(topk_expert_ids_BLK),
+         )
+         num_local_tokens_per_expert_E = routing_map_BLE.sum(dim=(0, 1))

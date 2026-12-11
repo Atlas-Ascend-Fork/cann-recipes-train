@@ -55,6 +55,9 @@ def tensorize_rollout_data_for_training(rollout_data: dict[str, Any]) -> None:
 def validate_rollout_routed_experts_for_replay(
     routed_experts: list[torch.Tensor],
     args,
+    expected_rows: list[int] | None = None,
+    *,
+    placeholder_indices: set[int] | None = None,
 ) -> None:
     """Reject incomplete PP routing captures before R3 consumes them."""
     if not routed_experts:
@@ -65,6 +68,8 @@ def validate_rollout_routed_experts_for_replay(
     moe_layer_freq = getattr(args, "moe_layer_freq", None)
     if isinstance(moe_layer_freq, (list, tuple)):
         moe_layers = [layer_id for layer_id, freq in enumerate(moe_layer_freq[:num_layers]) if int(freq) != 0]
+    elif isinstance(moe_layer_freq, int) and moe_layer_freq > 0:
+        moe_layers = [layer_id for layer_id in range(num_layers) if layer_id % moe_layer_freq == 0]
     else:
         moe_layers = list(range(num_layers))
 
@@ -84,6 +89,13 @@ def validate_rollout_routed_experts_for_replay(
             )
         if experts.shape[0] == 0:
             raise ValueError(f"R3 sample {sample_idx} has no routed-experts rows.")
+        if expected_rows is not None and experts.shape[0] != expected_rows[sample_idx]:
+            raise ValueError(
+                f"R3 sample {sample_idx} has {experts.shape[0]} route rows, "
+                f"expected {expected_rows[sample_idx]} from len(tokens)-1."
+            )
+        if placeholder_indices is not None and sample_idx in placeholder_indices:
+            continue
         if topk > 1:
             missing_layers = [layer_id for layer_id in moe_layers if not torch.count_nonzero(experts[:, layer_id, :])]
             if missing_layers:
@@ -139,6 +151,38 @@ def _validate_expert_id_range(
             f"sample={sample_idx}, min={min_expert}, max={max_expert}, "
             f"num_experts={num_experts}."
         )
+
+
+def collect_rollout_routed_experts(samples: list[Sample], args) -> list[torch.Tensor]:
+    """Prepare routes for R3 after the batch loss masks have been finalized."""
+    loading_dump = bool(getattr(args, "load_debug_rollout_data", None))
+    expected_rows = [max(0, len(sample.tokens) - 1) for sample in samples]
+    placeholder_indices = set()
+    routed_experts = []
+    for sample_idx, sample in enumerate(samples):
+        can_use_placeholder = sample.loss_mask is not None and not any(sample.loss_mask)
+        experts = sample.rollout_routed_experts
+        if experts is None:
+            if not can_use_placeholder:
+                raise ValueError(f"R3 is missing routed experts for sample {sample_idx}.")
+            experts = torch.zeros(
+                (expected_rows[sample_idx], int(args.num_layers), int(args.moe_router_topk)), dtype=torch.int32
+            )
+            placeholder_indices.add(sample_idx)
+        else:
+            experts = torch.as_tensor(experts)
+            if experts.dtype in (torch.uint8, torch.uint16):
+                # Backend padding uses the route dtype in the expert-count modulo.
+                experts = experts.to(torch.int32)
+            if loading_dump and can_use_placeholder and not torch.count_nonzero(experts):
+                # Older dumps stored the generated placeholder on the Sample.
+                placeholder_indices.add(sample_idx)
+        routed_experts.append(experts)
+
+    validate_rollout_routed_experts_for_replay(
+        routed_experts, args, expected_rows=expected_rows, placeholder_indices=placeholder_indices
+    )
+    return routed_experts
 
 
 def validate_rollout_id_annotated(node, depth=0):

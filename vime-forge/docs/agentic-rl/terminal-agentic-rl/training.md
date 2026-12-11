@@ -15,7 +15,7 @@
 
 NPU 到 CPU 的控制连接、沙箱到 NPU 的模型回调，以及可选安装包下载连接需要分别可用。bundle 准备完成后，需逐台检查 CPU 沙箱服务器上的镜像；缺失镜像需在训练前构建或下载。
 
-入口为 [run-qwen35-tbench-torchtitan.sh](../../../examples/terminal_agent_rl/run-qwen35-tbench-torchtitan.sh)，默认使用 Qwen3.5-4B，`--model qwen35-9b` 切换到 Qwen3.5-9B。它选择 `terminalbench` 任务，复用 [run-qwen35.sh](../../../scripts/torchtitan/run-qwen35.sh) 和 TorchTitan 公共 launcher，最终提交 `train_async.py --train-backend torchtitan`。TMax 不需要另外的模型启动脚本，也不需要 SWE-Gym 配套源码。
+入口为 [run-tbench.sh](../../../examples/terminal_agent_rl/run-tbench.sh)，通过 `--model qwen35-4b` 或 `--model qwen35-9b` 加载 [run-qwen35.sh](../../../scripts/torchtitan/run-qwen35.sh)，通过 `--model dsv4` 加载 [run-dsv4.sh](../../../scripts/torchtitan/run-dsv4.sh)。它选择 `terminalbench` 任务，复用 TorchTitan 公共 launcher，最终提交 `train_async.py --train-backend torchtitan`。TMax 不需要另外的模型启动脚本，也不需要 SWE-Gym 配套源码。
 
 ## 2. 填写外部配置
 
@@ -113,7 +113,7 @@ tmux new-session -s tmax-harbor
 ```bash
 # 执行位置：NPU 服务器的上述 tmux 会话。
 cd /path/to/cann-recipes-train-rl/vime-forge
-bash examples/terminal_agent_rl/run-qwen35-tbench-torchtitan.sh \
+bash examples/terminal_agent_rl/run-tbench.sh --model qwen35-4b \
   --local "$HOME/.config/vime/tmax-harbor.local.sh" \
   --bundle /path/on/npu/prepared/tmax-2048 -- \
   --rollout-batch-size 4 --n-samples-per-prompt 8 --num-rollout 1 \
@@ -130,7 +130,7 @@ bash examples/terminal_agent_rl/run-qwen35-tbench-torchtitan.sh \
 
 ```bash
 # 执行位置：NPU 服务器（vime-forge 目录，可在独立 tmux 中执行）。
-bash examples/terminal_agent_rl/run-qwen35-tbench-torchtitan.sh \
+bash examples/terminal_agent_rl/run-tbench.sh --model qwen35-4b \
   --local "$HOME/.config/vime/tmax-harbor.local.sh" \
   --bundle /path/on/npu/prepared/tmax-2048 -- \
   --rollout-batch-size 32 --n-samples-per-prompt 8 --num-rollout 128 \
@@ -155,7 +155,7 @@ bash examples/terminal_agent_rl/run-qwen35-tbench-torchtitan.sh \
 
 ```bash
 # 执行位置：NPU 服务器（vime-forge 目录）。
-bash examples/terminal_agent_rl/run-qwen35-tbench-torchtitan.sh \
+bash examples/terminal_agent_rl/run-tbench.sh --model qwen35-4b \
   --local "$HOME/.config/vime/tmax-agentenv.local.sh" \
   --bundle /path/on/npu/prepared/tmax-agentenv -- \
   --rollout-batch-size 4 --n-samples-per-prompt 8 --num-rollout 1 \

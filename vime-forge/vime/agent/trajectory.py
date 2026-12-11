@@ -15,6 +15,8 @@ import logging
 from collections.abc import Iterator
 from typing import Any
 
+import numpy as np
+
 from vime.observability.trace_utils import TraceHandle, trace_event
 from vime.utils.types import Sample
 
@@ -37,6 +39,9 @@ class TurnRecord:
     finish_reason: str
     output_log_probs: list[float] = dataclasses.field(default_factory=list)
     ill_formed: bool = False
+    # vLLM returns one route row for every token except the final token in the
+    # complete prompt + output sequence.
+    rollout_routed_experts: np.ndarray | None = None
 
 
 # ===========================================================================
@@ -164,11 +169,13 @@ class _SampleBuilder:
     Each surviving builder yields one Sample.
     """
 
-    def __init__(self, fork_threshold: int) -> None:
+    def __init__(self, fork_threshold: int, *, require_routed_experts: bool = False) -> None:
         self._fork_threshold = fork_threshold
+        self._require_routed_experts = require_routed_experts
         self.tokens: list[int] = []
         self.loss_mask: list[int] = []
         self.logprobs: list[float] = []
+        self.rollout_routed_experts: np.ndarray | None = None
         self.last_response_start_idx: int | None = None
         self.leading_prompt_len: int = 0
 
@@ -202,6 +209,8 @@ class _SampleBuilder:
         turn's prompt tail."""
         assert kind is not DriftKind.FORK, "append_turn called on a builder that would fork"
 
+        route = self._prepare_routed_experts(turn)
+
         is_first_turn = self.last_response_start_idx is None
 
         # --- append this turn's prompt tail (loss_mask=0) ---
@@ -215,6 +224,11 @@ class _SampleBuilder:
         self._append_tokens(
             turn.output_ids, loss_mask=int(trained), logprobs=turn.output_log_probs if trained else None
         )
+
+        # Every snapshot describes the complete sequence at that turn. Keep
+        # the newest complete snapshot; CLEAN, REALIGN and FORK therefore use
+        # the same rule and do not need token-level route splicing.
+        self.rollout_routed_experts = route
 
         if is_first_turn:
             self.leading_prompt_len = len(turn.prompt_ids)
@@ -246,10 +260,18 @@ class _SampleBuilder:
         tokens = list(self.tokens)
         loss_mask = self.loss_mask
         logprobs = self.logprobs
+        routed_experts = self.rollout_routed_experts
         if max_sample_tokens and len(tokens) > max_sample_tokens:
             tokens = tokens[:max_sample_tokens]
             loss_mask = loss_mask[:max_sample_tokens]
             logprobs = logprobs[:max_sample_tokens]
+            if routed_experts is not None:
+                routed_experts = routed_experts[: max(0, max_sample_tokens - 1)]
+        if routed_experts is not None and routed_experts.shape[0] != max(0, len(tokens) - 1):
+            raise ValueError(
+                "Agentic routed-experts length does not match the final Sample tokens: "
+                f"routes={routed_experts.shape[0]}, tokens={len(tokens)}."
+            )
         md = dict(extra_metadata or {})
         sample = Sample(
             index=base_sample.index,
@@ -261,6 +283,7 @@ class _SampleBuilder:
             response_length=len(loss_mask) - start,
             loss_mask=loss_mask[start:],
             rollout_log_probs=logprobs[start:],
+            rollout_routed_experts=routed_experts,
             reward=0.0,
             status=Sample.Status.COMPLETED,
             metadata=md,
@@ -271,6 +294,22 @@ class _SampleBuilder:
             sample.trace = base_sample.trace
         return sample
 
+    def _prepare_routed_experts(self, turn: TurnRecord) -> np.ndarray | None:
+        route = turn.rollout_routed_experts
+        if route is None:
+            if self._require_routed_experts and turn.output_ids:
+                raise ValueError(
+                    "Agentic routing replay requires routed experts for every non-empty generated turn."
+                )
+            return None
+        expected_rows = max(0, len(turn.prompt_ids) + len(turn.output_ids) - 1)
+        if route.shape[0] != expected_rows:
+            raise ValueError(
+                "Agentic routed-experts shape does not match the generated turn: "
+                f"got={tuple(route.shape)}, expected=({expected_rows}, layers, topk)."
+            )
+        return route
+
 
 # ===========================================================================
 # TrajectoryManager
@@ -278,8 +317,14 @@ class _SampleBuilder:
 
 
 class TrajectoryManager:
-    def __init__(self, *, fork_threshold_tokens: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        fork_threshold_tokens: int | None = None,
+        require_routed_experts: bool = False,
+    ) -> None:
         self._fork_threshold: int = 1024 if fork_threshold_tokens is None else fork_threshold_tokens
+        self._require_routed_experts = require_routed_experts
         self._trees: dict[str, MessageNode] = {}
         self._turn_count: dict[str, int] = {}
         self._turn_nodes: dict[str, dict[int, MessageNode]] = {}
@@ -611,7 +656,7 @@ class TrajectoryManager:
             )
 
     def _split_chain_into_builders(
-        self, chain: list[MessageNode], *, sid: str, trace: TraceHandle | None = None
+        self, asst_nodes: list[MessageNode], *, sid: str, trace: TraceHandle | None = None
     ) -> tuple[list[_SampleBuilder], list[list[int | None]]]:
         """Pack the chain's generated turns into per-Sample token builders.
 
@@ -621,8 +666,6 @@ class TrajectoryManager:
         is trained only on the first leaf to claim it; later leaves re-emit it
         as loss_mask=0 context so the shared prefix isn't double-counted.
         """
-        asst_nodes = [n for n in chain if n.role == "assistant" and n.turn is not None]
-
         builders: list[_SampleBuilder] = []
         builder_turn_indices: list[list[int | None]] = []
         for asst_node in asst_nodes:
@@ -661,7 +704,12 @@ class TrajectoryManager:
                 if eligible and not trained:
                     stats["shared_context_turn_visits"] = stats.get("shared_context_turn_visits", 0) + 1
             if not builders or kind is DriftKind.FORK:
-                builders.append(_SampleBuilder(self._fork_threshold))
+                builders.append(
+                    _SampleBuilder(
+                        self._fork_threshold,
+                        require_routed_experts=self._require_routed_experts,
+                    )
+                )
                 builder_turn_indices.append([])
                 append_kind = DriftKind.CLEAN
             else:
@@ -683,6 +731,11 @@ class TrajectoryManager:
     ) -> list[Sample]:
 
         asst_nodes = [n for n in chain if n.role == "assistant" and n.turn is not None]
+        if self._require_routed_experts:
+            # Context exhaustion can create a recorded empty assistant turn,
+            # but it produced neither a token nor a route. Keep the prior
+            # sampled turns in the trajectory and omit this lifecycle-only node.
+            asst_nodes = [n for n in asst_nodes if n.turn.output_ids]
         sources = {str(n.metadata["trajectory_source"]) for n in asst_nodes if n.metadata.get("trajectory_source")}
         agent_roles = {str(n.metadata["agent_role"]) for n in asst_nodes if n.metadata.get("agent_role")}
         md = {
@@ -692,7 +745,7 @@ class TrajectoryManager:
             md["trajectory_source"] = next(iter(sources)) if len(sources) == 1 else sorted(sources)
         if agent_roles:
             md["agent_role"] = next(iter(agent_roles)) if len(agent_roles) == 1 else "mixed"
-        builders, builder_turn_indices = self._split_chain_into_builders(chain, sid=sid, trace=trace)
+        builders, builder_turn_indices = self._split_chain_into_builders(asst_nodes, sid=sid, trace=trace)
         samples: list[Sample] = []
         for builder, turn_indices in zip(builders, builder_turn_indices, strict=True):
             if not builder.has_trained_response():

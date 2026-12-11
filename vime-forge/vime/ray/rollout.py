@@ -4,17 +4,16 @@ import time
 from typing import Any
 
 import ray
-import torch
 
 from vime.backends.vllm_utils.deployment import start_rollout_servers
 from vime.observability import logging_utils
 from vime.observability.logging_utils import configure_logger, init_tracking
 from vime.observability.rollout_data_utils import (
+    collect_rollout_routed_experts,
     load_debug_rollout_data,
     save_debug_rollout_data,
     tensorize_rollout_data_for_training,
     validate_rollout_id_annotated,
-    validate_rollout_routed_experts_for_replay,
 )
 from vime.observability.rollout_metrics import (
     get_grpo_max_cg,
@@ -469,11 +468,8 @@ class RolloutManager:
             train_data["rollout_top_p_token_ids"] = [sample.rollout_top_p_token_ids for sample in samples]
             train_data["rollout_top_p_token_offsets"] = [sample.rollout_top_p_token_offsets for sample in samples]
 
-        if samples[0].rollout_routed_experts is not None:
-            routed_experts = [torch.as_tensor(sample.rollout_routed_experts) for sample in samples]
-            if getattr(self.args, "use_rollout_routing_replay", False):
-                validate_rollout_routed_experts_for_replay(routed_experts, self.args)
-            train_data["rollout_routed_experts"] = routed_experts
+        if getattr(self.args, "use_rollout_routing_replay", False):
+            train_data["rollout_routed_experts"] = collect_rollout_routed_experts(samples, self.args)
 
         if samples[0].train_metadata is not None:
             train_data["metadata"] = [sample.train_metadata for sample in samples]

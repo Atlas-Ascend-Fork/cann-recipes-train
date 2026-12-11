@@ -166,7 +166,7 @@ export VIME_AGENT_TASK_CONDA_SH=''          # TMax 不额外激活 Conda
 export VIME_RL_SAVE_INTERVAL=off            # 本次只验证一次更新，不保存 checkpoint
 ```
 
-`VIME_AGENT_CODEX_MODEL_PROFILE` 设置 Codex 的工具能力。实际推理模型由 `MODEL_PATH` 指定。
+`VIME_AGENT_CODEX_MODEL_PROFILE` 设置 Codex 的工具能力。启动时用 `--model qwen35-4b` 选择模型配置，用 `MODEL_PATH` 指定权重目录。
 
 ### 3.2 启动 TMax 任务的 AgenticRL 训练
 
@@ -177,7 +177,7 @@ export VIME_RL_SAVE_INTERVAL=off            # 本次只验证一次更新，不�
 cd /path/to/cann-recipes-train-rl/vime-forge
 
 RUN_NAME=qwen35-tmax-harbor-4x8-$(date +%Y%m%d-%H%M%S) \
-bash examples/terminal_agent_rl/run-qwen35-tbench-torchtitan.sh \
+bash examples/terminal_agent_rl/run-tbench.sh --model qwen35-4b \
   --local "$HOME/.config/vime/tmax.local.sh" \
   --bundle /data/agenticrl/prepared/tmax-2048 \
   --agent codex \

@@ -64,21 +64,23 @@ configure_agentic_workers() {
 }
 
 configure_task_options() {
+    local model='' model_profile model_options='dsv4|qwen35-4b|qwen35-9b'
     TASK_BUNDLE=''; TASK_AGENT=''; TASK_LAUNCH_ARGS=()
     while (( $# )); do
         case "$1" in
-            --bundle|--agent)
+            --bundle|--agent|--model)
                 need_val "$@"
                 case "$1" in
                     --bundle) TASK_BUNDLE="$2" ;;
                     --agent) TASK_AGENT="$2" ;;
+                    --model) model="$2" ;;
                 esac
                 shift 2 ;;
             --local|--dump-dir|--replay-dir)
                 need_val "$@"; TASK_LAUNCH_ARGS+=("$1" "$2"); shift 2 ;;
             -h|--help)
                 cli_help
-                printf '\nTask options (before --):\n  --bundle <path>    prepared AgenticRL bundle\n  --agent codex|claude_code\n\nThe task comes from the entry script; set VIME_RL_TASK to override it.\n'
+                printf '\nTask options (before --):\n  --model %s (required)\n  --bundle <path>    prepared AgenticRL bundle\n  --agent codex|claude_code\n\nThe task comes from the entry script; set VIME_RL_TASK to override it.\n' "$model_options"
                 exit 0 ;;
             --) TASK_LAUNCH_ARGS+=("$@"); break ;;
             *) TASK_LAUNCH_ARGS+=("$1"); shift ;;
@@ -89,6 +91,45 @@ configure_task_options() {
         singleturn) fail 'This entry runs AgenticRL; single-turn runs use scripts/torchtitan/<model>.sh' ;;
         *) fail "Unknown task: $VIME_RL_TASK" ;;
     esac
+    MODEL="$model"
+    case "$MODEL" in
+        dsv4)
+            AGENTIC_RUN_PREFIX=dsv4
+            AGENTIC_MODEL_SCRIPT=run-dsv4.sh
+            model_profile=DeepSeek-V4
+            AGENTIC_TOOL_CALL_PARSER=deepseek_v4
+            AGENTIC_REASONING_PARSER=deepseek_v4
+            ;;
+        qwen35-4b|qwen35-9b)
+            if [[ "$MODEL" == qwen35-9b ]]; then
+                AGENTIC_RUN_PREFIX=qwen35-9B
+                model_profile=Qwen3.5-9B
+                if [[ "$VIME_RL_TASK" == terminalbench ]]; then
+                    # Entropy guard of the 9B recipe: KL-Cov on the old-actor anchor. TIS joins the
+                    # guard automatically (MODE=async), forming the strict IS factorization
+                    # exp(new-old_actor) * exp(old_actor-rollout) = exp(new-rollout).
+                    export VIME_RL_KL_COV="${VIME_RL_KL_COV:-on}"
+                    # The 9B model entry defaults to four TP=1 rollout engines; 16 concurrent trials
+                    # keeps four sessions per engine and covers the dynamic filter's backfill rounds.
+                    export VIME_RL_TRIAL_CONCURRENCY="${VIME_RL_TRIAL_CONCURRENCY:-16}"
+                    # TMax active-sampling equivalent: drop zero-variance groups after grading and
+                    # backfill until the batch carries signal. Easily-solved pilot tasks score
+                    # [1.0, 1.0] on every resample and would spin the backfill loop until the
+                    # rollout guard expires, so smoke runs can skip it (VIME_RL_DYNAMIC_FILTER=off).
+                    export VIME_RL_DYNAMIC_FILTER="${VIME_RL_DYNAMIC_FILTER:-on}"
+                fi
+            else
+                AGENTIC_RUN_PREFIX=qwen35-4B
+                model_profile=Qwen3.5-4B
+            fi
+            AGENTIC_MODEL_SCRIPT=run-qwen35.sh
+            AGENTIC_TOOL_CALL_PARSER=qwen3_coder
+            AGENTIC_REASONING_PARSER=qwen3
+            ;;
+        '') fail "Specify --model ($model_options)" ;;
+        *) fail "Unknown model: $MODEL (expected $model_options)" ;;
+    esac
+    export VIME_AGENT_CODEX_MODEL_PROFILE="${VIME_AGENT_CODEX_MODEL_PROFILE:-$model_profile}"
     MODE=${MODE:-async}
     EVAL_ON=${EVAL_ON:-off}; SAVE_ON=${SAVE_ON:-off}
     RUN_NAME=${RUN_NAME:-${AGENTIC_RUN_PREFIX:-agenticrl}-${VIME_RL_TASK}-$(date +%Y%m%d-%H%M%S)}
@@ -137,15 +178,15 @@ configure_agentic_runtime() {
 # paths and creates the run. Called by start_run, after the model script.
 prepare_agentic_run() {
     [[ "${AGENTIC_RUNTIME_READY:-0}" != 1 ]] || return 0
-    # Trajectory concurrency is a task limit spread over the rollout engines. An
-    # explicit SERVER_CONCURRENCY keeps the model value; CLI arguments still win.
+    # Spread the task's trajectory concurrency over the rollout engines unless
+    # SERVER_CONCURRENCY is set. CLI arguments still win.
     if [[ -z "${SERVER_CONCURRENCY:-}" ]]; then
         local engines=$((ROLLOUT_GPUS / VLLM_RANKS_PER_ENGINE))
         (( engines > 0 )) || fail 'Rollout devices must cover at least one inference engine'
         SERVER_CONCURRENCY=$((VIME_RL_TRIAL_CONCURRENCY / engines))
         (( SERVER_CONCURRENCY > 0 )) || fail 'Trajectory concurrency must cover the rollout engine count'
-        AGENTIC_ARGS+=(--vllm-server-concurrency "$SERVER_CONCURRENCY")
     fi
+    AGENTIC_ARGS+=(--vllm-server-concurrency "$SERVER_CONCURRENCY")
     check_agentic_paths
     initialize_agentic_run
     configure_agentic_workers

@@ -17,6 +17,7 @@
 # Copy it outside the repository as agenticrl.local.sh, replace the placeholder paths
 # and addresses, and load it with --local. It needs no second env file to be sourced:
 # this file only declares configuration, it does not activate environments or start services.
+# Select the model with --model on the launch command.
 
 # Load it from the SWE or Terminal AgenticRL entry; the entry declares its task.
 # Single-turn training uses the model entry directly, where the task is singleturn
@@ -36,14 +37,15 @@ export VIME_VLLM_ENV=/path/to/envs/rollout
 # export VIME_VLLM_EXECUTABLE="$VIME_VLLM_ENV/bin/vllm"
 export VIME_CANN_HOME=/path/to/cann
 export VIME_NNAL_HOME=/path/to/atb  # ATB install directory, activated by the shared launcher
-export MODEL_PATH=/path/to/models/Qwen3.5-4B
+export VIME_MODEL_ROOT=/path/to/models
+# export MODEL_PATH=/path/to/model  # Override the selected model's checkpoint directory.
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export MASTER_ADDR=192.0.2.1  # an address the Ray processes can reach on this host
 
 # Device placement and the training recipe are shell variables of the model entry;
-# they do not use VIME_RL_* names. To reproduce training TP=4, DP=1 with four TP=1
-# inference engines at CP=1, set the group below explicitly. The device count has to agree
-# with ASCEND_RT_VISIBLE_DEVICES.
+# they do not use VIME_RL_* names. For Qwen3.5-4B, to reproduce training TP=4, DP=1
+# with four TP=1 inference engines at CP=1, set the group below explicitly.
+# The device count has to agree with ASCEND_RT_VISIBLE_DEVICES.
 # export TRAIN_TP=4 TRAIN_DP=1 TRAIN_CP=1 ROLLOUT_GPUS=4 VLLM_RANKS_PER_ENGINE=1
 # export MAX_TOKENS_PER_GPU=32768
 # Qwen3.5 CP=4 alternative, still using four training devices:

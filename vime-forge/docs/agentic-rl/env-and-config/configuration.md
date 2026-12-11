@@ -2,8 +2,10 @@
 
 本文说明 SWE-Gym 与 Terminal／TMax 共用的配置入口、环境变量和参数覆盖规则。两个任务的训练入口如下。
 
-- [SWE-Gym 训练入口](../../../examples/swe_agent_rl/run-qwen35-4B-swegym-torchtitan.sh)
-- [Terminal／TMax 训练入口](../../../examples/terminal_agent_rl/run-qwen35-tbench-torchtitan.sh)（默认 Qwen3.5-4B，`--model qwen35-9b` 切换到 9B）
+- [SWE-Gym 训练入口](../../../examples/swe_agent_rl/run-swegym.sh)
+- [Terminal／TMax 训练入口](../../../examples/terminal_agent_rl/run-tbench.sh)
+
+两个入口都要求在 `--` 前传入 `--model dsv4`、`--model qwen35-4b` 或 `--model qwen35-9b`。
 
 下文列出**通过这两个任务入口启动**时的默认值；单轮 RL 和独立导入 Python 模块的默认值见各自启动脚本。
 
@@ -19,7 +21,7 @@
 | --- | --- |
 | 外部 `.local.sh` | Python、CANN、ATB、模型路径、NPU 分配、Agent 安装包、模型回调地址，以及确有需要的机器配置覆盖 |
 | 外部 `sandboxes.json` | 沙箱服务地址、凭据文件路径、CPU 沙箱服务器连接、资源限制、容量和准备并发 |
-| 入口选项 `--bundle`、`--agent` | 选择本次任务的数据包和智能体 |
+| 入口选项 `--model`、`--bundle`、`--agent` | 选择模型、任务数据包和智能体 |
 | `--` 后的原生训练参数 | Batch、采样数、训练长度、学习率、路由策略和推理请求容量 |
 
 配置模板分别为 [agenticrl.local.sh.example](../../../examples/common/agenticrl.local.sh.example) 和 [sandboxes.json.example](../../../examples/common/sandboxes.json.example)。以下命令在 **NPU 服务器的 `vime-forge` 目录**执行：
@@ -67,7 +69,7 @@ OVERRIDE_ARGS=(
 
 ### 3.1 环境目录与模型
 
-在第 1 节创建的 `.local.sh` 中填写训练和推理 Python 环境、CANN 和 ATB 安装目录，以及模型权重路径 `MODEL_PATH`。容器部署使用容器内可见的路径。单轮 RL 与 AgenticRL 共用这些配置，填写方式见[公共机器配置样例](../../../scripts/torchtitan/common/local.sh.example)。机器默认值见 [default.sh](../../../scripts/torchtitan/common/default.sh)，Python、Ray 和 vLLM 的执行路径由[公共启动器](../../../scripts/torchtitan/common/launcher.sh)推导。
+在第 1 节创建的 `.local.sh` 中填写训练和推理 Python 环境、CANN 和 ATB 安装目录，以及模型目录 `VIME_MODEL_ROOT`。启动脚本从该目录下选择 `--model` 对应的权重目录，也可设置 `MODEL_PATH` 指定完整路径。容器部署使用容器内可见的路径。单轮 RL 与 AgenticRL 共用这些配置，填写方式见[公共机器配置样例](../../../scripts/torchtitan/common/local.sh.example)。机器默认值见 [default.sh](../../../scripts/torchtitan/common/default.sh)，Python、Ray 和 vLLM 的执行路径由[公共启动器](../../../scripts/torchtitan/common/launcher.sh)推导。
 
 AgenticRL 使用 `python3` 解析任务配置和沙箱 JSON。需要指定解析器时，在同一份 `.local.sh` 中设置 `VIME_JSON_PYTHON`。
 
@@ -94,7 +96,7 @@ SWE-Gym 和 Terminal／TMax 的训练示例均使用 CP=1。模型支持的 CP �
 
 ### 4.2 训练参数优先使用命令行
 
-下表参数放在入口命令的 `--` 后，也可以写入 `OVERRIDE_ARGS`。这些参数与单轮 RL 共享，下表列出当前两个任务入口的默认值。
+下表参数放在入口命令的 `--` 后，也可以写入 `OVERRIDE_ARGS`。这些参数与单轮 RL 共享，下表列出两个任务使用 `--model qwen35-4b` 时的默认值。
 
 | 用途 | 参数 | 当前默认值 |
 | --- | --- | --- |
@@ -257,7 +259,7 @@ checkpoint 默认位于 `$OUTPUT_DIR/checkpoints`，启用保存时保留最近 
 
 ## 9. 检查最终配置
 
-先填写外部 local 文件和沙箱 JSON。启动时通过 `--local` 读取机器配置、通过 `--bundle` 选择数据包；实验参数写在 `--` 后。
+先填写外部 local 文件和沙箱 JSON。启动时通过 `--model` 选择模型、通过 `--local` 读取机器配置、通过 `--bundle` 选择数据包；实验参数写在 `--` 后。
 
 如需单独查看任务配置，在 vime-forge 目录执行：
 

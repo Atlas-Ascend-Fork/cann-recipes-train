@@ -13,7 +13,9 @@ protocols handle identically.
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
+import io
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -21,6 +23,7 @@ from contextlib import nullcontext
 from typing import Any
 
 import aiohttp
+import numpy as np
 from aiohttp import web
 
 from vime.agent.model_profile import ModelProfile
@@ -176,6 +179,7 @@ class BaseAdapter:
         model_profile: ModelProfile | None = None,
         max_turns_per_sid: int | None = None,
         fork_threshold_tokens: int | None = None,
+        require_routed_experts: bool = False,
         debug_callback: Callable[..., None] | None = None,
         turn_provider: Callable[..., Any] | None = None,
     ) -> None:
@@ -195,9 +199,10 @@ class BaseAdapter:
 
         # one manager shared across all sids; per-sid trees live inside it.
         # fork_threshold_tokens left None means the manager uses its own default.
-        mgr_kwargs: dict[str, int] = {}
+        mgr_kwargs: dict[str, Any] = {}
         if fork_threshold_tokens is not None:
             mgr_kwargs["fork_threshold_tokens"] = fork_threshold_tokens
+        mgr_kwargs["require_routed_experts"] = require_routed_experts
         self.manager = TrajectoryManager(**mgr_kwargs)
 
         self.debug_callback: Callable[..., None] | None = debug_callback
@@ -763,6 +768,42 @@ def _tokens_and_logprobs_from_choice(choice: dict) -> tuple[list[int], list[floa
     return tids, [0.0] * len(tids)
 
 
+def _routed_experts_from_choice(choice: dict) -> np.ndarray | None:
+    """Decode the optional base64 ``.npy`` routing snapshot returned by vLLM."""
+    encoded = choice.get("routed_experts")
+    if encoded is None:
+        return None
+    if not isinstance(encoded, str):
+        raise ValueError("vLLM routed_experts must be a base64 string or null")
+    try:
+        raw = base64.b64decode(encoded.encode("ascii"), validate=True)
+        routed = np.load(io.BytesIO(raw), allow_pickle=False)
+    except (ValueError, OSError) as exc:
+        raise ValueError("Invalid vLLM routed_experts payload") from exc
+    if routed.ndim != 3:
+        raise ValueError(f"vLLM routed_experts must be rank-3, got shape={routed.shape}")
+    if routed.dtype.kind not in "iu":
+        raise ValueError(f"vLLM routed_experts requires integer expert ids, got {routed.dtype}")
+    bounds = np.iinfo(np.int32)
+    if routed.size and (int(routed.min()) < bounds.min or int(routed.max()) > bounds.max):
+        raise ValueError("vLLM routed_experts expert ids exceed the int32 range")
+    return np.ascontiguousarray(routed.astype(np.int32, copy=False))
+
+
+def _turn_record_from_choice(prompt_ids: list[int], choice: dict) -> TurnRecord:
+    """Convert one vLLM choice into the adapter's turn-level record."""
+    output_ids, output_log_probs = _tokens_and_logprobs_from_choice(choice)
+    finish_reason = choice.get("finish_reason")
+    finish = finish_reason if isinstance(finish_reason, str) and finish_reason else "stop"
+    return TurnRecord(
+        prompt_ids=list(prompt_ids),
+        output_ids=output_ids,
+        finish_reason=finish,
+        output_log_probs=output_log_probs,
+        rollout_routed_experts=_routed_experts_from_choice(choice),
+    )
+
+
 async def call_vllm_generate(
     prompt_ids: list[int],
     session: Any,
@@ -819,9 +860,7 @@ async def call_vllm_generate(
         with request_trace as span:
             data = await _request_vllm_generation(adapter, payload, headers, timeout, session_id, span)
         choice = (data.get("choices") or [{}])[0]
-        output_ids, output_log_probs = _tokens_and_logprobs_from_choice(choice)
-        fr = choice.get("finish_reason")
-        finish = fr if isinstance(fr, str) and fr else "stop"
+        turn = _turn_record_from_choice(prompt_ids, choice)
     except (asyncio.CancelledError, aiohttp.ClientError, asyncio.TimeoutError) as e:
         # vLLM ``/inference/v1/generate`` has no per-request HTTP abort endpoint.
         # Cancelling the in-flight task tears down the aiohttp request, which drops
@@ -839,12 +878,7 @@ async def call_vllm_generate(
             task.cancel()
         raise
 
-    return TurnRecord(
-        prompt_ids=list(prompt_ids),
-        output_ids=output_ids,
-        finish_reason=finish,
-        output_log_probs=output_log_probs,
-    )
+    return turn
 
 
 async def _request_vllm_generation(adapter, payload, headers, timeout, session_id, span):

@@ -18,7 +18,7 @@
 
 同时确认 NPU 到 CPU 的控制连接、沙箱到 NPU 的模型回调，以及沙箱到安装包服务的下载连接分别可用。启动脚本不负责建立隧道、下载全量任务镜像或部署安装包服务。
 
-SWE 任务 (`swegym`) 的样例训练入口为 [run-qwen35-4B-swegym-torchtitan.sh](../../../examples/swe_agent_rl/run-qwen35-4B-swegym-torchtitan.sh)。然后复用 [run-qwen35.sh](../../../scripts/torchtitan/run-qwen35.sh) 和 TorchTitan 公共 launcher。
+SWE 任务 (`swegym`) 的训练入口是 [run-swegym.sh](../../../examples/swe_agent_rl/run-swegym.sh)。`--model dsv4` 加载 [run-dsv4.sh](../../../scripts/torchtitan/run-dsv4.sh)，`--model qwen35-4b` 或 `--model qwen35-9b` 加载 [run-qwen35.sh](../../../scripts/torchtitan/run-qwen35.sh)。两者共用 TorchTitan 启动器。
 
 ## 2. AgenticRL 外部配置
 
@@ -116,7 +116,7 @@ tmux new-session -s swe-harbor
 ```bash
 # 执行位置：NPU 服务器的上述 tmux 会话。
 cd /path/to/cann-recipes-train-rl/vime-forge
-bash examples/swe_agent_rl/run-qwen35-4B-swegym-torchtitan.sh \
+bash examples/swe_agent_rl/run-swegym.sh --model qwen35-4b \
   --local "$HOME/.config/vime/swe-harbor.local.sh" \
   --bundle /path/on/npu/prepared/swegym-bundle -- \
   --rollout-batch-size 32 --n-samples-per-prompt 8 --num-rollout 18 \
@@ -142,7 +142,7 @@ bash examples/swe_agent_rl/run-qwen35-4B-swegym-torchtitan.sh \
 
 ```bash
 # 执行位置：NPU 服务器（vime-forge 目录，可在独立 tmux 中执行）。
-bash examples/swe_agent_rl/run-qwen35-4B-swegym-torchtitan.sh \
+bash examples/swe_agent_rl/run-swegym.sh --model qwen35-4b \
   --local "$HOME/.config/vime/swe-harbor.local.sh" \
   --bundle /path/on/npu/prepared/swegym-bundle -- \
   --rollout-batch-size 4 --n-samples-per-prompt 8 --num-rollout 1 \
@@ -161,7 +161,7 @@ bash examples/swe_agent_rl/run-qwen35-4B-swegym-torchtitan.sh \
 
 ```bash
 # 执行位置：NPU 服务器（vime-forge 目录）。
-bash examples/swe_agent_rl/run-qwen35-4B-swegym-torchtitan.sh \
+bash examples/swe_agent_rl/run-swegym.sh --model qwen35-4b \
   --local "$HOME/.config/vime/swe-agentenv.local.sh" \
   --bundle /path/on/npu/prepared/swegym-agentenv -- \
   --rollout-batch-size 32 --n-samples-per-prompt 8 --num-rollout 18 \

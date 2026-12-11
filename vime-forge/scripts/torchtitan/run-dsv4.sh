@@ -35,8 +35,10 @@
 # recipe named by RECIPE_ARGS.
 set -euo pipefail
 
-source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)/common/launcher.sh"
-configure_run "$@"
+if [[ "${RUN_CONFIGURED:-0}" != 1 ]]; then
+    source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)/common/launcher.sh"
+    configure_run "$@"
+fi
 
 ENABLE_OPD=${ENABLE_OPD:-0}
 TEACHER_MODEL=${TEACHER_MODEL:-}
@@ -48,8 +50,8 @@ VLLM_CONFIG=${VLLM_CONFIG:-}
 # are both taken from it.
 SEQ_LEN=${SEQ_LEN:-4096}
 MAX_RESPONSE_LEN=${MAX_RESPONSE_LEN:-3072}      # must stay below SEQ_LEN; the launcher checks
-ROLLOUT_BATCH=128
-N_SAMPLES=8
+ROLLOUT_BATCH=${ROLLOUT_BATCH:-128}
+N_SAMPLES=${N_SAMPLES:-8}
 GLOBAL_BATCH=$(( ROLLOUT_BATCH * N_SAMPLES ))
 
 # Training and rollout cards. launcher.sh derives these three for a multi-node
@@ -78,6 +80,9 @@ fi
 
 ENABLE_MXFP4=${ENABLE_MXFP4:-0}
 
+export MODEL_PATH="${MODEL_PATH:-${VIME_MODEL_ROOT}/DeepSeek-V4-Flash-MXFP8/}"
+PROMPT_DATA=${PROMPT_DATA:-${VIME_DATA_ROOT}/dapo-math-17k/dapo-math-17k.jsonl}
+
 # Training and rollout run on disjoint cards; the sum should not exceed the
 # visible ones (ASCEND_RT_VISIBLE_DEVICES, set in common/local.sh).
 PLACEMENT_ARGS=(
@@ -89,8 +94,8 @@ PLACEMENT_ARGS=(
 CKPT_ARGS=(
    # --ref-load is the frozen reference model. No --load: an empty --save directory
    # seeds from --hf-checkpoint, a non-empty one resumes from its largest step.
-   --hf-checkpoint "${VIME_MODEL_ROOT}/DeepSeek-V4-Flash-MXFP8/"
-   --ref-load      "${VIME_MODEL_ROOT}/DeepSeek-V4-Flash-MXFP8/"
+   --hf-checkpoint "$MODEL_PATH"
+   --ref-load      "$MODEL_PATH"
 )
 add_when SAVE_ON on CKPT_ARGS -- \
    --save "${CKPT_DIR}" \
@@ -99,23 +104,25 @@ add_when SAVE_ON on CKPT_ARGS -- \
                                   #   mid-write, so an older one has to survive.
 
 ROLLOUT_ARGS=(
-   --prompt-data "${VIME_DATA_ROOT}/dapo-math-17k/dapo-math-17k.jsonl"
+   --prompt-data "$PROMPT_DATA"
    --input-key prompt
    --label-key label
-   --apply-chat-template
    --rollout-shuffle
    --balance-data
-   --rm-type math
    --num-rollout 200
    --rollout-batch-size ${ROLLOUT_BATCH}
    --n-samples-per-prompt ${N_SAMPLES}
-   --global-batch-size ${GLOBAL_BATCH}
    --rollout-temperature 1
    --rollout-max-response-len "${MAX_RESPONSE_LEN}"
    --rollout-max-context-len "${SEQ_LEN}"
 )
-add_when DUMP_DIR nonempty ROLLOUT_ARGS -- --save-debug-rollout-data "${DUMP_DIR}/{rollout_id}.pt"
-add_when REPLAY_DIR nonempty ROLLOUT_ARGS -- --load-debug-rollout-data "${REPLAY_DIR}/{rollout_id}.pt"
+if [[ "$VIME_RL_TASK" == singleturn ]]; then
+   ROLLOUT_ARGS+=(--apply-chat-template --rm-type math --global-batch-size "$GLOBAL_BATCH")
+   add_when DUMP_DIR nonempty ROLLOUT_ARGS -- --save-debug-rollout-data "${DUMP_DIR}/{rollout_id}.pt"
+   add_when REPLAY_DIR nonempty ROLLOUT_ARGS -- --load-debug-rollout-data "${REPLAY_DIR}/{rollout_id}.pt"
+else
+   ROLLOUT_ARGS+=(--num-steps-per-rollout 1)
+fi
 
 VLLM_ARGS=(
    --vllm-compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'

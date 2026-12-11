@@ -1,5 +1,6 @@
 import logging
 import os
+from functools import partial
 
 import torch
 
@@ -228,7 +229,14 @@ def register_routing_replay(module):
 # ============================================================================
 
 
-def _routing_replay_forward_hook(module, inputs, output):
+def _routing_replay_forward_hook(
+    module,
+    inputs,
+    output,
+    *,
+    mask_placeholder_scores=False,
+    keep_placeholder_ids=False,
+):
     """forward_hook: replace topk_expert_ids with recorded indices in replay mode.
 
     Reads ROUTING_REPLAY_STAGE env var:
@@ -247,13 +255,13 @@ def _routing_replay_forward_hook(module, inputs, output):
     """
     stage = os.environ.get("ROUTING_REPLAY_STAGE", "fallthrough")
     if stage not in ("replay_forward", "replay_backward"):
-        return  # fallthrough / record: original output
+        return output  # fallthrough / record: original output
 
     replay = getattr(module, "routing_replay", None)
     if replay is None:
-        return
+        return output
 
-    topk_scores, topk_expert_ids, full_scores = output
+    _, topk_expert_ids, full_scores = output
 
     if stage == "replay_forward":
         new_ids = replay.pop_forward()
@@ -276,11 +284,17 @@ def _routing_replay_forward_hook(module, inputs, output):
         denominator = new_scores.sum(dim=-1, keepdim=True) + 1e-20
         new_scores = new_scores / denominator
     new_scores = new_scores * getattr(module, "route_scale", 1.0)
+    if mask_placeholder_scores:
+        placeholder_rows = new_ids.eq(0).all(dim=-1, keepdim=True)
+        new_scores = new_scores.masked_fill(placeholder_rows, 0)
+        if not keep_placeholder_ids:
+            # Local and AllToAll count distinct assignments, including zero-weight slots.
+            new_ids = torch.where(placeholder_rows, topk_expert_ids.to(new_ids.dtype), new_ids)
 
     return (new_scores, new_ids, full_scores)
 
 
-def apply_routing_replay_patch(model):
+def apply_routing_replay_patch(model, *, mask_placeholder_scores=False):
     """Register a RoutingReplay instance + forward_hook on each TokenChoiceTopKRouter.
 
     This is the torchtitan equivalent of the megatron patch
@@ -288,13 +302,25 @@ def apply_routing_replay_patch(model):
     auto-appends to all_routing_replays. Called before parallelize_fn; parallelize
     does not change module identity, so hooks remain effective after parallelization.
     """
-    from torchtitan.models.common.moe import TokenChoiceTopKRouter
+    from torchtitan.models.common.moe import MoE, TokenChoiceTopKRouter
 
+    routers_with_skipping_dispatcher = set()
+    if mask_placeholder_scores:
+        for layer in model.modules():
+            if isinstance(layer, MoE) and getattr(
+                layer.routed_experts.token_dispatcher, "skips_routing_replay_placeholders", False
+            ):
+                routers_with_skipping_dispatcher.add(layer.router)
     count = 0
     for module in model.modules():
         if isinstance(module, TokenChoiceTopKRouter):
+            hook = partial(
+                _routing_replay_forward_hook,
+                mask_placeholder_scores=mask_placeholder_scores,
+                keep_placeholder_ids=module in routers_with_skipping_dispatcher,
+            )
             module.routing_replay = RoutingReplay()
-            module.register_forward_hook(_routing_replay_forward_hook)
+            module.register_forward_hook(hook)
             count += 1
     if count == 0:
         logger.warning(

@@ -16,7 +16,7 @@
 
 ## 代码入口
 
-- [训练入口](run-qwen35-tbench-torchtitan.sh)：选择任务并调用公共 Qwen3.5 启动脚本；默认 Qwen3.5-4B，`--model qwen35-9b` 切换到 9B（默认 TP=2/DP=2 训练、4 个 TP=1 推理引擎，并默认开启 KL-Cov 熵护栏与动态采样过滤）。
+- [训练入口](run-tbench.sh)：选择任务，通过 `--model dsv4`、`--model qwen35-4b` 或 `--model qwen35-9b` 调用对应的模型脚本。Qwen3.5-9B 默认使用 TP=2/DP=2 训练、4 个 TP=1 推理引擎，并开启 KL-Cov 熵护栏与动态采样过滤。
 - [轨迹生成器](generate.py)：执行任务并将轨迹交给训练框架。
 - [公共脚本与配置模板](../common/)：两个任务共用的配置解析及样例。
 
