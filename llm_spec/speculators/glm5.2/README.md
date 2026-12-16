@@ -78,7 +78,7 @@ cp $SAMPLE/scripts/route_rank_endpoints_glm5_2.py \
 mkdir -p utils
 cp $SAMPLE/utils/opb_regen_to_tokenized_jsonl.py \
    $SAMPLE/utils/derotate_draft_weights.py utils/
-cp $SAMPLE/../utils/endpoint_routes.py utils/
+cp "$SAMPLE/../utils/endpoint_routes.py" "$SAMPLE/../utils/select_cmb_chinese_prompts.py" utils/
 ```
 
 ## 5. 环境准备
@@ -177,7 +177,7 @@ pip install modelscope
 modelscope download --dataset CMBTech/CMB-Eagle-Mix-330k --local_dir ./data/cmb
 
 # 从 33w 条中挑出中文 prompt 前 10w（按中文占比降序，占比阈值 24%，只取首个 human 轮）
-python ../utils/select_cmb_chinese_prompts.py \
+python utils/select_cmb_chinese_prompts.py \
     --src ./data/cmb/cmb_eagle_mix_330k.jsonl \
     --out ./data/cmb_zh_prompt_100k.jsonl \
     --min-zh-ratio 0.24 \

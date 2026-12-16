@@ -73,10 +73,10 @@ pip install mooncake-transfer-engine-npu==0.3.11.post1
 
 # 4. 将样例启动脚本拷入仓库 scripts/，数据工具拷入 utils/
 SAMPLE=../cann-recipes-train/llm_spec/speculators/qwen3.8_27b
-cp $SAMPLE/scripts/*.sh $SAMPLE/scripts/*.py scripts/
+cp "$SAMPLE"/scripts/*.sh "$SAMPLE"/scripts/*.py "$SAMPLE"/scripts/train_config_qwen3.8_27b.yaml scripts/
 mkdir -p utils
-cp $SAMPLE/utils/*.py utils/
-cp $SAMPLE/../utils/endpoint_routes.py utils/
+cp "$SAMPLE"/utils/*.py utils/
+cp "$SAMPLE/../utils/endpoint_routes.py" "$SAMPLE/../utils/select_cmb_chinese_prompts.py" utils/
 ```
 
 ## 5. 环境准备
@@ -194,14 +194,14 @@ python -m speculators regenerate-responses \
     --max-retries 3
 ```
 
-中文数据取自 [CMBTech/CMB-Eagle-Mix-330k](https://www.modelscope.cn/datasets/CMBTech/CMB-Eagle-Mix-330k)（ModelScope，Apache-2.0，33w 条中英混合，其中文部分即 swift/Chinese-Qwen3-235B-Thinking-2507-Distill-data-110k-SFT 蒸馏数据），用 `../utils/select_cmb_chinese_prompts.py`（speculators/utils/ 共用脚本）按**「中文占比 >= 0.24、分母=总字符数」降序取前 10w**（每条只取第一个 human 轮作 prompt）。
+中文数据取自 [CMBTech/CMB-Eagle-Mix-330k](https://www.modelscope.cn/datasets/CMBTech/CMB-Eagle-Mix-330k)（ModelScope，Apache-2.0，33w 条中英混合，其中文部分即 swift/Chinese-Qwen3-235B-Thinking-2507-Distill-data-110k-SFT 蒸馏数据），用 `utils/select_cmb_chinese_prompts.py` 按**「中文占比 >= 0.24、分母=总字符数」降序取前 10w**（每条只取第一个 human 轮作 prompt）。
 
 ```bash
 pip install modelscope
 modelscope download --dataset CMBTech/CMB-Eagle-Mix-330k --local_dir ./data/cmb
 
 # 筛出中文 prompt（只取首个 human 轮；输出每行一个 {"prompt": ...}）
-python ../utils/select_cmb_chinese_prompts.py \
+python utils/select_cmb_chinese_prompts.py \
     --src ./data/cmb/cmb_eagle_mix_330k.jsonl \
     --out ./data/cmb_zh_prompt_100k.jsonl \
     --min-zh-ratio 0.24 \
