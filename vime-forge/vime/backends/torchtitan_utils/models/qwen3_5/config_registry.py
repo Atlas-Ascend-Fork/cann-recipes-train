@@ -140,6 +140,11 @@ def vime_qwen36_27b_cp() -> Trainer.Config:
     return _qwen35_config("27B", tie_word_embeddings=False, context_parallel=True)
 
 
+def vime_qwen38_27b_cp() -> Trainer.Config:
+    """Dense Qwen3.8-27B text training with Ascend CP and separate embeddings."""
+    return _qwen35_config("27B", tie_word_embeddings=False, context_parallel=True)
+
+
 # -- multimodal (vision) recipes -------------------------------------------------------------
 @vision_recipe(vision_inputs.bind)
 def vime_qwen35_4b_vl() -> Trainer.Config:

@@ -19,7 +19,8 @@ from __future__ import annotations
 import importlib
 import os
 
-from examples.cann_bench_single_turn.config import add_example_arguments, resolve_run_settings
+from npu_opgen.rl.cann_bench_evaluator.scoring import create_scorer
+from npu_opgen.rl.cann_bench_single_turn.config import add_example_arguments, resolve_run_settings
 
 
 WORKER_ENVIRONMENT_NAMES = (
@@ -92,6 +93,7 @@ def main():
     from vime.utils.arguments import parse_args
 
     args = resolve_run_settings(parse_args(add_custom_arguments=add_example_arguments))
+    args.cann_scorer = create_scorer(**args.cann_scoring)
     entrypoint = os.environ.get("TRAIN_ENTRYPOINT", "train_async.py")
     if args.debug_rollout_only:
         entrypoint = "train.py"
@@ -108,14 +110,14 @@ def main():
     ray.init(**ray_options)
     evaluator = None
     if args.cann_single_turn["async_evaluation"]:
-        from examples.cann_bench_single_turn.deferred_evaluation import start
+        from npu_opgen.rl.cann_bench_single_turn.deferred_evaluation import start
 
         evaluator = start(args, entrypoint)
     try:
         importlib.import_module(entrypoint.removesuffix(".py")).train(args)
     finally:
         if evaluator is not None:
-            from examples.cann_bench_single_turn.deferred_evaluation import stop
+            from npu_opgen.rl.cann_bench_single_turn.deferred_evaluation import stop
 
             stop(evaluator)
 

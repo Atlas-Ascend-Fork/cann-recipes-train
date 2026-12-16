@@ -12,7 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Framework options remain CLI arguments. Only task-specific settings live here.
+vllm_additional_config:
+  weight_nz_mode: 0
+  scheduler_config:
+    short_request_first_config:
+      enabled: true
+      threshold: 12000
+      long_max_wait_ms: 3000
+
 cann_evaluator:
   url: null  # Set here or export CANN_EVAL_URL; run.py snapshots it for workers.
   poll_interval: 5.0
@@ -24,11 +31,15 @@ cann_evaluator:
   queue_retries: 1
 
 cann_scoring:
-  function_path: examples.cann_bench_evaluator.scoring.score_result
+  function_path: npu_opgen.rl.cann_bench_evaluator.scoring.ScoreResult
+  speedup_reward: piecewise_speedup  # 还可选 box_cox / bounded_ratio / kernelvault。
+  full_accuracy_bonus: 0.2  # 精度全对加分；0 关闭。
+  speedup_cap: 4.0  # 默认分段曲线下，单个用例到 4× 拿满 1.30 性能分，再快也不加分。
+  performance_accuracy: any_pass  # 至少通过一个用例就计性能分；full 表示只给全对的结果计分。
 
 cann_single_turn:
   alias: vime-cann-single-turn
   archive_dir: null  # The launcher sets CANN_ARCHIVE_DIR; run.py snapshots it.
   eval_url: null  # Optional separate v1 service; eval remains blocking.
-  thinking_close_reward: false  # Compile success + finite nonzero </think> logprob: +0.05.
+  thinking_close_reward: 0.05  # 编译成功且主动闭合 </think> 时加分；0 关闭。
   async_evaluation: false  # Overlap this batch's evaluation with the next generation; no local evaluation queue.

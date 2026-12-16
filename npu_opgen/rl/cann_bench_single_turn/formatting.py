@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from examples.cann_bench_evaluator.submission import (
+from npu_opgen.rl.cann_bench_evaluator.submission import (
     get_submission_fields,
     parse_submission,
     serialize_submission,

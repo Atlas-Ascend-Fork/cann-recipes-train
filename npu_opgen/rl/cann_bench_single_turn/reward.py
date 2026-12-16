@@ -21,12 +21,12 @@ import logging
 import math
 import time
 
-from examples.cann_bench_evaluator import EvaluationResult, evaluate_submission
-from examples.cann_bench_evaluator.client import HTTPError
-from examples.cann_bench_evaluator.scoring import validate_score
 from vime.utils.types import Sample
 
-from .config import scoring_settings, settings
+from npu_opgen.rl.cann_bench_evaluator import EvaluationResult, evaluate_submission
+from npu_opgen.rl.cann_bench_evaluator.client import HTTPError
+from npu_opgen.rl.cann_bench_evaluator.scoring import validate_score
+from .config import settings
 from .rollout_jsonl import archive_final
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,6 @@ logger = logging.getLogger(__name__)
 FORMAT_RECOVERY_PENALTY = 0.05
 POLICY_FAILURE_REWARD = -0.1
 REPETITIVE_OUTPUT_REWARD = -1.0
-THINKING_CLOSE_BONUS = 0.05
 
 
 def _thinking_close_token_id(args):
@@ -48,7 +47,7 @@ def _thinking_close_token_id(args):
     return int(ids[0])
 
 
-def _thinking_close_bonus(args, sample, result, *, enabled, token_id=None):
+def _thinking_close_bonus(args, sample, result, *, amount, token_id=None):
     metadata = sample.metadata
     metadata.update(thinking_close_bonus=0.0, thinking_close_bonus_applied=False)
 
@@ -56,7 +55,7 @@ def _thinking_close_bonus(args, sample, result, *, enabled, token_id=None):
         metadata["thinking_close_bonus_skip_reason"] = reason
         return 0.0
 
-    if not enabled:
+    if amount == 0:
         return skip("disabled")
     if result is None:
         return skip("model_policy_failure")
@@ -92,11 +91,11 @@ def _thinking_close_bonus(args, sample, result, *, enabled, token_id=None):
     if logprob == 0.0:
         return skip("zero_logprob")
     metadata.update(
-        thinking_close_bonus=THINKING_CLOSE_BONUS,
+        thinking_close_bonus=amount,
         thinking_close_bonus_applied=True,
         thinking_close_bonus_skip_reason=None,
     )
-    return THINKING_CLOSE_BONUS
+    return amount
 
 
 async def _evaluate_sample(config, metadata, *, on_submitted=None):
@@ -134,7 +133,7 @@ async def _reward_one(args, sample, *, thinking_close_token_id=None, on_submitte
     if "single_turn_submission" not in metadata:
         raise ValueError("CANN reward requires prepare_sample via --rollout-sample-hook-path")
     config, task = settings(args, evaluation=metadata["single_turn_evaluation"])
-    scorer, scoring_info = scoring_settings(args)
+    scoring_info = dict(args.cann_scoring)
     metadata["scoring"] = scoring_info
     failures = metadata["single_turn_policy_failures"]
     result = None
@@ -153,7 +152,7 @@ async def _reward_one(args, sample, *, thinking_close_token_id=None, on_submitte
             reward, breakdown = 0.0, {}
         else:
             try:
-                score = validate_score(scorer(result))
+                score = validate_score(args.cann_scorer.score(result))
             except Exception as exc:
                 scoring_info["error"] = f"{type(exc).__name__}: {exc}"
                 metadata["single_turn_reward"] = None
@@ -165,7 +164,7 @@ async def _reward_one(args, sample, *, thinking_close_token_id=None, on_submitte
             scoring_info.update(reward=score.reward, components=dict(score.components))
             reward, breakdown = score.reward, dict(score.components)
     bonus = _thinking_close_bonus(
-        args, sample, result, enabled=task.thinking_close_reward, token_id=thinking_close_token_id
+        args, sample, result, amount=task.thinking_close_reward, token_id=thinking_close_token_id
     )
     breakdown["thinking_close_bonus"] = bonus
     if result is not None and not (result.infrastructure_failure or result.retryable):

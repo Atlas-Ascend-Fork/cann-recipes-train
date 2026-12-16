@@ -13,13 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# 8-NPU node: 4 training NPUs (DP shard=1, CP=4) + 4 rollout NPUs (TP=4).
+# 8-NPU node: 4 training NPUs (DP shard=2, CP=2) + 4 rollout NPUs (TP=4).
 set -euo pipefail
-export TITAN_CONFIG="${TITAN_CONFIG:-vime_qwen35_9b_cp}"
+export TITAN_CONFIG="${TITAN_CONFIG:-vime_qwen35_4b_cp}"
 export TRAIN_NPUS="${TRAIN_NPUS:-4}"
 export ROLLOUT_NPUS="${ROLLOUT_NPUS:-4}"
-export TP_SIZE="${TP_SIZE:-1}" CP_SIZE="${CP_SIZE:-4}"
+export TP_SIZE="${TP_SIZE:-1}" CP_SIZE="${CP_SIZE:-2}"
 export ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-4}"
 export ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-4}"
 export SAMPLES_PER_PROMPT="${SAMPLES_PER_PROMPT:-4}"
-exec bash "$(dirname -- "${BASH_SOURCE[0]}")/run_single_node_npu.sh" "$@"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+exec bash "$script_dir/run_single_node_npu.sh" "$@"

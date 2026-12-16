@@ -16,17 +16,16 @@
 
 from __future__ import annotations
 
-import hashlib
-import inspect
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
-from pathlib import Path
 
-from examples.cann_bench_evaluator import EvaluatorConfig
+from npu_opgen.rl.cann_bench_evaluator import EvaluatorConfig
 
-DEFAULT_SCORER = "examples.cann_bench_evaluator.scoring.score_result"
+_LEGACY_THINKING_CLOSE_BONUS = 0.05
+_DEFAULT_SCORER = "npu_opgen.rl.cann_bench_evaluator.scoring.ScoreResult"
 
 
 def add_example_arguments(parser):
@@ -39,46 +38,23 @@ def add_example_arguments(parser):
     return parser
 
 
-@lru_cache(maxsize=16)
-def _load_scorer(path):
-    from vime.utils.misc import load_function
-
-    scorer = load_function(path)
-    if not callable(scorer) or inspect.iscoroutinefunction(scorer):
-        raise ValueError("cann_scoring.function_path must refer to a synchronous callable")
-    inspect.signature(scorer).bind(None)  # Check the one-result call without executing the policy.
-    try:
-        source = inspect.getsourcefile(scorer)
-        digest = hashlib.sha256(Path(source).read_bytes()).hexdigest() if source else None
-    except (OSError, TypeError):
-        digest = None
-    return scorer, digest
-
-
-def scoring_settings(args):
-    values = dict(getattr(args, "cann_scoring", None) or {})
-    if values.keys() - {"function_path"}:
-        raise ValueError("cann_scoring only supports function_path")
-    path = values.get("function_path", DEFAULT_SCORER)
-    if not isinstance(path, str) or not path.strip() or path != path.strip():
-        raise ValueError("cann_scoring.function_path must be a nonempty import path")
-    scorer, digest = _load_scorer(path)
-    return scorer, {"function_path": path, "source_file_sha256": digest}
-
-
 @dataclass(frozen=True)
 class TaskConfig:
     alias: str = "vime-cann-single-turn"
     archive_dir: str | None = None
     eval_url: str | None = None
-    thinking_close_reward: bool = False
+    thinking_close_reward: float = 0.0
     async_evaluation: bool = False
 
     def __post_init__(self):
         if not isinstance(self.alias, str) or not self.alias.strip():
             raise ValueError("cann_single_turn.alias must be nonempty")
-        if not isinstance(self.thinking_close_reward, bool):
-            raise ValueError("cann_single_turn.thinking_close_reward must be a boolean")
+        bonus = self.thinking_close_reward
+        if isinstance(bonus, bool):  # Read existing YAML without changing its reward.
+            bonus = _LEGACY_THINKING_CLOSE_BONUS if bonus else 0.0
+        if type(bonus) not in (int, float) or not math.isfinite(bonus) or bonus < 0:
+            raise ValueError("cann_single_turn.thinking_close_reward must be a finite nonnegative number")
+        object.__setattr__(self, "thinking_close_reward", float(bonus))
         if not isinstance(self.async_evaluation, bool):
             raise ValueError("cann_single_turn.async_evaluation must be a boolean")
 
@@ -108,7 +84,7 @@ def settings(args, *, evaluation=False) -> tuple[EvaluatorConfig, TaskConfig]:
     if thinking_close is not None:
         if thinking_close not in {"0", "1"}:
             raise ValueError("VIME_CANN_THINKING_CLOSE_REWARD must be 0 or 1")
-        task_values["thinking_close_reward"] = thinking_close == "1"
+        task_values["thinking_close_reward"] = _LEGACY_THINKING_CLOSE_BONUS if thinking_close == "1" else 0.0
     async_evaluation = environment.get("CANN_ASYNC_EVALUATION")
     if async_evaluation is not None:
         if async_evaluation not in {"0", "1"}:
@@ -127,12 +103,26 @@ def resolve_run_settings(args):
     budget = getattr(args, "rollout_thinking_token_budget", None)
     if budget is not None and budget < 0:
         raise ValueError("--rollout-thinking-token-budget must be a nonnegative integer")
+    scoring = getattr(args, "cann_scoring", None)
+    if scoring is None:
+        scoring = {}
+    if not isinstance(scoring, dict):
+        raise ValueError("cann_scoring must be a mapping")
+    scoring = {"function_path": _DEFAULT_SCORER, **scoring}
+    path = scoring["function_path"]
+    if not isinstance(path, str) or not path.strip() or path != path.strip():
+        raise ValueError("cann_scoring.function_path must be a nonempty import path")
+    if path in {
+        "examples.cann_bench_evaluator.scoring.score_result",
+        "examples.cann_bench_evaluator.scoring_legacy.score_result",
+    }:
+        raise ValueError(f"cann_scoring.function_path {path!r} was removed; use {_DEFAULT_SCORER!r} "
+                         "and choose speedup_reward explicitly if needed")
     evaluator, task = settings(args)
     eval_evaluator, _ = settings(args, evaluation=True)
-    _, scoring = scoring_settings(args)
     args.cann_evaluator = asdict(evaluator)
     args.cann_single_turn = asdict(replace(task, eval_url=eval_evaluator.url))
-    args.cann_scoring = {"function_path": scoring["function_path"]}
+    args.cann_scoring = scoring
     args.cann_settings_resolved = True
     return args
 

@@ -1,4 +1,3 @@
-#!/usr/bin/env bash
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set -euo pipefail
-export RUN_MODE=rollout
-exec bash "$(dirname -- "${BASH_SOURCE[0]}")/run_single_node_npu.sh" "$@"
+"""Gym execution with Vime-owned training trajectories."""

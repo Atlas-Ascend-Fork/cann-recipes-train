@@ -26,12 +26,12 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
-def _record(sample, snapshot, reward):
+def sample_record(sample, snapshot, reward, *, schema, rollout_step, evaluation, label):
     return {
-        "schema": "vime_cann_single_turn_rollout_sample_v1",
+        "schema": schema,
         "snapshot": snapshot,
-        "rollout_step": sample.metadata["single_turn_rollout_step"],
-        "evaluation": sample.metadata["single_turn_evaluation"],
+        "rollout_step": rollout_step,
+        "evaluation": evaluation,
         "group_index": sample.group_index,
         "sample_index": sample.index,
         "sample_rollout_id": sample.rollout_id,
@@ -41,8 +41,7 @@ def _record(sample, snapshot, reward):
         "prompt": sample.prompt,
         "response": sample.response,
         "reward": reward,
-        # Do not copy a reused reference dataset's answer into online archives.
-        "label": {"op_name": sample.metadata["op_name"], "format": "4string"},
+        "label": label,
         "response_token_count": sample.response_length,
         "total_token_count": len(sample.tokens),
         "prompt_token_count": len(sample.tokens) - sample.response_length,
@@ -50,6 +49,16 @@ def _record(sample, snapshot, reward):
         "rollout_logprob_count": len(sample.rollout_log_probs or []),
         "metadata": sample.metadata,
     }
+
+
+def _record(sample, snapshot, reward):
+    return sample_record(
+        sample, snapshot, reward, schema="vime_cann_single_turn_rollout_sample_v1",
+        rollout_step=sample.metadata["single_turn_rollout_step"],
+        evaluation=sample.metadata["single_turn_evaluation"],
+        # Do not copy a reused reference dataset's answer into online archives.
+        label={"op_name": sample.metadata["op_name"], "format": "4string"},
+    )
 
 
 def _atomic_json(path, record):
@@ -62,34 +71,37 @@ def _atomic_json(path, record):
         temporary.unlink(missing_ok=True)
 
 
-def archive_generated(sample, directory):
+def archive_generated(sample, directory, *, metadata_prefix="single_turn", record_fn=_record, write_text=True):
     if not directory:
-        return
+        return None
     metadata = sample.metadata
     op = re.sub(r"[^A-Za-z0-9_.-]", "_", metadata["op_name"])
-    identity = metadata.setdefault("single_turn_record_id", uuid.uuid4().hex)
-    phase = "eval" if metadata["single_turn_evaluation"] else "train"
-    path = Path(directory).expanduser() / phase / f"rollout_{metadata['single_turn_rollout_step'] + 1:06d}"
+    identity = metadata.setdefault(f"{metadata_prefix}_record_id", uuid.uuid4().hex)
+    phase = "eval" if metadata[f"{metadata_prefix}_evaluation"] else "train"
+    path = Path(directory).expanduser() / phase / f"rollout_{metadata[f'{metadata_prefix}_rollout_step'] + 1:06d}"
     path /= f"{op}_s{sample.index}_{identity}.jsonl"
-    metadata["single_turn_rollout_jsonl_path"] = str(path.resolve())
+    metadata[f"{metadata_prefix}_rollout_jsonl_path"] = str(path.resolve())
     try:
-        _atomic_json(path, _record(sample, "sampled", None))
-        path.with_suffix(".txt").write_text(
-            f"===== PROMPT =====\n{sample.prompt}\n\n===== RESPONSE =====\n{sample.response}\n", encoding="utf-8"
-        )
-        submission = metadata.get("single_turn_submission")
-        if submission:
-            submission_path = path.with_name(path.stem + "_submission.txt")
-            submission_path.write_text(submission + "\n", encoding="utf-8")
-            metadata["single_turn_submission_archive_path"] = str(submission_path.resolve())
+        _atomic_json(path, record_fn(sample, "sampled", None))
+        if write_text:
+            path.with_suffix(".txt").write_text(
+                f"===== PROMPT =====\n{sample.prompt}\n\n===== RESPONSE =====\n{sample.response}\n", encoding="utf-8"
+            )
+            submission = metadata.get(f"{metadata_prefix}_submission")
+            if submission:
+                submission_path = path.with_name(path.stem + "_submission.txt")
+                submission_path.write_text(submission + "\n", encoding="utf-8")
+                metadata[f"{metadata_prefix}_submission_archive_path"] = str(submission_path.resolve())
     except (OSError, TypeError, ValueError):
         logger.exception("Failed to archive generated CANN sample %s", identity)
+        return None
+    return path
 
 
-def archive_final(sample, reward):
-    path = sample.metadata.get("single_turn_rollout_jsonl_path")
+def archive_final(sample, reward, *, metadata_prefix="single_turn", record_fn=_record):
+    path = sample.metadata.get(f"{metadata_prefix}_rollout_jsonl_path")
     if path:
         try:
-            _atomic_json(Path(path), _record(sample, "final", reward))
+            _atomic_json(Path(path), record_fn(sample, "final", reward))
         except (OSError, TypeError, ValueError):
             logger.exception("Failed to finalize CANN sample archive %s", path)

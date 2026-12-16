@@ -16,7 +16,9 @@
 # Shared TorchTitan Ascend CP launcher; model-specific entry points set defaults.
 set -euo pipefail
 DRY_RUN=0
-ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+RECIPE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+TRAIN_ROOT="$(cd -- "$RECIPE_DIR/../../.." && pwd)"
+ROOT="$TRAIN_ROOT/vime-forge"
 LOCAL_NAME=''
 EXTRA_ARGS=()
 while (( $# )); do
@@ -40,7 +42,7 @@ if [[ -n "$LOCAL_NAME" ]]; then
     source "$LOCAL_SH"
 fi
 cd "$ROOT"
-export PYTHONPATH="$ROOT:${PYTHONPATH:-}"
+export PYTHONPATH="$ROOT:$TRAIN_ROOT:${PYTHONPATH:-}"
 export PYTHONUNBUFFERED=1
 export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
 : "${MODEL_DIR:?Set MODEL_DIR to an HF checkpoint supported by main}"
@@ -108,9 +110,12 @@ if [[ "$THINKING_TOKEN_BUDGET" != none ]]; then
         --vllm-reasoning-config '{"reasoning_start_str":"<think>","reasoning_end_str":"</think>"}')
 fi
 EXTRA_MODE=()
+NODE_NPUS=$((TRAIN_NPUS + ROLLOUT_NPUS))
 if [[ "${RUN_MODE:-train}" == rollout ]]; then
     EXTRA_MODE=(--debug-rollout-only)
+    NODE_NPUS="$ROLLOUT_NPUS"
 fi
+export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-$(seq -s, 0 "$((NODE_NPUS - 1))")}"
 EVAL_ARGS=()
 if [[ -n "${EVAL_DATA_PATH:-}" ]]; then
     EVAL_ARGS=(--eval-prompt-data cann_bench "$EVAL_DATA_PATH" --eval-input-key input --eval-label-key label
@@ -125,9 +130,9 @@ if [[ -n "${NUM_ROLLOUT:-}" ]]; then
 else
     [[ "${NUM_EPOCH:-10}" =~ ^[1-9][0-9]*$ ]] || { echo 'NUM_EPOCH must be a positive integer' >&2; exit 2; }
 fi
-TRAIN_CMD=("${PYTHON:-python3}" -u -m examples.cann_bench_single_turn.run
+TRAIN_CMD=("${PYTHON:-python3}" -u -m npu_opgen.rl.cann_bench_single_turn.run
     --train-backend torchtitan --actor-num-nodes 1 --actor-num-gpus-per-node "$TRAIN_NPUS"
-    --num-gpus-per-node "$((TRAIN_NPUS + ROLLOUT_NPUS))" --rollout-num-gpus "$ROLLOUT_NPUS"
+    --num-gpus-per-node "$NODE_NPUS" --rollout-num-gpus "$ROLLOUT_NPUS"
     --module "$TITAN_MODULE" --config "$TITAN_CONFIG" --freeze-params-name-list vision_encoder
     --train-env-vars '{"TORCH_NPU_DEVICE_CAPABILITY":"0.0","MULTI_STREAM_MEMORY_REUSE":"2"}'
     --parallelism.data_parallel_replicate_degree 1 --parallelism.data_parallel_shard_degree "$DP_SIZE"
@@ -152,18 +157,18 @@ TRAIN_CMD=("${PYTHON:-python3}" -u -m examples.cann_bench_single_turn.run
     --advantage-estimator grpo --optimizer.param-groups.0.optimizer-kwargs.lr "${LR:-1e-6}"
     --eps-clip 0.2 --eps-clip-high 0.28
     --kl-loss-coef 0.0 --kl-coef 0.0 --kl-loss-type low_var_kl --entropy-coef 0.0
-    --rollout-num-gpus-per-engine "$ROLLOUT_TP_SIZE" --vllm-max-model-len "$VLLM_MODEL_LEN"
+    --rollout-num-gpus-per-engine "$ROLLOUT_TP_SIZE" --vllm-max-model-len "$VLLM_MODEL_LEN" --vllm-language-model-only
     --vllm-server-concurrency "${CONCURRENCY:-32}" --vllm-gpu-memory-utilization 0.7
     --vllm-weight-sync-mode native --no-vllm-weight-sync-packed
     --vllm-compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' --no-vllm-async-scheduling
     --update-weights-interval 1 --use-tensorboard
-    --custom-config-path "$ROOT/examples/cann_bench_single_turn/config.yaml"
-    --custom-generate-function-path examples.cann_bench_single_turn.generate.generate
-    --rollout-sample-hook-path examples.cann_bench_single_turn.hooks.prepare_sample
-    --custom-rm-path examples.cann_bench_single_turn.reward.reward_func
-    --dynamic-sampling-filter-path examples.cann_bench_single_turn.hooks.keep_trainable_group
-    --custom-rollout-log-function-path examples.cann_bench_single_turn.metrics.log_train
-    --custom-eval-rollout-log-function-path examples.cann_bench_single_turn.metrics.log_eval
+    --custom-config-path "$RECIPE_DIR/config.yaml"
+    --custom-generate-function-path npu_opgen.rl.cann_bench_single_turn.generate.generate
+    --rollout-sample-hook-path npu_opgen.rl.cann_bench_single_turn.hooks.prepare_sample
+    --custom-rm-path npu_opgen.rl.cann_bench_single_turn.reward.reward_func
+    --dynamic-sampling-filter-path npu_opgen.rl.cann_bench_single_turn.hooks.keep_trainable_group
+    --custom-rollout-log-function-path npu_opgen.rl.cann_bench_single_turn.metrics.log_train
+    --custom-eval-rollout-log-function-path npu_opgen.rl.cann_bench_single_turn.metrics.log_eval
     "${EVAL_ARGS[@]}" "${EXTRA_MODE[@]}" "${ASYNC_ARGS[@]}" "${OVERRIDE_ARGS[@]}" "${EXTRA_ARGS[@]}")
 if (( DRY_RUN )); then
     "${PYTHON:-python3}" -c 'import json, sys; print(json.dumps({"command": sys.argv[1:]}, indent=2))' "${TRAIN_CMD[@]}"
@@ -184,7 +189,7 @@ export VIME_LAUNCHER_RUN_ID TMPDIR TRITON_CACHE_DIR VIME_VLLM_PYTHON VIME_VLLM_E
 export HCCL_HOST_SOCKET_PORT_RANGE HCCL_NPU_SOCKET_PORT_RANGE
 RUNTIME_ENV_JSON="$("$TRAIN_PYTHON" -c '
 import json
-from examples.cann_bench_single_turn.run import worker_environment
+from npu_opgen.rl.cann_bench_single_turn.run import worker_environment
 print(json.dumps({"env_vars": worker_environment()}))
 ')"
 # Task-specific submission stays here; public launcher functions are unchanged.

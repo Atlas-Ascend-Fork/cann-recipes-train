@@ -257,7 +257,7 @@ def start(args, entrypoint):
         raise ValueError("async CANN evaluation requires per-sample RM, no partial rollout, and no oversampling")
     if getattr(args, "dynamic_sampling_filter_path", None) not in {
         None,
-        "examples.cann_bench_single_turn.hooks.keep_trainable_group",
+        "npu_opgen.rl.cann_bench_single_turn.hooks.keep_trainable_group",
     }:
         raise ValueError("async CANN evaluation cannot dynamically resample using pending rewards")
     if args.rollout_data_transport != "object-store":
@@ -266,7 +266,7 @@ def start(args, entrypoint):
         raise ValueError("async CANN evaluation currently uses native reward normalization/data conversion")
     if args.custom_train_data_postprocess_path:
         raise ValueError("async CANN evaluation owns custom_train_data_postprocess_path")
-    if args.custom_rm_path not in {None, "examples.cann_bench_single_turn.reward.reward_func"}:
+    if args.custom_rm_path not in {None, "npu_opgen.rl.cann_bench_single_turn.reward.reward_func"}:
         raise ValueError("async CANN evaluation requires the single-turn online reward")
     args.cann_inline_log_path = args.custom_rollout_log_function_path
     args.custom_rollout_log_function_path = __name__ + ".log_rollout"

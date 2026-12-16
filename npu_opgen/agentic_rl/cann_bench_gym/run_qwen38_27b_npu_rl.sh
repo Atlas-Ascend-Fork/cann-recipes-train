@@ -13,13 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# 16-NPU node: 12 training NPUs (DP shard=3, CP=4) + 4 rollout NPUs (TP=4).
 set -euo pipefail
-export TITAN_CONFIG="${TITAN_CONFIG:-vime_qwen36_27b_cp}"
-export TRAIN_NPUS="${TRAIN_NPUS:-12}"
-export ROLLOUT_NPUS="${ROLLOUT_NPUS:-4}"
-export TP_SIZE="${TP_SIZE:-1}" CP_SIZE="${CP_SIZE:-4}"
-export ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-4}"
-export ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-8}"
-export SAMPLES_PER_PROMPT="${SAMPLES_PER_PROMPT:-6}"
-exec bash "$(dirname -- "${BASH_SOURCE[0]}")/run_single_node_npu.sh" "$@"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+export TITAN_CONFIG="${TITAN_CONFIG:-vime_qwen38_27b_cp}"
+export TRAIN_NPUS="${TRAIN_NPUS:-8}" CP_SIZE="${CP_SIZE:-8}"
+export ROLLOUT_NPUS="${ROLLOUT_NPUS:-8}" VLLM_DP_SIZE="${VLLM_DP_SIZE:-1}"
+export ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-8}" SAMPLES_PER_PROMPT="${SAMPLES_PER_PROMPT:-4}"
+export CONCURRENCY="${CONCURRENCY:-32}"
+export GYM_ENVIRONMENT_URL="${GYM_ENVIRONMENT_URL:-http://127.0.0.1:22124}"
+export GYM_RUN_PREFIX="${GYM_RUN_PREFIX:-qwen38-27b-gym}"
+export GYM_TENSORBOARD_PROJECT="${GYM_TENSORBOARD_PROJECT-qwen38-27b-gym}"
+exec bash "$script_dir/run.sh" "$@"

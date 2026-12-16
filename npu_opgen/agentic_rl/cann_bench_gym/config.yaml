@@ -1,0 +1,28 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# 9B 和 27B 共用的 Gym 任务配置。
+cann_gym:
+  # generation_read_timeout_seconds: 1200  # 需要覆盖启动脚本的读取超时时启用。
+  credit_mode: terminal_eval_delta  # 可选 terminal_only、best、best_eval_delta、discounted_delta 或 discounted_score。
+  selected_truncate_to_submission: true  # 仅 best 模式：裁剪到获选源码的原始提交轮。
+  local_advantage_weight: 0.5  # 用于 Global + Local 的模式。
+  # credit_discount_gamma: 0.4  # 用于 discounted_delta 和 discounted_score。
+
+cann_scoring:
+  function_path: npu_opgen.rl.cann_bench_evaluator.scoring.ScoreResult
+  speedup_reward: piecewise_speedup
+  full_accuracy_bonus: 0.2
+  speedup_cap: 4.0
+  performance_accuracy: full  # 多轮默认精度全对才计性能分。

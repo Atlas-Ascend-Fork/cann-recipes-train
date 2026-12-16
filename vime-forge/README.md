@@ -24,7 +24,6 @@ The vLLM community horizontally supports many LLM post-training frameworks, incl
   - [Supported Models and Hardware](#supported-models-and-hardware)
   - [Architecture Overview](#architecture-overview)
   - [Quick Start](#quick-start)
-    - [Single-turn AscendC operator generation](#single-turn-ascendc-operator-generation)
     - [Agentic RL examples](#agentic-rl-examples)
   - [Arguments Walkthrough](#arguments-walkthrough)
   - [Engine Deployment](#engine-deployment)
@@ -61,10 +60,6 @@ Preset configs live in `vime/backends/torchtitan_utils/models/<model family>/con
 For training startup, config overrides, and log troubleshooting, see the [torchtitan launcher](scripts/torchtitan/README.md). For the training backend's run modes, configuration, and data processing flow, see the [torchtitan training backend](docs/torchtitan-backend.md).
 
 We also provide examples for some use cases not covered in the quick start guide; please check [examples](examples/).
-
-### Single-turn AscendC operator generation
-
-[`examples/cann_bench_single_turn`](examples/cann_bench_single_turn/README.md) provides TorchTitan NPU launch configs for Qwen3.5-4B/9B and Qwen3.6-27B, using native single-turn generation and an online reward to plug into CANN-Bench v1 evaluation. See the example docs for data preparation, run steps, and each model's validation boundary; it does not depend on the agent sandbox. The standalone [evaluation client](examples/cann_bench_evaluator/README.md) can be reused by other tasks.
 
 ### Agentic RL examples
 

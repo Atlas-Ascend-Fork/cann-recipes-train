@@ -34,8 +34,9 @@ def budget_boundary(args, tokenizer, prompt_ids, budget):
         return None
     if not isinstance(budget, int) or isinstance(budget, bool) or budget < 0:
         raise ValueError("thinking token budget must be a nonnegative integer")
-    if getattr(args, "vllm_speculative_config", None):
-        raise ValueError("thinking-budget loss masking does not support speculative decoding")
+    spec = getattr(args, "vllm_speculative_config", None)
+    if spec and spec.get("method") != "mtp":
+        raise ValueError("thinking-budget loss masking only supports MTP for speculative decoding")
     config = getattr(args, "vllm_reasoning_config", None) or {}
     if isinstance(config, str):
         config = json.loads(config)
