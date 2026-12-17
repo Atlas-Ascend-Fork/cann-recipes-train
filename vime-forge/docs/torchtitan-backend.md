@@ -367,7 +367,7 @@ TP 大于 1 时，log_prob 与熵在各 TP rank 的词表分片上计算后归�
 |---|---|---|
 | ① 分块与转精度 | 按 transformer block 逐块获取 `state_dict`，在保存 hook 前应用 FSDP 前向 dtype | 复用初始化后收集的 `fsdp_param_dtypes`；同一时刻只保留一层融合权重的聚合结果 |
 | ② 改名 | `sd_adapter.to_hf` | torchtitan 名称与布局转换为 HF；分组专家张量在这里拆成逐专家张量 |
-| ③ 量化 | 调用训练 wrapper 的 `to_inference_weight()` | 按训练 wrapper 配置量化；普通参数跳过 |
+| ③ 量化 | 调用训练 wrapper 的 `to_inference_weight()` | 分片边界与量化块及 scale 分组对齐时，先量化再聚合，否则先聚合再量化。普通参数跳过 |
 | ④ 聚合 | `DTensor.full_tensor()` | 合并 FSDP 与 TP 分片；量化数据和 scale 分别按字节传输 |
 | ⑤ 专家聚合 | EP 大于 1 时，在 EP 组内 all-gather 专家权重及 scale | 专家名一次性收集；各 EP rank 的专家数须相同 |
 

@@ -141,7 +141,7 @@ def _get_export_tensors(param, device):
         local_weight = local_weight.data
     if callable(getattr(local_weight, "to_inference_weight", None)):
         # Quantized wrappers export packed data and scales.
-        return quantize_and_gather_weight(param, device)
+        return quantize_and_gather_weight(param, device, wrapper=local_weight)
     else:
         # Ordinary parameters only need to be materialized from their FSDP/TP shards.
         return (param.full_tensor() if isinstance(param, DTensor) else param,)
