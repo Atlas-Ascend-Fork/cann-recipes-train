@@ -37,15 +37,17 @@ class _FakeSandbox:
         pass
 
     async def exec(self, cmd, **kwargs):
-        if "done" in cmd:
-            result = (0, "7", "")
-        elif cmd.startswith("tail -c"):
+        if cmd.startswith("test -f "):
+            return 0, "7", ""
+        if cmd.startswith("tail -c"):
             result = (0, "failure output", "")
         else:
             result = (0, "", "")
         return result
 
     async def read_file(self, path, *, user="root"):
+        if path.endswith(".done"):
+            return "7"
         return "failure output"
 
 
@@ -121,6 +123,36 @@ class AgentTraceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(span_start["parent_span_id"], agent_start["span_id"])
         self.assertEqual(span_start["attrs"]["command_prefix"], "pytest tests/test_agent.py")
         self.assertEqual(span_end["attrs"]["exit_code"], 7)
+
+    async def test_swe_evaluation_traces_each_phase_and_cleans_up_on_error(self):
+        from examples.swe_agent_rl import swe
+
+        verdict = TraceHandle("swe-verifier", {"events": []})
+        sandbox = AsyncMock()
+        sandbox.__aenter__.return_value = sandbox
+        md = {
+            "protocol": swe.PROTOCOL_SCALESWE,
+            "image": "test-image",
+            "workdir": "/workspace",
+            "grading": {"eval_cmd": "pytest"},
+        }
+        with (
+            patch.object(swe, "create_sandbox", return_value=sandbox),
+            patch.object(swe.agent_sandbox, "ensure_agent_user", new=AsyncMock()),
+            patch.object(swe, "_apply_diff", new=AsyncMock(return_value=True)),
+            patch.object(swe, "_run_eval_cmd", new=AsyncMock(side_effect=RuntimeError("verifier failed"))),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "verifier failed"):
+                await swe.run_evaluation(md, diff_text="patch", timeout_sec=30, trace=verdict)
+
+        sandbox.__aexit__.assert_awaited_once()
+        names = [event.get("name") for event in verdict.carrier["events"] if event.get("type") != "span_end"]
+        self.assertEqual(names, [
+            "evaluation_sandbox_create",
+            "evaluation_prepare",
+            "evaluation_tests",
+            "evaluation_sandbox_cleanup",
+        ])
 
 
 if __name__ == "__main__":

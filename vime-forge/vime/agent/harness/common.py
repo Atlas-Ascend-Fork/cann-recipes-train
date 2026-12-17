@@ -165,6 +165,10 @@ class BaseHarness(ABC, metaclass=SingletonABCMeta):
         await self.write_config(sb, ctx)
         return await self.launch_and_wait(sb, ctx, prompt, time_budget_sec)
 
+    async def collect_metrics(self, sb: Sandbox, *, workdir: str) -> dict[str, int | float]:
+        """Read agent-specific counters before its sandbox is cleaned up."""
+        return {}
+
 
 async def run_agent(
     sb: Sandbox,
@@ -338,14 +342,16 @@ async def _install_node_runtime_via_http(sb: Sandbox, base_url: str, host_tarbal
     return await _run_artifact_script(sb, script, f"Node runtime tarball {url}")
 
 
-async def _fetch_cli_tarball_via_http(sb: Sandbox, base_url: str, npm_package: Path) -> bool:
+async def _fetch_cli_tarball_via_http(
+    sb: Sandbox, base_url: str, npm_package: Path, destination: str = "/tmp/harness-cli.tgz"
+) -> bool:
     expected: int | None = None
     try:
         expected = npm_package.stat().st_size
     except OSError:
         pass
     url = f"{base_url}/{npm_package.name}"
-    script = "set -e\n" + _artifact_fetch_sh(url, "/tmp/harness-cli.tgz", expected)
+    script = "set -e\n" + _artifact_fetch_sh(url, destination, expected)
     return await _run_artifact_script(sb, script, f"cli tarball {url}")
 
 

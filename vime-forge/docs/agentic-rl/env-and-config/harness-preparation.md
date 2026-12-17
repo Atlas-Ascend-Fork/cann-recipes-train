@@ -10,7 +10,7 @@
 
 | Agent | 预装检查与复用条件 | 需要安装时使用的文件 |
 | --- | --- | --- |
-| Codex | 为了方便不同版本 harness 实现AgenticRL训练，`VIME_AGENT_CODEX_VERSION` 显式定义Codex 版本，从安装包名的 `-版本号.tgz` 后缀推导。运行前执行 `codex --version` 对Codex harness 版本进行验证 | `VIME_AGENT_NODE_TARBALL` 与 `VIME_AGENT_CODEX_TARBALL`  |
+| Codex | `VIME_AGENT_CODEX_VERSION` 显式定义 Codex 版本（官方平台包的文件名不含可推导的版本后缀，必须设置）。运行前执行 `codex --version` 对 Codex 版本进行验证 | `VIME_AGENT_CODEX_NATIVE_TARBALL` |
 | Claude Code | `/usr/local/bin/claude --version` 成功即复用；当前实现不比较预装 CLI 与安装包的版本 | `VIME_AGENT_NODE_TARBALL` 与 `VIME_AGENT_CC_TARBALL` |
 
 
@@ -18,16 +18,16 @@
 
 正式Agentic RL训练开始前，请使用目标CPU服务器对 Agent Harness (Codex 或 Claude) 进行打包。
 
-以 Codex 为例，默认 Codex 配置使用以下固定版本如下:
+默认配置使用以下固定版本：
 
 | 文件 | 用途 |
 | --- | --- |
-| `node-v22.20.0-linux-x64.tar.xz` | Node.js 与 npm 运行环境，Codex 和 Claude Code 共用 |
-| `vime-codex-offline-0.153.0.tgz` | 包含 Linux x64 平台依赖的 Codex npm 安装包 |
+| `node-v22.20.0-linux-x64.tar.xz` | Node.js 与 npm 运行环境，仅 Claude Code 使用；Codex 官方平台包不需要 Node |
+| `codex-0.162.1-linux-arm64.tgz` | Codex 官方平台包，版本与上游 vime 一致；x64 环境改用 `codex-0.162.1-linux-x64.tgz` |
 
 ### 2.1 下载并校验 Node.js
 
-下载地址与校验值来自 [Node.js v22.20.0 官方归档](https://nodejs.org/dist/v22.20.0/)和该版本的 [SHASUMS256.txt](https://nodejs.org/dist/v22.20.0/SHASUMS256.txt)。
+仅使用 Claude Code 时需要本节。下载地址与校验值来自 [Node.js v22.20.0 官方归档](https://nodejs.org/dist/v22.20.0/)和该版本的 [SHASUMS256.txt](https://nodejs.org/dist/v22.20.0/SHASUMS256.txt)。
 
 ```bash
 # 执行位置：CPU 沙箱服务器宿主环境。
@@ -43,7 +43,7 @@ printf '%s  %s\n' \
   00bbd05e306ea68b6e13e17360d0e2f680b493ef95f2fea1c4296ff7437530bc \
   "$HARNESS_ARTIFACTS/node-v22.20.0-linux-x64.tar.xz" | sha256sum -c -
 
-# 解压到 CPU 沙箱服务器的临时目录，为下面的打包与检查提供 Node/npm。
+# 解压到 CPU 沙箱服务器的临时目录，为 Claude Code 离线包的打包与检查提供 Node/npm。
 export HARNESS_BUILD_DIR="$(mktemp -d)"
 tar -xJf "$HARNESS_ARTIFACTS/node-v22.20.0-linux-x64.tar.xz" \
   -C "$HARNESS_BUILD_DIR"
@@ -54,66 +54,19 @@ npm --version
 
 `node --version` 应输出 `v22.20.0`。保留原始 `.tar.xz` 用于分发。这里的 `PATH` 修改只服务于 CPU 沙箱服务器打包，不应照搬到 NPU 服务器的 `.local.sh`。
 
-### 2.2 制作 Codex 离线安装包
+### 2.2 下载 Codex 官方平台包
 
-Codex `0.153.0` 的主包通过可选依赖引用平台二进制，仅保存主包不能保证离线安装。下面将 [主包](https://registry.npmjs.org/@openai%2fcodex/0.153.0)与 [Linux x64 平台包](https://registry.npmjs.org/@openai%2fcodex/0.153.0-linux-x64)一起打入 tgz。`vime-codex-offline` 是这里重新打包的名称，不是另一个官方软件包。
-
-```bash
-# 执行位置：CPU 沙箱服务器宿主环境。
-(
-  set -euo pipefail
-  cd "$HARNESS_BUILD_DIR"
-  npm pack @openai/codex@0.153.0 \
-    --registry=https://registry.npmjs.org --ignore-scripts
-  npm pack @openai/codex@0.153.0-linux-x64 \
-    --registry=https://registry.npmjs.org --ignore-scripts
-
-  mkdir cli platform
-  tar -xzf openai-codex-0.153.0.tgz -C cli
-  tar -xzf openai-codex-0.153.0-linux-x64.tgz -C platform
-  mkdir -p cli/package/node_modules/@openai
-  mv platform/package cli/package/node_modules/@openai/codex-linux-x64
-
-  python3 - <<'PY'
-import json
-from pathlib import Path
-
-path = Path('cli/package/package.json')
-package = json.loads(path.read_text())
-assert package['version'] == '0.153.0'
-platform = Path('cli/package/node_modules/@openai/codex-linux-x64/package.json')
-assert json.loads(platform.read_text())['version'] == '0.153.0-linux-x64'
-package['name'] = 'vime-codex-offline'
-package['optionalDependencies'] = {
-    '@openai/codex-linux-x64': 'npm:@openai/codex@0.153.0-linux-x64'
-}
-package['bundledDependencies'] = ['@openai/codex-linux-x64']
-path.write_text(json.dumps(package, indent=2) + '\n')
-PY
-
-  cd cli/package
-  npm pack --offline --ignore-scripts --pack-destination "$HARNESS_ARTIFACTS"
-)
-```
-
-该步骤修改包名和依赖打包方式，保留原有启动器及平台二进制。输出文件为 `vime-codex-offline-0.153.0.tgz`。使用空 npm 缓存检查安装，并记录生成文件的校验值：
+版本与上游 vime 保持一致（`0.162.1`）。直接使用 npm 发布的平台包，无需 Node，也无需重新打包；包内自带 `codex-path/rg` 与 `codex-resources/`，harness 会以 `tar --strip-components=3` 解到 `/opt/codex` 并保留这些同级资源。
 
 ```bash
-# 执行位置：CPU 沙箱服务器宿主环境。
-HARNESS_VERIFY_DIR="$(mktemp -d)"
-npm install -g --prefix="$HARNESS_VERIFY_DIR/install" \
-  --cache="$HARNESS_VERIFY_DIR/cache" --offline --no-audit --no-fund \
-  "$HARNESS_ARTIFACTS/vime-codex-offline-0.153.0.tgz"
-"$HARNESS_VERIFY_DIR/install/bin/codex" --version
-
-(
-  cd "$HARNESS_ARTIFACTS"
-  sha256sum node-v22.20.0-linux-x64.tar.xz vime-codex-offline-0.153.0.tgz \
-    > harness-sha256.txt
-)
+# 执行位置：能访问 npm registry 的机器；产物放到 CPU 沙箱服务器可分发的目录。
+HARNESS_ARTIFACTS=/path/on/cpu/agent-artifacts
+curl -L -o "$HARNESS_ARTIFACTS/codex-0.162.1-linux-arm64.tgz" \
+  https://registry.npmmirror.com/@openai/codex/-/codex-0.162.1-linux-arm64.tgz
+( cd "$HARNESS_ARTIFACTS" && sha256sum codex-0.162.1-linux-arm64.tgz >> harness-sha256.txt )
 ```
 
-应输出 `codex-cli 0.153.0`。重新打包后的 SHA256 以实际产物为准。空缓存安装失败时，应检查平台依赖是否已包含在包内，不要依赖 CPU 沙箱服务器原有 npm 缓存掩盖缺失依赖。
+x64 沙箱改用 `codex-0.162.1-linux-x64.tgz`。分发到 NPU 服务器后，在 `.local.sh` 中设置 `VIME_AGENT_CODEX_NATIVE_TARBALL` 与 `VIME_AGENT_CODEX_VERSION=0.162.1`（见 3.1）。
 
 ## 3. 外部配置与安装包分发 (以 Codex 为例)
 
@@ -125,8 +78,7 @@ CPU 沙箱服务器上制作的安装包不会自动出现在 NPU 服务器。�
 # 执行位置：NPU 服务器。
 export HARNESS_ARTIFACTS=/path/on/npu/agent-artifacts
 mkdir -p "$HARNESS_ARTIFACTS"
-scp cpu-sandbox-a:/path/on/cpu/agent-artifacts/node-v22.20.0-linux-x64.tar.xz \
-    cpu-sandbox-a:/path/on/cpu/agent-artifacts/vime-codex-offline-0.153.0.tgz \
+scp cpu-sandbox-a:/path/on/cpu/agent-artifacts/codex-0.162.1-linux-arm64.tgz \
     cpu-sandbox-a:/path/on/cpu/agent-artifacts/harness-sha256.txt \
     "$HARNESS_ARTIFACTS/"
 (
@@ -135,17 +87,15 @@ scp cpu-sandbox-a:/path/on/cpu/agent-artifacts/node-v22.20.0-linux-x64.tar.xz \
 )
 ```
 
-选择 Claude Code 时，替换上面的 CLI 文件名，并使用包含 Node 和所选 CLI 文件的校验清单。多节点运行时，每台执行生成器的 NPU 服务器都需要能读取这些文件。这里的 `HARNESS_ARTIFACTS` 是 NPU 服务器路径，与第 2 节 CPU 服务器上的同名变量分别设置。
+使用 Claude Code 时，把 Node `.tar.xz` 与 Claude Code 离线包一并复制，并使用包含它们的校验清单。多节点运行时，每台执行生成器的 NPU 服务器都需要能读取这些文件。这里的 `HARNESS_ARTIFACTS` 是 NPU 服务器路径，与第 2 节 CPU 服务器上的同名变量分别设置。
 
 校验通过后，在 **NPU 服务器的外部 `.local.sh`** 中填写：
 
 ```bash
 # 配置位置：NPU 服务器上的外部 .local.sh。
 export VIME_RL_AGENT=codex
-export VIME_AGENT_NODE_TARBALL=/path/on/npu/agent-artifacts/node-v22.20.0-linux-x64.tar.xz
-export VIME_AGENT_CODEX_TARBALL=/path/on/npu/agent-artifacts/vime-codex-offline-0.153.0.tgz
-# 包名无法推导版本时，显式填写这一项。
-# export VIME_AGENT_CODEX_VERSION=0.153.0
+export VIME_AGENT_CODEX_NATIVE_TARBALL=/path/on/npu/agent-artifacts/codex-0.162.1-linux-arm64.tgz
+export VIME_AGENT_CODEX_VERSION=0.162.1
 ```
 
 使用 Claude Code 时，保留 Node 路径，改用：
@@ -153,6 +103,7 @@ export VIME_AGENT_CODEX_TARBALL=/path/on/npu/agent-artifacts/vime-codex-offline-
 ```bash
 # 配置位置：NPU 服务器上的外部 .local.sh。
 export VIME_RL_AGENT=claude_code
+export VIME_AGENT_NODE_TARBALL=/path/on/npu/agent-artifacts/node-v22.20.0-linux-x64.tar.xz
 export VIME_AGENT_CC_TARBALL=/path/on/npu/agent-artifacts/claude-code-offline.tgz
 ```
 
@@ -164,9 +115,8 @@ export VIME_AGENT_CC_TARBALL=/path/on/npu/agent-artifacts/claude-code-offline.tg
 
 未设置 `VIME_AGENT_ARTIFACT_BASE_URL` 时，共享安装器通过沙箱文件接口上传文件：
 
-1. NPU 服务器上的轨迹生成进程将 Node `.tar.xz` 解压为 tar，在 NPU 服务器的临时目录缓存，然后上传到 CPU 沙箱服务器上的任务沙箱。
-2. 在任务沙箱内解压到 `/opt/node`，将 `node`、`npm`、`npx` 链接到 `/usr/local/bin`。
-3. 将所选 CLI 的 tgz 上传到任务沙箱的 `/tmp/harness-cli.tgz`，在沙箱内通过 npm 安装到 `/usr/local`，执行版本检查。
+1. Codex 官方平台包上传到任务沙箱的 `/tmp/codex-native.tgz`，在沙箱内以 `tar --strip-components=3` 解到 `/opt/codex`（保留同级的 `codex-path/`、`codex-resources/`），把 `/opt/codex/bin/codex` 链接到 `/usr/local/bin/codex`，执行版本检查。
+2. 使用 Claude Code 时，NPU 服务器上的轨迹生成进程另将 Node `.tar.xz` 解压为 tar，在 NPU 服务器的临时目录缓存后上传到任务沙箱，在沙箱内解压到 `/opt/node`，将 `node`、`npm`、`npx` 链接到 `/usr/local/bin`；Claude Code 离线包上传到 `/tmp/harness-cli.tgz`，在沙箱内通过 npm 安装到 `/usr/local`，执行版本检查。
 
 该路径使用 AgentENV 的文件接口或 Harbor 的 SSH 工作进程，不要求沙箱访问外部包仓库。上传模式会占用 NPU 服务器到沙箱的网络带宽。因此，本工作也支持 Agent Harness 在远端CPU服务器的预加载。
 
@@ -181,7 +131,7 @@ export VIME_AGENT_CC_TARBALL=/path/on/npu/agent-artifacts/claude-code-offline.tg
 VIME_AGENT_ARTIFACT_BASE_URL + "/" + 安装包路径的文件名
 ```
 
-因此，服务目录中的文件名必须与 `VIME_AGENT_NODE_TARBALL` 以及所选 CLI tarball 的文件名一致。先将同一批安装包和校验清单复制到每台提供下载服务的 CPU 沙箱服务器；只在其中一台完成打包，不代表其他服务器已经拥有这些文件。下面在**每台提供下载服务的 CPU 沙箱服务器宿主环境**执行，路径及监听地址按部署替换：
+因此，服务目录中的文件名必须与 `VIME_AGENT_CODEX_NATIVE_TARBALL`（Claude Code 则为 `VIME_AGENT_NODE_TARBALL` 和 `VIME_AGENT_CC_TARBALL`）的文件名一致。先将同一批安装包和校验清单复制到每台提供下载服务的 CPU 沙箱服务器；只在其中一台完成打包，不代表其他服务器已经拥有这些文件。下面在**每台提供下载服务的 CPU 沙箱服务器宿主环境**执行，路径及监听地址按部署替换：
 
 ```bash
 # 执行位置：CPU 沙箱服务器宿主环境。

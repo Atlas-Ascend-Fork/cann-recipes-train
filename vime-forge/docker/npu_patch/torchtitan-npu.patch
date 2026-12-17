@@ -39,6 +39,106 @@ index 53a9a296bb447f0d83e1b1f2e6c9a80b548a314e..32ad7158c3b2b1c5ff33a0aebf6f6026
 +
      @dataclass(kw_only=True, slots=True)
      class Config(AscDeepEPTokenDispatcher.Config):
+diff --git a/torchtitan_npu/patches/torch/distributed/fsdp/__init__.py b/torchtitan_npu/patches/torch/distributed/fsdp/__init__.py
+index 5fa85c099e886c4a5ce2e3cd532aae57a783c00e..e0feeb60201fdf310817b3a21b290318a9c24a24 100644
+--- a/torchtitan_npu/patches/torch/distributed/fsdp/__init__.py
++++ b/torchtitan_npu/patches/torch/distributed/fsdp/__init__.py
+@@ -53,6 +53,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_param import (
+     ShardedState,
+     _to_dtype_if_needed,
+ )
++from torch.utils._python_dispatch import TorchDispatchMode
+ 
+ if TYPE_CHECKING:
+     from collections.abc import Callable, Iterator, Mapping
+@@ -136,6 +137,46 @@ def _patched_init_dtype_attrs(self, mp_policy: MixedPrecisionPolicy) -> None:
+     self.reduce_dtype = mp_policy.reduce_dtype
+ 
+ 
++class _SingleRankReduceDiv(TorchDispatchMode):
++    """Write the single-rank division directly into the native reduce buffer."""
++
++    def __init__(self, comm, factor: float) -> None:
++        super().__init__()
++        self.comm = comm
++        self.factor = factor
++        self.buffers: list[torch.Tensor] = []
++        self.divided = False
++
++    def allocate(self, *args, **kwargs) -> torch.Tensor:
++        buffer = self.comm.allocate(*args, **kwargs)
++        if not self.divided:
++            self.buffers.append(buffer)
++        return buffer
++
++    def __call__(self, *args, **kwargs):
++        return self.comm(*args, **kwargs)
++
++    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
++        if len(self.buffers) == 2:
++            source, output = self.buffers
++            if (
++                not self.divided
++                and func is torch.ops.aten.div.Tensor
++                and args[0] is source
++                and args[1] == self.factor
++                and source.shape == output.shape
++                and source.dtype == output.dtype
++            ):
++                torch.div(source, self.factor, out=output)
++                self.divided = True
++                return output
++            if self.divided and func is torch.ops.aten.copy_.default and args[0] is output and args[1] is output:
++                # Native FSDP immediately copies the division result to this buffer.
++                self.buffers.clear()
++                return output
++        return func(*args, **(kwargs or {}))
++
++
+ @wraps(_ORIGINAL_FOREACH_REDUCE)
+ @torch.no_grad()
+ def _patched_foreach_reduce(fsdp_params, unsharded_grads, *args, **kwargs):
+@@ -147,13 +188,17 @@ def _patched_foreach_reduce(fsdp_params, unsharded_grads, *args, **kwargs):
+         unsharded_grads[:] = [grad if grad.dtype == reduce_dtype else grad.to(reduce_dtype) for grad in unsharded_grads]
+     if _RS_ALLOC_ON_COMPUTE_STREAM:
+         bound = _FOREACH_REDUCE_SIGNATURE.bind(fsdp_params, unsharded_grads, *args, **kwargs)
+-        values = bound.arguments
+-        group = values["reduce_scatter_group"]
+-        if (
+-            (group is None or group.size() == 1)
+-            and values["all_reduce_group"] is None
+-            and values["gradient_divide_factor"] == 1.0
+-        ):
++    else:
++        try:
++            bound = _FOREACH_REDUCE_SIGNATURE.bind_partial(fsdp_params, unsharded_grads, *args, **kwargs)
++        except TypeError:
++            return _ORIGINAL_FOREACH_REDUCE(fsdp_params, unsharded_grads, *args, **kwargs)
++    values = bound.arguments
++    group = values.get("reduce_scatter_group")
++    device = values.get("device")
++    single_rank = group is None or group.size() == 1
++    if _RS_ALLOC_ON_COMPUTE_STREAM:
++        if single_rank and values["all_reduce_group"] is None and values["gradient_divide_factor"] == 1.0:
+             # No collective needs SUM scaling; avoid the native divide-by-one temporary.
+             values["gradient_divide_factor"] = None
+         uses_all_reduce_stream = (
+@@ -167,6 +212,15 @@ def _patched_foreach_reduce(fsdp_params, unsharded_grads, *args, **kwargs):
+             torch.get_device_module(values["device"]),
+             extra_streams,
+         )
++
++    factor = values.get("gradient_divide_factor")
++    if device is not None and device.type == "npu" and factor is not None and single_rank:
++        # Track the buffers from whichever allocator owns this reduce call.
++        mode = _SingleRankReduceDiv(values["reduce_scatter_comm"], factor)
++        values["reduce_scatter_comm"] = mode
++        with mode:
++            return _ORIGINAL_FOREACH_REDUCE(*bound.args, **bound.kwargs)
++    if _RS_ALLOC_ON_COMPUTE_STREAM:
+         return _ORIGINAL_FOREACH_REDUCE(*bound.args, **bound.kwargs)
+     return _ORIGINAL_FOREACH_REDUCE(fsdp_params, unsharded_grads, *args, **kwargs)
+ 
 diff --git a/torchtitan_npu/patches/torchtitan/models/common/moe.py b/torchtitan_npu/patches/torchtitan/models/common/moe.py
 index df63500c9b731d7022f4e4bec63911d2faf636c9..b329d0f42af09396ece46ce7a0e6856862bbf45f 100644
 --- a/torchtitan_npu/patches/torchtitan/models/common/moe.py

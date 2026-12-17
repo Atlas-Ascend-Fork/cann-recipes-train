@@ -34,6 +34,8 @@ from vime.utils.ppo_utils import (
     compute_kl_cov_penalty,
     compute_kl_cov_selection,
     compute_policy_loss,
+    get_pg_loss_type,
+    importance_weights,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,7 +60,11 @@ def load_definitions(path, names, namespace=None):
 
 def args_for_loss(**overrides):
     values = {
+        "train_backend": "megatron",
         "use_kl_cov": True,
+        "rollout_top_p": 1.0,
+        "rollout_top_k": -1,
+        "rollout_temperature": 1.0,
         "kl_cov_ratio": 0.25,
         "kl_cov_coef": 0.7,
         "loss_type": "policy_loss",
@@ -66,6 +72,7 @@ def args_for_loss(**overrides):
         "kl_coef": 0.0,
         "advantage_estimator": "grpo",
         "use_opsm": False,
+        "use_opd": False,
         "context_parallel_size": 1,
         "eps_clip": 0.2,
         "eps_clip_high": 0.28,
@@ -196,8 +203,11 @@ def backend_loss(backend, new, batch, args):
     scope = {
         "compute_policy_loss": compute_policy_loss,
         "compute_cispo_loss": compute_cispo_loss,
-        "compute_kl_cov_penalty": compute_kl_cov_penalty,
+        "get_pg_loss_type": get_pg_loss_type,
+        "importance_weights": importance_weights,
         "compute_kl_cov_loss": compute_kl_cov_loss,
+        "compute_kl_cov_penalty": compute_kl_cov_penalty,
+        "compute_kl_cov_selection": compute_kl_cov_selection,
         "pg_titan": noop,
         "pg_megatron": noop,
     }
@@ -264,29 +274,36 @@ def test_backend_loss_masks_tis_and_gradients(backend, use_tis, per_token, prese
         "total_lengths": [3, 3],
         "unconcat_tokens": [],
         "rollout_mask_sums": [torch.tensor(3.0)] * 2,
-        "rollout_log_probs": list((old - torch.tensor([1.0, 0.0, -2.0, 0.2])).split(2)),
+        "rollout_log_probs": list((old - torch.tensor([1.0, 0.0, -1.6, 0.2])).split(2)),
     }
     if preselected:
         batch["kl_cov_selected"] = list(selected.split(2))
     new = (old + delta).requires_grad_()
     loss, metrics = backend_loss(backend, new, batch, args)
-    delta = new.detach() - old
-    weight = (
-        (old - torch.cat(batch["rollout_log_probs"])).exp().clamp(0.5, 2.0)
-        if use_tis
-        else 1.0
-    )
+    rollout = torch.cat(batch["rollout_log_probs"])
     denom = 1.0 if per_token else 3.0
-    penalty = 0.7 * delta.abs() * selected
-    expected = ((-adv * delta.exp() + penalty) * weight * mask).sum() / denom
+    if backend == "torchtitan":
+        delta = new.detach() - rollout
+        tis = delta.exp()
+        weight = tis.clamp(0.5, 2.0) if use_tis else 1.0
+        penalty = 0.7 * delta.abs() * selected
+        expected = (-adv * new.detach() * weight + penalty).mul(mask).sum() / denom
+        expected_grad = (-adv * weight + 0.7 * selected * delta.sign()) * mask / denom
+    else:
+        delta = new.detach() - old
+        tis = (old - rollout).exp()
+        weight = tis.clamp(0.5, 2.0) if use_tis else 1.0
+        penalty = 0.7 * delta.abs() * selected
+        expected = ((-adv * delta.exp() + penalty) * weight * mask).sum() / denom
+        expected_grad = (-adv * delta.exp() + 0.7 * selected * delta.sign()) * weight * mask / denom
+
     torch.testing.assert_close(loss, expected)
     torch.testing.assert_close(metrics["kl_cov"], (penalty * mask).sum() / denom)
     torch.testing.assert_close(metrics["kl_cov_selected_ratio"], (selected * mask).sum() / denom)
     assert metrics["pg_clipfrac"].item() == 0
+    if use_tis:
+        torch.testing.assert_close(metrics["tis"], (tis * mask).sum() / denom)
     loss.backward()
-    expected_grad = (
-        (-adv * delta.exp() + 0.7 * selected * delta.sign()) * weight * mask / denom
-    )
     torch.testing.assert_close(new.grad, expected_grad)
     assert all(not x.requires_grad for x in metrics.values())
 
@@ -381,6 +398,8 @@ def test_torchtitan_packing_keeps_selection_aligned_after_reordering():
         {"kl_cov_coef": math.nan},
         {"kl_cov_coef": math.inf},
         {"context_parallel_size": 2},
+        {"pg_loss_type": "reinforce", "use_rollout_logprobs": True},
+        {"use_score_centering": True},
     ],
 )
 def test_invalid_kl_cov_configuration_is_rejected_only_when_enabled(overrides):
@@ -392,10 +411,53 @@ def test_invalid_kl_cov_configuration_is_rejected_only_when_enabled(overrides):
     validate(args_for_loss(**(overrides | {"use_kl_cov": False})))
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"rollout_top_p": 0.9},
+        {"rollout_top_k": 1},
+        {"rollout_temperature": 0},
+        {"rollout_temperature": 0.009},
+        {"rollout_logprob_server_url": "http://localhost:18000"},
+    ],
+)
+def test_only_torchtitan_kl_cov_checks_sampling(overrides):
+    validate = load_definitions("vime/utils/arguments.py", {"validate_kl_cov_args"})["validate_kl_cov_args"]
+    with pytest.raises(ValueError, match="--use-kl-cov"):
+        validate(args_for_loss(train_backend="torchtitan", **overrides))
+    validate(args_for_loss(train_backend="megatron", **overrides))
+
+
 def test_valid_kl_cov_configuration_and_legacy_namespace():
     validate = load_definitions("vime/utils/arguments.py", {"validate_kl_cov_args"})[
         "validate_kl_cov_args"
     ]
     validate(args_for_loss())
     validate(args_for_loss(kl_cov_coef=0.0, kl_cov_ratio=1.0))
+    validate(args_for_loss(train_backend="torchtitan", rollout_temperature=0.01))
     validate(SimpleNamespace())
+
+
+@pytest.mark.parametrize(
+    ("backend", "use_kl_cov", "sampling_defaults", "expected"),
+    [
+        ("torchtitan", True, (0.01, 1.0, -1), (0.01, 1.0, -1)),
+        ("torchtitan", True, (0.0, 0.8, 8), (0.0, 0.8, 8)),
+        ("torchtitan", False, (0.01, 1.0, -1), (0.7, 0.9, 2)),
+        ("megatron", True, (0.01, 1.0, -1), (0.7, 0.9, 2)),
+    ],
+)
+def test_kl_cov_keeps_agent_session_sampling(backend, use_kl_cov, sampling_defaults, expected):
+    scope = load_definitions("vime/agent/adapters/common.py", {"_sampling_params", "_vllm_sampling_body"})
+    keys = ("temperature", "top_p", "top_k")
+    session = SimpleNamespace(sampling_defaults=dict(zip(keys, sampling_defaults, strict=True)))
+    sampling = scope["_sampling_params"](
+        session,
+        {"temperature": 0.7, "top_p": 0.9, "top_k": 2, "max_tokens": 10},
+        max_token_keys=("max_tokens",),
+        stop_keys=(),
+        rollout_args=args_for_loss(train_backend=backend, use_kl_cov=use_kl_cov, rollout_temperature=0.01),
+    )
+    payload = scope["_vllm_sampling_body"](sampling)
+    assert tuple(payload[key] for key in keys) == expected
+    assert payload["max_tokens"] == 10

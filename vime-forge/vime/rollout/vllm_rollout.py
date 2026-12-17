@@ -11,19 +11,20 @@ from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from typing import Any
 
+import httpx
 import numpy as np
-import vllm_router  # noqa: F401 — ensures vllm-router is importable on startup
 from tqdm import tqdm
 
-from vime.backends.vllm_utils.server_control import abort_inflight_requests
+from vime.backends.vllm_utils.server_control import get_live_router_workers, set_servers_paused
+from vime.data.transport import discard_rollout_group, publish_rollout_async
 from vime.observability.trace_utils import build_vllm_meta_trace_attrs, trace_function, trace_span
-from vime.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
+from vime.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, finalize_rollout_groups
 from vime.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter, should_drop_dynamic_filter_output
 from vime.rollout.sample_hooks import apply_rollout_sample_hooks
-from vime.utils.async_utils import run
+from vime.utils.async_utils import AsyncPacer, run
 from vime.utils.data import Dataset
 from vime.utils.eval_config import EvalDatasetConfig
-from vime.utils.http_utils import get, post
+from vime.utils.http_utils import get, get_rollout_num_engines, is_generation_paused_error, post
 from vime.utils.misc import SingletonMeta, load_function
 from vime.utils import perf_timeline as ptl
 from vime.utils.processing_utils import (
@@ -41,9 +42,6 @@ __all__ = ["generate_rollout", "get_model_url", "prime_encoder"]
 logger = logging.getLogger(__name__)
 
 _PROCESSOR_PROMPT_KEYS = {"input_ids", "attention_mask"}
-
-# Re-sweep interval while draining; bounds how long a late straggler can run.
-_ABORT_RESWEEP_INTERVAL_S = 3.0
 
 
 def _coerce_flat_int_token_ids(ids: Any) -> list[int]:
@@ -104,43 +102,49 @@ def get_model_url(args: Namespace, model_name: str, endpoint: str = "/inference/
     return f"http://{args.vllm_router_ip}:{args.vllm_router_port}{endpoint}"
 
 
-def _get_image_urls(messages: list[dict[str, Any]]) -> list[str]:
+def _get_multimodal_parts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
-        image_url["url"]
+        part
         for message in messages
         if isinstance(message.get("content"), list)
         for part in message["content"]
-        if isinstance(part, dict) and part.get("type") == "image_url"
-        for image_url in [part.get("image_url")]
-        if isinstance(image_url, dict) and isinstance(image_url.get("url"), str)
+        if isinstance(part, dict) and part.get("type") in ("image_url", "audio_url", "video_url", "input_audio")
     ]
 
 
-async def prime_encoder(args: Namespace, messages: list[dict[str, Any]], *, model_name: str = "default") -> None:
-    """Make EC producers compute the images before their consumers generate."""
-    image_urls = _get_image_urls(messages)
-    encoders = (getattr(args, "vllm_model_encoder_endpoints", None) or {}).get(model_name)
+async def prime_encoder(
+    args: Namespace, messages: list[dict[str, Any]], *, model_name: str = "default"
+) -> dict[str, Any]:
+    """Make EC producers compute media and return their transfer parameters."""
+    media = _get_multimodal_parts(messages)
+    metadata = getattr(args, "vllm_model_encoder_endpoints", None) or {}
+    encoders = metadata.get(model_name)
     if encoders is None and model_name == "default":
-        metadata = getattr(args, "vllm_model_encoder_endpoints", None) or {}
         if len(metadata) == 1:
             encoders = next(iter(metadata.values()))
-    if not image_urls or encoders is None or not encoders[1]:
-        return
+    if not media or encoders is None or not encoders[1]:
+        return {}
     model, endpoints = encoders
 
-    async def prime(index: int, image_url: str) -> None:
-        await post(
-            f"{endpoints[index % len(endpoints)].rstrip('/')}/v1/chat/completions",
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": image_url}}]}],
-                "max_tokens": 1,
-                "stream": False,
-            },
-            headers={"x-request-id": str(uuid.uuid4())},
-        )
+    async def prime(index: int, item: dict[str, Any]) -> dict[str, Any]:
+        try:
+            response = await post(
+                f"{endpoints[index % len(endpoints)].rstrip('/')}/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": [item]}],
+                    "max_tokens": 1,
+                    "stream": False,
+                },
+                headers={"x-request-id": str(uuid.uuid4())},
+            )
+        except httpx.HTTPError:
+            logger.warning("Encoder unavailable; preserving media for local encoding", exc_info=True)
+            return {}
+        return response.get("ec_transfer_params") or {}
 
-    await asyncio.gather(*(prime(index, url) for index, url in enumerate(image_urls)))
+    parameters = await asyncio.gather(*(prime(index, item) for index, item in enumerate(media)))
+    return {key: value for params in parameters for key, value in params.items()}
 
 
 class GenerateState(metaclass=SingletonMeta):
@@ -148,15 +152,16 @@ class GenerateState(metaclass=SingletonMeta):
     The global state for the generation process.
     """
 
-    def __init__(self, args: Namespace) -> None:
+    def __init__(self, args: Namespace, *, concurrency: int | None = None) -> None:
         # persistent state for the generation process
         self.args = args
         self.tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
         self.processor = load_processor(args.hf_checkpoint, trust_remote_code=True)
 
         self.semaphore = asyncio.Semaphore(
-            args.vllm_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
+            concurrency if concurrency is not None else args.vllm_server_concurrency * get_rollout_num_engines(args)
         )
+        self.generation_pacer = AsyncPacer()
         self.sampling_params: dict[str, Any] = dict(
             temperature=args.rollout_temperature,
             top_p=args.rollout_top_p,
@@ -213,13 +218,14 @@ class GenerateState(metaclass=SingletonMeta):
         self.remaining_batch_size += len(samples)
 
 
-def _build_inference_sampling_params(sampling_params: dict[str, Any]) -> dict[str, Any]:
+def _build_inference_sampling_params(sampling_params: dict[str, Any], logprobs: int = 1) -> dict[str, Any]:
     """Map rollout ``sampling_params`` to vLLM ``/inference/v1/generate`` body."""
     sp: dict[str, Any] = {
         "max_tokens": sampling_params["max_new_tokens"],
         "temperature": sampling_params["temperature"],
         "top_p": sampling_params["top_p"],
-        "logprobs": 1,
+        "logprobs": logprobs,
+        "detokenize": bool(sampling_params.get("stop")),
     }
     if sampling_params.get("thinking_token_budget") is not None:
         sp["thinking_token_budget"] = int(sampling_params["thinking_token_budget"])
@@ -246,19 +252,22 @@ def _build_inference_sampling_params(sampling_params: dict[str, Any]) -> dict[st
 
 
 def _inference_generate_tokens_and_logprobs(choice: dict[str, Any]) -> tuple[list[int], list[float]]:
-    """Extract aligned token ids and log probabilities from a vLLM choice."""
+    """Require one log probability per token, allowing empty terminal tails."""
     token_ids = choice.get("token_ids")
+    if token_ids is None:
+        token_ids = []
     if not isinstance(token_ids, list) or not all(isinstance(token_id, int) for token_id in token_ids):
-        return [], []
+        raise ValueError("vLLM token_ids must be a list of integers")
 
     logprobs = choice.get("logprobs")
     content = logprobs.get("content") if isinstance(logprobs, dict) else []
-    content = content or []
-    log_probs = [
-        float(content[index].get("logprob", 0.0)) if index < len(content) and isinstance(content[index], dict) else 0.0
-        for index in range(len(token_ids))
-    ]
-    return token_ids, log_probs
+    if content is None:
+        content = []
+    if not isinstance(content, list):
+        raise ValueError("vLLM logprobs.content must be a list")
+    if len(token_ids) != len(content):
+        raise ValueError(f"vLLM token/logprob count mismatch: {len(token_ids)} tokens, {len(content)} logprobs")
+    return token_ids, [float(item["logprob"]) for item in content]
 
 
 def _mm_render_response_to_generate_body(render_data: Any, model: str) -> dict[str, Any]:
@@ -268,31 +277,7 @@ def _mm_render_response_to_generate_body(render_data: Any, model: str) -> dict[s
         body.setdefault("model", model)
         return body
 
-    if isinstance(render_data, list) and len(render_data) >= 2:
-        engine_prompts = render_data[1]
-        if not isinstance(engine_prompts, list) or not engine_prompts:
-            raise ValueError("chat/render: expected non-empty engine_prompts list")
-        p = engine_prompts[0]
-        if not isinstance(p, dict):
-            raise ValueError("chat/render: engine_prompts[0] must be a dict")
-        token_ids = p.get("prompt_token_ids") or p.get("token_ids")
-        if not isinstance(token_ids, list) or not token_ids:
-            raise ValueError("chat/render: missing prompt_token_ids / token_ids on engine prompt")
-        body: dict[str, Any] = {"token_ids": [int(x) for x in token_ids], "model": model}
-        if p.get("features") is not None:
-            body["features"] = p["features"]
-        elif isinstance(p.get("multi_modal_data"), dict):
-            try:
-                body["features"] = json.dumps(p["multi_modal_data"], default=str)
-            except TypeError:
-                pass
-        if p.get("cache_salt") is not None:
-            body["cache_salt"] = p["cache_salt"]
-        return body
-
-    raise ValueError(
-        "chat/render: unexpected JSON shape; expected a dict with token_ids or [conversation, engine_prompts] list"
-    )
+    raise ValueError("chat/render: unexpected JSON shape; expected a dict with token_ids")
 
 
 def _find_token_subsequence(haystack: list[int], needle: list[int], start: int = 0) -> int:
@@ -350,7 +335,7 @@ def _align_mm_feature_placeholders_to_tokens(generate_body: dict[str, Any], toke
 
 
 async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, Any]) -> Sample:
-    """Generate using vLLM router with token-based workflow"""
+    """Generate using traditional vLLM router with token-based workflow"""
     if args.ci_test:
         assert isinstance(sample.prompt, str)
 
@@ -372,7 +357,23 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         sample.status = Sample.Status.TRUNCATED
         return sample
 
-    inference_sampling_params = _build_inference_sampling_params(sampling_params)
+    score_centering = getattr(args, "use_score_centering", False)
+    if score_centering:
+        from vime.utils.score_centering import score_centering_request
+
+        score_centering_request(args, sampling_params)
+    logprobs = args.score_centering_top_k + 1 if score_centering and args.rollout_top_p == 1 else 1
+    score_centering_top_k = (0 if args.rollout_top_p < 1 else args.score_centering_top_k) if score_centering else None
+    inference_sampling_params = _build_inference_sampling_params(sampling_params, logprobs)
+    routed_experts_start = 0
+    if args.use_rollout_routing_replay and sample.response_length:
+        routed_experts_start = sample.get_rollout_routed_experts_length()
+        if routed_experts_start != len(sample.tokens) - 1:
+            raise ValueError(
+                f"R3 continuation {sample.index} has {routed_experts_start} routes, "
+                f"expected {len(sample.tokens) - 1}"
+            )
+        inference_sampling_params["routed_experts_prompt_start"] = routed_experts_start
 
     messages = build_multimodal_messages(sample.prompt, sample.multimodal_inputs)
 
@@ -390,19 +391,23 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
             "model": args.hf_checkpoint,
             "messages": messages,
         }
-        await prime_encoder(args, render_payload["messages"])
+        ec_transfer_params = await prime_encoder(args, render_payload["messages"])
         render_url = f"{base}/v1/chat/completions/render"
         with trace_span(sample, "vllm_mm_render", attrs={"model": args.hf_checkpoint}):
             render_data = await post(render_url, render_payload, headers=headers)
         generate_body = _mm_render_response_to_generate_body(render_data, args.hf_checkpoint)
+        if ec_transfer_params:
+            generate_body["ec_transfer_params"] = ec_transfer_params
         canonical_token_ids = _coerce_flat_int_token_ids(sample.tokens)
         if canonical_token_ids:
             _align_mm_feature_placeholders_to_tokens(generate_body, canonical_token_ids)
             generate_body["token_ids"] = canonical_token_ids
         generate_body["sampling_params"] = inference_sampling_params
+        if sample.cache_salt is not None:
+            generate_body["cache_salt"] = sample.cache_salt
         gen_url = f"{base}/inference/v1/generate"
         with trace_span(sample, "vllm_mm_generate", attrs={"max_tokens": sampling_params["max_new_tokens"]}):
-            output = await post(gen_url, generate_body, headers=headers)
+            output = await post(gen_url, generate_body, headers=headers, score_centering_top_k=score_centering_top_k)
     else:
         url = f"{base}/inference/v1/generate"
         payload = {
@@ -411,8 +416,10 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
             "sampling_params": inference_sampling_params,
         }
 
+        if sample.cache_salt is not None:
+            payload["cache_salt"] = sample.cache_salt
         with trace_span(sample, "vllm_generate", attrs={"max_new_tokens": sampling_params["max_new_tokens"]}) as span:
-            output = await post(url, payload, headers=headers)
+            output = await post(url, payload, headers=headers, score_centering_top_k=score_centering_top_k)
             if hasattr(span, "update"):
                 span.update(build_vllm_meta_trace_attrs(output))
 
@@ -420,6 +427,11 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
 
     # Parse token_ids and logprobs from vLLM response
     new_response_tokens, new_response_log_probs = _inference_generate_tokens_and_logprobs(choice)
+    meta_info = _inference_generate_meta_info(output)
+    if routed_experts_start:
+        meta_info["routed_experts_start_len"] = routed_experts_start
+    if score_centering:
+        meta_info.update(output["meta_info"])
 
     # Decode text from token_ids
     skip_sp = sampling_params.get("skip_special_tokens")
@@ -431,11 +443,41 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         tokens=new_response_tokens,
         log_probs=new_response_log_probs,
         trainable=True,
-        meta_info=_inference_generate_meta_info(output),
+        meta_info=meta_info,
         text=text,
     )
 
     return sample
+
+
+def _inference_generate_metrics(output: dict[str, Any]) -> dict[str, Any]:
+    metrics = output.get("metrics")
+    return metrics if isinstance(metrics, dict) else {}
+
+
+def _routed_experts_from_choice(choice: dict) -> np.ndarray | None:
+    """Decode the optional base64 ``.npy`` routing snapshot returned by vLLM."""
+    encoded = choice.get("routed_experts")
+    if encoded is None:
+        return None
+    if not isinstance(encoded, str):
+        raise ValueError("vLLM routed_experts must be a base64 string or null")
+    try:
+        raw = base64.b64decode(encoded.encode("ascii"), validate=True)
+        routed = np.load(io.BytesIO(raw), allow_pickle=False)
+    except (ValueError, OSError) as exc:
+        raise ValueError("Invalid vLLM routed_experts payload") from exc
+    if routed.ndim != 3:
+        raise ValueError(f"vLLM routed_experts must be rank-3, got shape={routed.shape}")
+    if routed.dtype.kind not in "iu":
+        raise ValueError(f"vLLM routed_experts requires integer expert ids, got {routed.dtype}")
+    bounds = np.iinfo(np.int32)
+    dtype_bounds = np.iinfo(routed.dtype)
+    if (dtype_bounds.min < bounds.min or dtype_bounds.max > bounds.max) and routed.size and (
+        int(routed.min()) < bounds.min or int(routed.max()) > bounds.max
+    ):
+        raise ValueError("vLLM routed_experts expert ids exceed the int32 range")
+    return np.ascontiguousarray(routed.astype(np.int32, copy=False))
 
 
 def _inference_generate_meta_info(output: dict[str, Any]) -> dict[str, Any]:
@@ -451,14 +493,22 @@ def _inference_generate_meta_info(output: dict[str, Any]) -> dict[str, Any]:
     else:
         finish = {"type": "stop"}
     meta: dict[str, Any] = {"finish_reason": finish}
-    if output.get("weight_version") is not None:
-        meta["weight_version"] = str(output["weight_version"])
+    meta["weight_versions"] = [
+        span["version"] for span in choice.get("weight_versions") or [] if span["start"] < span["end"]
+    ]
+    if "weight_versions" not in choice and output.get("weight_version") is not None:
+        meta["weight_versions"] = [str(output["weight_version"])]
+    if choice.get("weight_versions") is not None:
+        meta["weight_version_spans"] = [dict(span) for span in choice["weight_versions"]]
+    if choice.get("cache_salt") is not None:
+        meta["cache_salt"] = choice["cache_salt"]
     usage = output.get("usage")
     if usage:
         meta["prompt_tokens"] = usage.get("prompt_tokens", 0)
         meta["completion_tokens"] = usage.get("completion_tokens", 0)
         meta["cached_tokens"] = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-    spec_stats = output.get("request_spec_decode_stats")
+    metrics = _inference_generate_metrics(output)
+    spec_stats = metrics.get("speculative_decoding")
     if spec_stats:
         meta["spec_accept_token_num"] = spec_stats.get(
             "num_accepted_draft_tokens", spec_stats.get("num_accepted_tokens", 0)
@@ -468,10 +518,9 @@ def _inference_generate_meta_info(output: dict[str, Any]) -> dict[str, Any]:
 
     # MoE routing replay: vLLM ships routed_experts as a base64 .npy blob on the choice;
     # decode here and route through meta_info. #183: guard on value (null when replay off).
-    routed_experts = choice.get("routed_experts")
+    routed_experts = _routed_experts_from_choice(choice)
     if routed_experts is not None:
-        raw = base64.b64decode(routed_experts.encode("ascii"), validate=True)
-        meta["routed_experts"] = np.load(io.BytesIO(raw), allow_pickle=False)
+        meta["routed_experts"] = routed_experts
 
     sampling_mask = choice.get("sampling_mask")
     if sampling_mask is not None:
@@ -504,11 +553,17 @@ async def _run_request_abortable_generate(
 
 async def _run_server_abort_generate(
     state: GenerateState,
+    sample: Sample,
     generate_call: Awaitable[Sample | list[Sample]],
 ) -> Sample | list[Sample]:
     state.active_server_generations += 1
     try:
         return await generate_call
+    except httpx.HTTPStatusError as error:
+        if not state.aborted or not is_generation_paused_error(error):
+            raise
+        sample.status = Sample.Status.ABORTED
+        return sample
     finally:
         state.active_server_generations -= 1
 
@@ -533,8 +588,31 @@ async def generate_and_rm(
 
     state = GenerateState(args)
 
+    if evaluation and getattr(args, "use_score_centering", False):
+        args = copy.copy(args)
+        args.use_score_centering = False
+
+    # Custom generation and sample hooks may return freshly constructed Samples.
+    # Their task authorization and requested configuration belong to the input.
+    from vime.data.transport import inherit_queue_context
+
+    queue_input = copy.copy(sample)
+    if hasattr(sample, "_queue_lease") or hasattr(sample, "_queue_receipt"):
+        queue_input.queue_generation_requests = list(getattr(sample, "queue_generation_requests", [])) + [
+            {
+                "sampling_params": copy.deepcopy(sampling_params),
+                "generate_function": sample.generate_function_path or args.custom_generate_function_path,
+                "input_index": sample.index,
+                "input_group_index": sample.group_index,
+            }
+        ]
+
     # generate
-    async with state.semaphore:
+    with trace_span(sample, "rollout_admission_wait"):
+        await state.semaphore.acquire()
+    try:
+        with trace_span(sample, "rollout_pause_wait"):
+            await state.generation_pacer.wait()
         if state.aborted:
             sample.status = Sample.Status.ABORTED
             return sample
@@ -552,9 +630,13 @@ async def generate_and_rm(
             if getattr(generate_func, "abort_mode", None) == "request":
                 sample = await _run_request_abortable_generate(state, sample, generate_call)
             else:
-                sample = await _run_server_abort_generate(state, generate_call)
+                sample = await _run_server_abort_generate(state, sample, generate_call)
+    finally:
+        state.semaphore.release()
 
+    sample = inherit_queue_context(queue_input, sample)
     sample = await apply_rollout_sample_hooks(args, sample, evaluation=evaluation)
+    sample = inherit_queue_context(queue_input, sample)
 
     # for the rm that need the whole group, we will not do the rm here
     if args.group_rm:
@@ -568,7 +650,7 @@ async def generate_and_rm(
         samples_need_reward = [sample for sample in samples if sample.reward is None]
         with trace_span(samples_need_reward, "reward_model"):
             rewards = await batched_async_rm(args, samples_need_reward)
-        for sample, reward in zip(samples_need_reward, rewards, strict=True):
+        for sample, reward in zip(samples_need_reward, rewards, strict=False):
             sample.reward = reward
         return samples
     else:
@@ -588,8 +670,8 @@ async def generate_and_rm(
     attrs_getter=lambda args, group, sampling_params, evaluation=False: {"group_size": len(group)},
 )
 async def generate_and_rm_group(
-    args: Namespace, group: list[Sample], sampling_params: dict[str, Any], evaluation: bool = False
-) -> list[Sample] | list[list[Sample]]:
+    args: Namespace, group: list[Sample | list[Sample]], sampling_params: dict[str, Any], evaluation: bool = False
+) -> list[Sample | list[Sample]]:
     # ``generate_and_rm`` may return either a ``Sample`` or a ``list[Sample]``
     # depending on whether the ``--custom-generate-function-path`` callable
     # emits one trainable sample or several (e.g. multi-turn agent rollouts
@@ -602,28 +684,40 @@ async def generate_and_rm_group(
     if state.aborted:
         return group
 
-    # Generate a unique session_id for each sample in the group
+    # Retried groups can retain completed segmented trajectories. Their tokens,
+    # rewards, masks, sessions, and weight versions must survive unchanged.
     for sample in group:
+        if isinstance(sample, list):
+            if not sample or any(
+                segment.status not in (Sample.Status.COMPLETED, Sample.Status.TRUNCATED)
+                or (not args.group_rm and segment.reward is None)
+                for segment in sample
+            ):
+                raise ValueError("Only completed segmented trajectories can be retained in a retry group")
+            continue
         if sample.session_id is None:
             sample.session_id = str(uuid.uuid4())
 
-    tasks = []
+    tasks = {}
     for idx, sample in enumerate(group):
+        if isinstance(sample, list):
+            continue
         current_sampling_params = sampling_params.copy()
         if getattr(args, "vllm_enable_deterministic_inference", False):
             seed = state.group_sampling_seeds[idx]
             current_sampling_params["seed"] = seed
-        tasks.append(
-            asyncio.create_task(generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation))
-        )
+        tasks[idx] = asyncio.create_task(generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation))
 
-    group = await asyncio.gather(*tasks)
+    results = await asyncio.gather(*tasks.values())
+    group = list(group)
+    for idx, result in zip(tasks, results, strict=True):
+        group[idx] = result
 
     # for the rm that need the whole group, we will do the rm here
     if not state.aborted and args.group_rm:
         with trace_span(group, "group_reward_model"):
             rewards = await batched_async_rm(args, group)
-        for sample, reward in zip(group, rewards, strict=True):
+        for sample, reward in zip(group, rewards, strict=False):
             sample.reward = reward
 
     return group
@@ -641,47 +735,57 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
     for task in cancellable_tasks:
         task.cancel()
 
-    loop = asyncio.get_running_loop()
-    server_abort = state.active_server_generations > 0
-    if server_abort:
-        base = f"http://{args.vllm_router_ip}:{args.vllm_router_port}"
-        response = await get(f"{base}/workers")
-        urls = [worker["url"] for worker in response["workers"]]
-
-        # Delete-type abort: drop in-flight requests without pausing the scheduler.
-        await abort_inflight_requests(urls)
-        last_sweep = loop.time()
-
-    await asyncio.gather(*cancellable_tasks, return_exceptions=True)
-
-    # make sure all the pending tasks are finished
+    urls = []
+    failed = False
     count = 0
-    while state.pendings:
-        done, state.pendings = await asyncio.wait(
-            state.pendings,
-            timeout=_ABORT_RESWEEP_INTERVAL_S,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+    try:
+        # Close request-scoped sessions before pausing any server-wide generators.
+        await asyncio.gather(*cancellable_tasks, return_exceptions=True)
+        if state.active_server_generations:
+            router_url = f"http://{args.vllm_router_ip}:{args.vllm_router_port}"
+            if args.rollout_external:
+                workers = (await get(f"{router_url}/workers"))["workers"]
+            else:
+                # The manager's final health check runs only after this function
+                # returns. Prune dead URLs now so abort/drain itself can finish.
+                workers = await get_live_router_workers(router_url, timeout=args.rollout_health_check_timeout)
+            prefill_urls = [worker["url"] for worker in workers if worker.get("worker_type") == "prefill"]
+            other_urls = [worker["url"] for worker in workers if worker.get("worker_type") != "prefill"]
+            if prefill_urls:
+                # Abort excess prefill work while decode can still consume published KV handoffs.
+                urls.extend(prefill_urls)
+                await set_servers_paused(prefill_urls, paused=True)
+            if other_urls:
+                urls.extend(other_urls)
+                await set_servers_paused(other_urls, paused=True)
 
-        # Re-sweep on a fixed interval to truncate late stragglers (e.g. a
-        # multi-turn turn-2 fired after the initial abort), regardless of drain.
-        if server_abort and loop.time() - last_sweep >= _ABORT_RESWEEP_INTERVAL_S:
-            await abort_inflight_requests(urls)
-            last_sweep = loop.time()
+        # make sure all the pending tasks are finished
+        while state.pendings:
+            done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
 
-        if not args.partial_rollout:
-            continue
-
-        # for partial rollout, collect the partial samples into the data buffer
-        for task in done:
-            group = task.result()
-            if not any(sample.status == Sample.Status.ABORTED and sample.response_length > 0 for sample in group):
+            if not args.partial_rollout:
                 continue
-            for sample in group:
-                if sample.response and "start_rollout_id" not in sample.metadata:
-                    sample.metadata["start_rollout_id"] = rollout_id
-            aborted_samples.append(group)
-            count += len(group)
+
+            # for partial rollout, collect the partial samples into the data buffer
+            for task in done:
+                group = task.result()
+                if not any(sample.status == Sample.Status.ABORTED and sample.response_length > 0 for sample in group):
+                    continue
+                for sample in group:
+                    if sample.response and "start_rollout_id" not in sample.metadata:
+                        sample.metadata["start_rollout_id"] = rollout_id
+                aborted_samples.append(group)
+                count += len(group)
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            await set_servers_paused(urls, paused=False)
+        except Exception:
+            if not failed:
+                raise
+            logger.exception("Failed to resume vLLM servers while handling rollout abort failure")
 
     if args.partial_rollout:
         logger.info(f"Collected {count} partial samples into the data buffer")
@@ -704,9 +808,10 @@ async def generate_rollout_async(
             - data: a list of groups of samples generated by the rollout, length equals `rollout_batch_size`
             - aborted_samples: any partial groups collected during abort when partial_rollout is enabled
     """
-    assert args.rollout_global_dataset
 
     state = GenerateState(args)
+    reader = getattr(data_source, "__self__", None)
+    controller = getattr(reader, "controller", None)
 
     # instantiate data filters
     dynamic_filter = (
@@ -720,12 +825,18 @@ async def generate_rollout_async(
 
     data = []
     all_data = []
+    # The legacy all-samples hook can mutate selected and rejected groups.
+    # Preserve those objects until it runs; otherwise keep only stored refs.
+    keep_all_samples = args.rollout_all_samples_process_path is not None
     do_print = True
     pbar = tqdm(total=target_data_size * args.n_samples_per_prompt, desc="Rollout generation")
     while len(data) < target_data_size:
         while state.remaining_batch_size < target_data_size:
             # get samples from the buffer and submit the generation requests.
-            samples = data_source(args.over_sampling_batch_size)
+            if hasattr(reader, "get_samples_async"):
+                samples = await reader.get_samples_async(args.over_sampling_batch_size)
+            else:
+                samples = data_source(args.over_sampling_batch_size)
             state.submit_generate_tasks(samples)
 
         # wait for the generation to finish
@@ -752,16 +863,26 @@ async def generate_rollout_async(
                 do_print = False
 
             assert len(group) == args.n_samples_per_prompt
-            all_data.append(group)
+            if keep_all_samples:
+                all_data.append(group)
 
             # The dynamic filter contract is a flat list[Sample]; agent rollouts
             # fan out into list[list[Sample]] (see generate_and_rm_group).
             dynamic_filter_output = call_dynamic_filter(dynamic_filter, args, _flat)
+            metric_gatherer.on_group_completed(dynamic_filter_output)
             if should_drop_dynamic_filter_output(
                 dynamic_filter_output,
                 remaining_batch_size=state.remaining_batch_size,
                 target_data_size=target_data_size,
             ):
+                if not keep_all_samples:
+                    await asyncio.to_thread(
+                        discard_rollout_group,
+                        group,
+                        args,
+                        dynamic_filter_output.reason or "dynamic_filter",
+                        controller=controller,
+                    )
                 metric_gatherer.on_dynamic_filter_drop(reason=dynamic_filter_output.reason)
                 state.remaining_batch_size -= 1
                 continue
@@ -769,11 +890,13 @@ async def generate_rollout_async(
             # add the samples to the data
             # NOTE: here we have not stored all the unused samples back to the data buffer.
             if len(data) < target_data_size:
+                sample = group[0][0] if isinstance(group[0], list) else group[0]
+                if args.rollout_data_transport == "straw" and not keep_all_samples:
+                    group = await publish_rollout_async(group, args, rollout_id, group=True, controller=controller)
                 data.append(group)
                 pbar.update(args.n_samples_per_prompt)
 
     pbar.close()
-    sample = data[-1][0][0] if isinstance(data[-1][0], list) else data[-1][0]
     logger.info(
         f"Finish rollout: {[str(sample.prompt) + sample.response]}, label: {str(sample.label)[:100]}, reward: {sample.reward}",
     )
@@ -782,23 +905,30 @@ async def generate_rollout_async(
     aborted_samples = await abort(args, rollout_id)
 
     assert len(data) == args.rollout_batch_size, f"Got {len(data)} samples, expected {args.rollout_batch_size}"
-    data = sorted(data, key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index)
-    all_samples = sorted(
-        all_data, key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index
-    )
-
     # reset the global state to prevent effects on the next rollout or eval.
     state.reset()
-    if args.rollout_sample_filter_path is not None:
-        filter_func = load_function(args.rollout_sample_filter_path)
-        filter_func(args, data)
-
-    # There can be circumstances where users want to process all samples including filtered ones.
-    if args.rollout_all_samples_process_path is not None:
+    if keep_all_samples:
+        data.sort(key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index)
+        all_data.sort(key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index)
+        if args.rollout_sample_filter_path is not None:
+            load_function(args.rollout_sample_filter_path)(args, data)
         process_func = load_function(args.rollout_all_samples_process_path)
-        process_func(args, all_samples, data_source)
-
-    return RolloutFnTrainOutput(samples=data, metrics=metric_gatherer.collect()), aborted_samples
+        process_func(args, all_data, data_source)
+        if args.rollout_data_transport == "straw":
+            data = [
+                await publish_rollout_async(group, args, rollout_id, group=True, controller=controller)
+                for group in data
+            ]
+            data = await publish_rollout_async(data, args, rollout_id)
+        output = RolloutFnTrainOutput(samples=data, metrics=metric_gatherer.collect())
+    elif args.rollout_sample_filter_path is not None:
+        # Preserve the calling thread/context of custom batch hooks.
+        output = finalize_rollout_groups(args, rollout_id, data, metric_gatherer.collect(), controller=controller)
+    else:
+        output = await asyncio.to_thread(
+            finalize_rollout_groups, args, rollout_id, data, metric_gatherer.collect(), controller=controller
+        )
+    return output, aborted_samples
 
 
 EVAL_PROMPT_DATASET = {}
@@ -932,7 +1062,9 @@ async def eval_rollout_single_dataset(
         if do_print:
             logged_sample = sample[0] if isinstance(sample, list) else sample
             logger.info(
-                f"eval_rollout_single_dataset example data: {[str(logged_sample.prompt) + logged_sample.response]} reward={logged_sample.reward}"
+                "eval_rollout_single_dataset example data: "
+                f"{[str(logged_sample.prompt) + logged_sample.response]} "
+                f"reward={logged_sample.reward}"
             )
             do_print = False
         if isinstance(sample, list):
@@ -968,7 +1100,6 @@ def generate_rollout(
     Returns:
         RolloutFnTrainOutput | RolloutFnEvalOutput: the output of the rollout
     """
-    assert args.rollout_global_dataset
     if evaluation:
         output, _ = run(eval_rollout(args, rollout_id))
         return output

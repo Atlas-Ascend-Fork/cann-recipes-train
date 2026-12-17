@@ -179,13 +179,9 @@ TB_ARGS=(
 )
 
 # Appended only for async / fully-async; the whole group is dropped under sync.
-ASYNC_ARGS=(--update-weights-interval 1)   # bounds weight staleness
-add_when ROLLOUT_FN nonempty ASYNC_ARGS -- --rollout-function-path "${ROLLOUT_FN}"
-gate_when IS_ASYNC 1 ASYNC_ARGS
-
 # The training command line, in this order. Empty groups drop out on their own.
 TRAIN_ARGS=(
-   "${PLACEMENT_ARGS[@]}" "${ASYNC_ARGS[@]}" "${CKPT_ARGS[@]}" "${ROLLOUT_ARGS[@]}"
+   "${PLACEMENT_ARGS[@]}" "${CKPT_ARGS[@]}" "${ROLLOUT_ARGS[@]}"
    "${VLLM_ARGS[@]}"      "${EVAL_ARGS[@]}"  "${PERF_ARGS[@]}" "${GRPO_ARGS[@]}"
    "${RECIPE_ARGS[@]}"    "${TB_ARGS[@]}"    "${MISC_ARGS[@]}"
 )

@@ -29,9 +29,9 @@ die() { echo "✗ $*" >&2; exit 2; }
 cli_defaults() {
     DUMP_DIR=''
     REPLAY_DIR=''
-    TRAIN_ENTRY=''; TIS_ON=0
+    TRAIN_ENTRY=''
+    TIS_ON=0
     ROLLOUT_FN=''
-    IS_ASYNC=0
 
     # Task arguments: empty for a single-turn run, filled in by a task entry.
     AGENTIC_ARGS=()
@@ -69,22 +69,40 @@ cli_peek_local() {
     done
 }
 
+# Called with the final TRAIN_ARGS: with object-store transport, trajectory dumps
+# enable training recovery whose per-step snapshot drains in-flight fully-async work.
+cli_check_transport_args() {
+    local transport="" dumps=0 prev="" arg
+    for arg in "$@"; do
+        [[ "$prev" == --rollout-data-transport || "$arg" == --rollout-data-transport=* ]] && transport="${arg#--rollout-data-transport}"
+        [[ "$arg" == --save-debug-rollout-data ]] && dumps=1
+        prev="$arg"
+    done
+    if [[ "$MODE" == fully-async && "${transport#=}" != straw && "$dumps" == 1 ]]; then
+        die "fully-async with ${transport#=} transport keeps no trajectory dumps: keep straw or set VIME_RL_DUMP_MODE=off"
+    fi
+}
+
 cli_derive_mode() {
     local eval_default
     case "$MODE" in
-        sync)        TRAIN_ENTRY=train.py; IS_ASYNC=0
+        sync)        TRAIN_ENTRY=train.py;
                      eval_default=on ;;
-        async)       TRAIN_ENTRY=train_async.py; IS_ASYNC=1
+        async)       TRAIN_ENTRY=train_async.py;
                      TIS_ON=1
                      eval_default=on ;;
-        fully-async) TRAIN_ENTRY=train_async.py; IS_ASYNC=1
+        fully-async) TRAIN_ENTRY=train.py;
                      TIS_ON=1
-                     ROLLOUT_FN=vime.rollout.fully_async_rollout.generate_rollout_fully_async
-                     eval_default=off ;;   # that rollout raises in eval mode
+                     ROLLOUT_FN="${ROLLOUT_FN:-vime.rollout.fully_async_rollout.generate_rollout_fully_async}"
+                     # straw persists in-flight work for recovery; start_run gives each attempt
+                     # its own queue directory. Put it on shared storage for multi-node.
+                     ROLLOUT_TRANSPORT=straw
+                     eval_default=off ;;
         *)           die "unknown --mode: ${MODE} (sync | async | fully-async)" ;;
     esac
     # Follows MODE unless something already set it (local.sh, env).
     EVAL_ON="${EVAL_ON:-$eval_default}"
+    ROLLOUT_TRANSPORT="${ROLLOUT_TRANSPORT:-}"
 }
 
 cli_help() {
@@ -110,12 +128,39 @@ EOF
 
 # ── Validation ────────────────────────────────────────────────────────
 
+preflight_ports() {
+    local -a names=(VIME_RAY_PORT VIME_RAY_DASHBOARD_PORT VIME_RAY_DASHBOARD_AGENT_PORT
+                    RAY_MIN_WORKER_PORT RAY_MAX_WORKER_PORT VIME_VLLM_ENGINE_PORT_BASE)
+    local -a ports=()
+    local name value i
+    for name in "${names[@]}"; do
+        value=${!name}
+        [[ "$value" =~ ^[0-9]{1,5}$ ]] && (( 10#$value >= 1 && 10#$value <= 65535 )) ||
+            die "$name=$value must be a TCP port in 1..65535"
+        ports+=("$(( 10#$value ))")
+    done
+    local ray_min=${ports[3]} ray_max=${ports[4]} engine_min=${ports[5]}
+    local engine_max=$((engine_min + 499))
+    (( ray_min <= ray_max )) || die "RAY_MIN_WORKER_PORT must be <= RAY_MAX_WORKER_PORT"
+    (( engine_max <= 65535 )) || die "VIME_VLLM_ENGINE_PORT_BASE must leave 500 TCP ports"
+    if (( ray_max == 30999 + VIME_SLOT * 1000 && ray_max >= 60000 )); then
+        die "The derived Ray worker range reaches the default HCCL port region. Set RAY_MIN_WORKER_PORT and RAY_MAX_WORKER_PORT."
+    fi
+    if (( ray_min <= engine_max && engine_min <= ray_max )); then
+        die "Ray worker and vLLM engine port ranges overlap"
+    fi
+    for ((i = 0; i < 3; i++)); do
+        value=${ports[i]}
+        if (( (value >= ray_min && value <= ray_max) || (value >= engine_min && value <= engine_max) )); then
+            die "${names[i]}=$value overlaps the Ray worker or vLLM engine port range"
+        fi
+    done
+}
+
 preflight_cli() {
+    preflight_ports
     [[ -z "$DUMP_DIR" || -z "$REPLAY_DIR" ]] || \
         die "--dump-dir and --replay-dir are mutually exclusive (one writes, one reads)."
-
-    [[ "$MODE" != fully-async || "$EVAL_ON" != on ]] || \
-        die "MODE=fully-async cannot run eval: generate_rollout_fully_async raises in eval mode. Drop the EVAL_ON=on override."
 
     [[ "$VIME_NOFILE_LIMIT" =~ ^[0-9]+$ ]] || die "VIME_NOFILE_LIMIT must be an integer"
 
@@ -488,7 +533,12 @@ launch_archive() {
     chmod +x "${dir}/rerun.sh"
 }
 
-launch_ray_head() { ${RAY_CLI} start "${RAY_HEAD_ARGS[@]}"; }
+launch_ray_head() {
+    if ${RAY_CLI} status --address="${MASTER_ADDR}:${VIME_RAY_PORT}" >/dev/null 2>&1; then
+        return
+    fi
+    ${RAY_CLI} start "${RAY_HEAD_ARGS[@]}"
+}
 
 # ── The two halves the model script sits between ──────────────────────
 
@@ -565,8 +615,7 @@ configure_run() {
                    --disable-usage-stats)
 
     rt_env_init
-    # Armed as soon as the marker exists, so a failure anywhere below still clears the slot.
-    trap reclaim_slot EXIT
+    # Serving survives a failed trainer. Explicit reclaim.sh remains available.
     RUN_CONFIGURED=1
 }
 
@@ -588,6 +637,7 @@ start_run() {
                "PYTHONPATH=${REPO_ROOT}:${PYTHONPATH:-}" \
                "VIME_VLLM_EXECUTABLE=${VIME_VLLM_EXECUTABLE}" \
                "VIME_VLLM_PYTHON=${VIME_VLLM_PYTHON}" \
+               "VIME_VLLM_ENGINE_PORT_BASE=${VIME_VLLM_ENGINE_PORT_BASE}" \
                "VIME_LAUNCHER_RUN_ID=${VIME_LAUNCHER_RUN_ID}" \
                "HCCL_HOST_SOCKET_PORT_RANGE=${HCCL_HOST_SOCKET_PORT_RANGE}" \
                "HCCL_NPU_SOCKET_PORT_RANGE=${HCCL_NPU_SOCKET_PORT_RANGE}" \
@@ -641,17 +691,29 @@ start_run() {
     TRAIN_ARGS+=(
         --train-env-vars "{\"TORCH_EXTENSIONS_DIR\":\"${TORCHTITAN_TORCH_EXTENSIONS_DIR}\"}"
     )
+    if [[ "$MODE" == fully-async ]]; then
+        # Keep policy and straw transport; defaults in common/default.sh, user overrides win.
+        TRAIN_ARGS+=(--rollout-function-path "$ROLLOUT_FN"
+                     --eval-function-path vime.rollout.vllm_rollout.generate_rollout
+                     --flush-cache-interval "$FLUSH_CACHE_INTERVAL"
+                    )
+        [[ "$PARTIAL_ROLLOUT" == 1 ]] && TRAIN_ARGS+=(--partial-rollout)
+    fi
+    add_when ROLLOUT_TRANSPORT nonempty TRAIN_ARGS -- \
+        --rollout-data-transport "$ROLLOUT_TRANSPORT" \
+        --rollout-data-dir "${ROLLOUT_DATA_DIR:-${VIME_WORKSPACE}/rollout_data/${RUN_NAME}/${RUN_STAMP}}"
+
     # Append user overrides before merging NZ: --vllm-additional-config is
     # last-wins, so a JSON in OVERRIDE_ARGS/EXTRA_ARGS would otherwise replace
     # the injected weight_nz_mode=0.
     TRAIN_ARGS+=("${AGENTIC_ARGS[@]}" "${OVERRIDE_ARGS[@]}" "${EXTRA_ARGS[@]}")
+    cli_check_transport_args "${TRAIN_ARGS[@]}"
     merge_weight_nz_mode  # update TRAIN_ARGS (now includes overrides/extras)
 
     TRAIN_CMD=("${TRAIN_PYTHON}" "${REPO_ROOT}/${TRAIN_ENTRY}" --train-backend torchtitan "${COLOCATE_ARGS[@]}"
                "${TRAIN_ARGS[@]}")
 
-    # An earlier run of this slot may have left ray or vLLM behind; a busy ray port stays fatal.
-    reclaim_slot || die "could not reclaim slot ${VIME_SLOT}"
+    # The driver reattaches retained serving; preserve an existing Ray head.
 
     echo "config: ${LOCAL_NOTE}"
     echo "mode: ${MODE} (${TRAIN_ENTRY})  ckpt: ${CKPT_DIR}  archive: ${ARCHIVE_DIR}"

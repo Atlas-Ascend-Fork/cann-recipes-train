@@ -1,7 +1,6 @@
 """PD and EPD-specific vLLM deployment sequencing."""
 
 import logging
-import uuid
 from typing import Any
 
 import ray
@@ -17,15 +16,20 @@ def start_pd_server_groups(
     placement: ServerGroupPlacement,
     router_ip: str | None,
     router_port: int | None,
-) -> tuple[list[ServerGroup], list[Any]]:
+    port_cursors: dict[str, int],
+    *,
+    register_to_router: bool = True,
+) -> tuple[list[ServerGroup], list[Any], dict[str, int]]:
     """Start prefill/decode groups without waiting for final engine initialization."""
     server_groups = []
     init_handles = []
     for group_config in model_config.server_groups:
         group = placement.create(group_config, router_ip, router_port)
-        init_handles.extend(placement.start(group))
+        group.register_to_router = register_to_router
+        handles, port_cursors = group.start_engines(port_cursors)
+        init_handles.extend(handles)
         server_groups.append(group)
-    return server_groups, init_handles
+    return server_groups, init_handles, port_cursors
 
 
 def start_epd_server_groups(
@@ -33,18 +37,23 @@ def start_epd_server_groups(
     placement: ServerGroupPlacement,
     router_ip: str | None,
     router_port: int | None,
-) -> tuple[list[ServerGroup], list[Any], list[str]]:
-    """Start encoder groups first, then inject their endpoints into LLM groups."""
+    port_cursors: dict[str, int],
+    *,
+    register_to_router: bool = True,
+) -> tuple[list[ServerGroup], list[Any], dict[str, int], list[str]]:
+    """Start encoder groups first, then return their endpoints for rollout."""
     server_groups = []
     transfer_overrides = {
         "ec_transfer_config": {
+            "ec_connector": "ECCPUConnector",
             "ec_connector_extra_config": {
-                "shared_storage_path": f"/dev/shm/vime-ec-{uuid.uuid4().hex}",
+                "ec_cpu_bytes": 1_000_000_000,
+                "ec_enable_nixl": True,
             },
         },
     }
 
-    encoder_endpoints: list[str] = []
+    encoder_urls: list[str] = []
     for group_config in model_config.server_groups:
         if group_config.worker_type != "encoder":
             continue
@@ -54,48 +63,44 @@ def start_epd_server_groups(
             router_port,
             overrides_extra=transfer_overrides,
         )
-        handles = placement.start(group)
+        group.register_to_router = register_to_router
+        handles, port_cursors = group.start_engines(port_cursors)
         if handles:
             ray.get(handles)
-        endpoints = ray.get([engine.get_url.remote() for engine in group.engines])
-        encoder_endpoints.extend(endpoint for endpoint in endpoints if endpoint is not None)
+        urls = ray.get([engine.get_url.remote() for engine in group.engines])
+        encoder_urls.extend(url for url in urls if url is not None)
         server_groups.append(group)
 
-    logger.info("EPD phase 1 done: collected %d encoder endpoints", len(encoder_endpoints))
+    logger.info(f"EPD phase 1 done: collected {len(encoder_urls)} encoder URLs: {encoder_urls}")
 
     init_handles = []
     for group_config in model_config.server_groups:
         if group_config.worker_type == "encoder":
             continue
-        overrides_extra = transfer_overrides if group_config.worker_type in ("regular", "prefill") else None
-        if overrides_extra is not None and encoder_endpoints:
-            overrides_extra = {
-                **transfer_overrides,
-                "language_only": True,
-                "encoder_urls": encoder_endpoints,
-            }
+        overrides_extra = (
+            transfer_overrides if encoder_urls and group_config.worker_type in ("prefill", "regular") else None
+        )
         group = placement.create(
             group_config,
             router_ip,
             router_port,
             overrides_extra=overrides_extra,
         )
-        init_handles.extend(placement.start(group))
+        group.register_to_router = register_to_router
+        handles, port_cursors = group.start_engines(port_cursors)
+        init_handles.extend(handles)
         server_groups.append(group)
 
-    return server_groups, init_handles, encoder_endpoints
+    return server_groups, init_handles, port_cursors, encoder_urls
 
 
 def collect_pd_urls(server_groups: list[ServerGroup]) -> tuple[list[tuple[str, None]], list[str]]:
-    """Collect static prefill/decode endpoints after engine initialization."""
+    """Use allocated node-0 addresses without waiting on engine actor RPCs."""
     prefill_urls = []
     decode_urls = []
     for group in server_groups:
-        for engine in group.engines:
-            if engine is None:
-                continue
-            url = ray.get(engine.get_url.remote())
-            if not url:
+        for index, url in group.engine_urls.items():
+            if index % group.nodes_per_engine or group.all_engines[index] is None:
                 continue
             if group.worker_type == "prefill":
                 prefill_urls.append((url, None))

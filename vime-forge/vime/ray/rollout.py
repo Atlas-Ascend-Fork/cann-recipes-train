@@ -1,18 +1,20 @@
 import itertools
 import logging
 import time
+import uuid
+from pathlib import Path
 from typing import Any
 
 import ray
+import requests
 
-from vime.backends.vllm_utils.deployment import start_rollout_servers
+from vime.data.batch_builder import BatchBuilder
+from vime.data.transport import DiskPayloadRef, accept_raw_rollout, check_rollout_storage, load_rollout_samples
 from vime.observability import logging_utils
 from vime.observability.logging_utils import configure_logger, init_tracking
 from vime.observability.rollout_data_utils import (
-    collect_rollout_routed_experts,
     load_debug_rollout_data,
     save_debug_rollout_data,
-    tensorize_rollout_data_for_training,
     validate_rollout_id_annotated,
 )
 from vime.observability.rollout_metrics import (
@@ -21,20 +23,14 @@ from vime.observability.rollout_metrics import (
     log_rollout_data,
     record_grpo_group_reward_events,
 )
-from vime.rollout.base_types import call_rollout_fn
-from vime.rollout.reward_normalization import normalize_rewards_by_trajectory
+from vime.rollout.base_types import RolloutFnTrainOutput, call_rollout_fn
 from vime.rollout.sample_hooks import set_current_rollout_id
-from vime.utils.data import get_source
-from vime.utils.dp_schedule import (
-    PER_SAMPLE_TRAIN_DATA_KEYS,
-    build_dp_schedule,
-    pad_train_data_for_dp_alignment,
-)
-from vime.utils.health_monitor import RolloutHealthMonitor
+from vime.utils.cleanup import Cleanup
 from vime.utils.http_utils import init_http_client
-from vime.utils.misc import Box, load_function
+from vime.utils.misc import load_function
+from vime.utils.weight_sync import should_flush_cache
+from vime.utils.staleness import fully_async_metrics_enabled
 from vime.utils import perf_timeline as ptl
-from vime.utils.types import Sample
 
 from .utils import Lock, add_default_ray_env_vars
 
@@ -46,36 +42,106 @@ logger = logging.getLogger(__name__)
 
 @ray.remote
 class RolloutManager:
-    """The class to run rollout and convert rollout data to training data."""
+    """Generate and convert batches, borrowing internal engines from serving.
 
-    def __init__(self, args, pg):
+    The serving owner retains engines and queue state across manager death.
+    Recovery retains raw/global converted batches across trainer death. This
+    manager owns transient readers, conversion and the current trainer's shards.
+    """
+
+    def __init__(self, args, pg, *, restore_plan=None, serving=None, deployment=None):
         configure_logger()
 
+        from vime.ray.training_recovery import TrainingRecovery, TrainingResume, training_recovery_enabled
+
+        self.serving = serving
+        self._serving_reused = bool(deployment and deployment.reused)
+        self._training_prepared = False
+        self._offloaded_with_kv = False
+        self._pending_init_handles = list(deployment.init_handles) if deployment else []
+        self.recovery = (
+            TrainingRecovery(args, restore_plan, retained_serving=deployment.reused)
+            if serving is not None and training_recovery_enabled(args)
+            else None
+        )
+        if self.recovery is not None:
+            args = TrainingResume(
+                self.recovery.restore_plan,
+                self.recovery.checkpoint,
+                getattr(args, "update_weight_start_version", 0),
+                deployment.reused,
+            ).apply(args)
+            restore_plan = self.recovery.restore_plan
+        self._recovery_admission_was_paused = None
         self.pg = pg
         self.args = args
         # Validate the optional GRPO metric setting before starting rollout servers.
         get_grpo_max_cg(self.args)
+        self.controller = deployment.controller if deployment else None
+        self._owns_controller = False
+        self._fully_async_weight_update_count = 0
+        self.weight_version = None
+        self.training_weight_version = getattr(args, "update_weight_start_version", 0)
+        if args.rollout_data_transport == "straw":
+            check_rollout_storage(args)
 
         rollout_init_handles: list[Any] = []
         if self.args.debug_train_only:
             self.servers: dict[str, Any] = {}
+        elif deployment is not None:
+            # This is a handle snapshot; the serving owner remains responsible
+            # for topology changes and survives replacement of this manager.
+            self.servers = deployment.servers
+            init_http_client(args)
         else:
+            from vime.backends.vllm_utils.deployment import start_rollout_servers
+
             init_http_client(args)
             self.servers, rollout_init_handles = start_rollout_servers(args, pg)
 
         data_source_cls = load_function(self.args.data_source_path)
-        self.data_source = data_source_cls(args)
+        if args.rollout_data_transport == "straw":
+            from vime.data.queue_data_source import QueueDataSource, QueueReader, create_queue_controller
+
+            # Custom sources keep their args-only constructor and may already
+            # own a controller. Construct them before creating a default one.
+            if data_source_cls is not QueueDataSource:
+                self.data_source = data_source_cls(args)
+                if isinstance(self.data_source, QueueReader):
+                    self.controller = self.data_source.controller
+            if self.controller is None:
+                if serving is not None:
+                    self.controller = ray.get(serving.get_queue_controller.remote())
+                else:
+                    self.controller = create_queue_controller(args, restore_plan=restore_plan)
+                    self._owns_controller = True
+            if data_source_cls is QueueDataSource:
+                self.data_source = data_source_cls(
+                    args,
+                    controller=self.controller,
+                    restore_plan=restore_plan,
+                    reader_generation=uuid.uuid4().hex if serving is not None else "",
+                )
+                if self.recovery is not None and self.recovery.source_state is not None:
+                    self.recovery.reconcile_collection(self.controller, self.data_source.execution_id)
+                    # A dead manager's readers may have delivered these samples
+                    # already. Exclude retained batches before fencing/replaying
+                    # its readers, so each accepted sample is delivered once.
+                    excluded = set()
+                    for rollout_id in self.recovery.batches:
+                        for sample in self.recovery.load_raw(rollout_id):
+                            excluded.update(getattr(sample, "_queue_source_positions", []))
+                            if receipt := getattr(sample, "_queue_receipt", None):
+                                excluded.add(receipt["position"])
+                    self.data_source.restore_manager(self.recovery.source_state, excluded=sorted(excluded))
+        else:
+            self.data_source = data_source_cls(args)
+            if self.recovery is not None and self.recovery.source_state is not None:
+                self.data_source.load_state_dict(self.recovery.source_state)
 
         self.generate_rollout = load_function(self.args.rollout_function_path)
         self.eval_generate_rollout = load_function(self.args.eval_function_path)
-        self.custom_reward_post_process_func = None
-        if self.args.custom_reward_post_process_path is not None:
-            self.custom_reward_post_process_func = load_function(self.args.custom_reward_post_process_path)
-        self.custom_convert_samples_to_train_data_func = None
-        if self.args.custom_convert_samples_to_train_data_path is not None:
-            self.custom_convert_samples_to_train_data_func = load_function(
-                self.args.custom_convert_samples_to_train_data_path
-            )
+        self.batch_builder = BatchBuilder(args, controller=self.controller)
         path = self.args.custom_train_data_postprocess_path
         self.train_data_postprocess = load_function(path) if path else None
         logger.info(f"import {self.args.rollout_function_path} as generate_rollout function.")
@@ -85,21 +151,19 @@ class RolloutManager:
             ray.get(rollout_init_handles)
 
         init_tracking(args, primary=False)
-        self.rollout_engine_lock = Lock.options(
-            num_cpus=1,
-            num_gpus=0,
-            runtime_env={"env_vars": add_default_ray_env_vars()},
-        ).remote()
+        self.rollout_engine_lock = (
+            deployment.engine_lock
+            if deployment is not None
+            else Lock.options(
+                num_cpus=1,
+                num_gpus=0,
+                runtime_env={"env_vars": add_default_ray_env_vars()},
+            ).remote()
+        )
         self.rollout_id = -1
-
-        self._health_monitors = []
-        if not self.args.debug_train_only and self.args.use_fault_tolerance:
-            for srv in self.servers.values():
-                for group in srv.server_groups:
-                    monitor = RolloutHealthMonitor(group, args)
-                    monitor.start()
-                    self._health_monitors.append(monitor)
-            self._ci_fault_injection_pending = self.args.ci_test  # Flag for CI fault injection
+        if self.recovery is not None:
+            self.recovery.source_state = self._source_state()
+            self.recovery.persist()
 
     def _get_metrics_router_addr(self) -> str | None:
         """Return the full Prometheus scrape URL for the rollout router.
@@ -120,39 +184,164 @@ class RolloutManager:
         """Public wrapper for remote calls from the driver process."""
         return self._get_metrics_router_addr()
 
-    def _try_ci_fault_injection(self):
-        """Try to inject fault during generate (when health monitor is running)."""
-        if not self._ci_fault_injection_pending:
-            return
+    def pause_rollout_admission(self):
+        """Stop the distributed producer before engines drain for a weight update."""
+        worker = getattr(self.data_source, "consumers", {}).get("fully_async")
+        return worker.pause(drain=False) if worker is not None else True
 
-        # Only inject fault once
-        self._ci_fault_injection_pending = False
+    def resume_rollout_admission(self, was_paused):
+        if not was_paused:
+            self.data_source.consumers["fully_async"].resume()
 
-        if (
-            self.server
-            and self.server.server_groups
-            and self.server.server_groups[0].all_engines
-            and self.server.server_groups[0].all_engines[0]
+    def dispose(self, timeout=None):
+        from vime.data.transport import seal_rollout_store
+
+        # The driver disposes serving separately, even when a custom source
+        # fails here. Managers close only resources they own, never borrowed ones.
+        with Cleanup(getattr(self.args, "rollout_cleanup_timeout", 60) if timeout is None else timeout) as cleanup:
+            if close := getattr(self.data_source, "close", None):
+                cleanup.run("close rollout data source", close)
+            if self.recovery is not None:
+                cleanup.run("release replay history", self.recovery.release_batches)
+                cleanup.run("remove recovery journal", self.recovery.journal.unlink, missing_ok=True)
+            if self._owns_controller:
+                cleanup.run(
+                    "close queue controller",
+                    lambda: ray.get(self.controller.close.remote(), timeout=cleanup.remaining),
+                )
+                cleanup.run("terminate queue controller", ray.kill, self.controller, no_restart=True)
+            cleanup.run("seal rollout storage", seal_rollout_store, self.args)
+            cleanup.run("finish manager tracking", logging_utils.finish_tracking, self.args)
+
+    def attach_training(self, args, deployment):
+        """Bind a driver to the same serving owner, including after manager death."""
+        from vime.data.queue_data_source import QueueDataSource
+        from vime.ray.training_recovery import TrainingResume
+
+        was_paused = self.pause_rollout_admission()
+        if self._recovery_admission_was_paused is None:
+            # Remember the original state across repeated attachments; a
+            # restart must not resume a producer that was already paused.
+            self._recovery_admission_was_paused = was_paused
+        self._serving_reused = deployment.reused
+        self._pending_init_handles = list(deployment.init_handles)
+        self._training_prepared = False
+        self.pg = deployment.placements["rollout"]
+        self.servers = deployment.servers
+        if self.recovery is not None:
+            self.recovery.reconcile_checkpoint()
+            if isinstance(self.data_source, QueueDataSource):
+                # A queue commit can succeed while its RPC fails. Reconcile on
+                # live-manager retries too, before training can consume and GC
+                # a conversion missing from the checkpoint replay window.
+                self.recovery.reconcile_collection(self.controller, self.data_source.execution_id)
+        # The saved load boundary wins over new CLI settings, while trainer
+        # parallelism and memory limits still come from the new attempt.
+        weight_version = getattr(args, "update_weight_start_version", 0)
+        if deployment.reused:
+            weight_version = ray.get(self.serving.get_weight_version.remote(allow_inconsistent=True)) or 0
+        resume = TrainingResume(
+            self.recovery.restore_plan if self.recovery is not None else deployment.restore_plan,
+            self.recovery.checkpoint if self.recovery is not None else None,
+            weight_version,
+            deployment.reused,
+        )
+        previous_args = self.args
+        self.args = resume.apply(args)
+        if any(
+            getattr(previous_args, name, None) != getattr(self.args, name, None)
+            for name in ("use_wandb", "wandb_run_id", "wandb_project", "wandb_team", "wandb_host", "wandb_mode")
         ):
-            logger.info("CI Fault Injection: Simulating crash on engine 0 during generate")
-            try:
-                # This will cause the ray actor to exit
-                self.server.server_groups[0].all_engines[0].simulate_crash.remote()
-                # Wait for health monitor to detect the crash and mark engine as None
-                # health_check_interval + health_check_timeout + buffer
-                wait_time = self.args.rollout_health_check_interval + self.args.rollout_health_check_timeout + 5
-                logger.info(f"CI Fault Injection: Waiting {wait_time}s for health monitor to detect crash")
-                time.sleep(wait_time)
-            except Exception as e:
-                logger.warning(f"CI Fault Injection failed: {e}")
+            # The retained manager's process-global logger still belongs to
+            # the previous driver, even after its configuration is replaced.
+            logging_utils.finish_tracking(previous_args)
+            if self.args.use_wandb:
+                init_tracking(self.args, primary=False)
+        # Trainer layout affects batch splitting. Sources and their long-lived
+        # workers keep their original rollout configuration; recovery keeps its
+        # own storage configuration and checkpoint boundary.
+        self.batch_builder.args = self.args
+        self.rollout_engine_lock = deployment.engine_lock
+        self.training_weight_version = weight_version
+        return resume
 
-    def dispose(self):
-        for monitor in self._health_monitors:
-            monitor.stop()
-        engines = [engine for server in self.servers.values() for engine in server.all_engines if engine is not None]
-        if engines:
-            ray.get([engine.shutdown.remote() for engine in engines])
-        logging_utils.finish_tracking(self.args)
+    def prepare_training(self):
+        """Join serving and prepare its allocations before the first weight push."""
+        if self._training_prepared:
+            return
+        ray.get(self._pending_init_handles)
+        self._pending_init_handles = []
+        # A statically seeded router can still be waiting for its first worker
+        # health poll after model init. Join readiness here, after trainer init,
+        # so restoring the old router never serializes model initialization.
+        for server in getattr(self, "servers", {}).values():
+            if not any(group.worker_type == "prefill" for group in server.server_groups):
+                continue
+            deadline = time.monotonic() + self.args.router_worker_startup_timeout_secs
+            while True:
+                try:
+                    response = requests.get(f"http://{server.router_ip}:{server.router_port}/health", timeout=2)
+                    if response.status_code == 200:
+                        break
+                except requests.RequestException:
+                    pass
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"PD router {server.router_ip}:{server.router_port} did not become ready")
+                time.sleep(0.1)
+        if self.args.check_weight_update_equal and not self._serving_reused:
+            self.check_weights(action="snapshot")
+            self.check_weights(action="reset_tensors")
+        if self.args.offload_rollout:
+            self.offload()
+        self._training_prepared = True
+
+    def register_training_actors(self, role, actors, configuration):
+        if self.serving is not None:
+            ray.get(self.serving.register_trainers.remote(role, actors))
+        values = self.recovery.resume_role(role, configuration) if self.recovery is not None else {}
+        values["update_weight_start_version"] = self.training_weight_version
+        return values
+
+    def detach_training(self):
+        was_paused = self.pause_rollout_admission()
+        if self._recovery_admission_was_paused is None:
+            # A second cleanup or a failed attachment must retain the original
+            # state, rather than recording the pause made by recovery itself.
+            self._recovery_admission_was_paused = was_paused
+        logger.warning("Training stopped; preserving serving and available replay batches for manual restart")
+
+    def _source_state(self):
+        """Snapshot the cursor, leaving live queue tasks with their controller."""
+        from vime.data.queue_data_source import QueueDataSource
+
+        if isinstance(self.data_source, QueueDataSource):
+            return self.data_source.manager_state()
+        if state_dict := getattr(self.data_source, "state_dict", None):
+            return state_dict()
+        return None
+
+    def training_ready(self):
+        # train.py calls this only after publishing restored weights. Starting
+        # producers earlier could generate with the failed attempt's weights.
+        if self._recovery_admission_was_paused is not None:
+            self.resume_rollout_admission(self._recovery_admission_was_paused)
+            self._recovery_admission_was_paused = None
+
+    def checkpoint_committed(self, rollout_id):
+        if self.recovery is not None:
+            self.recovery.checkpoint_committed(rollout_id)
+
+    def get_weight_version(self):
+        if self.serving is not None:
+            return ray.get(self.serving.get_weight_version.remote())
+        server = self._get_updatable_server()
+        engines = [engine for engine in server.engines if engine is not None] if server else []
+        versions = ray.get([engine.get_weight_version.remote() for engine in engines])
+        if not versions:
+            return None
+        if len(set(versions)) != 1 or not str(versions[0]).isdigit():
+            raise RuntimeError(f"Cannot checkpoint inconsistent serving weight versions: {versions}")
+        return int(versions[0])
 
     @property
     def server(self) -> Any | None:
@@ -167,10 +356,7 @@ class RolloutManager:
         When multiple updatable servers exist, returns the first one
         (multi-model weight update is not yet supported).
         """
-        for srv in self.servers.values():
-            if srv.update_weights:
-                return srv
-        return None
+        return next((server for server in self.servers.values() if server.update_weights), None)
 
     @property
     def rollout_engines(self):
@@ -208,6 +394,8 @@ class RolloutManager:
         ``update_weights=True``.  Frozen models (reference, reward,
         etc.) are automatically excluded.
         """
+        if self.serving is not None:
+            return ray.get(self.serving.get_updatable_engines_and_lock.remote())
         srv = self._get_updatable_server()
         engines = srv.engines if srv else []
         gpu_counts = srv.engine_gpu_counts if srv else []
@@ -216,8 +404,9 @@ class RolloutManager:
         num_new = srv.num_new_engines if srv else 0
         return engines, self.rollout_engine_lock, num_new, gpu_counts, gpu_offsets, parallel_configs
 
+
+
     def get_num_rollout_per_epoch(self):
-        assert self.args.rollout_global_dataset
         return len(self.data_source) // self.args.rollout_batch_size
 
     @ptl.perf_step
@@ -225,38 +414,99 @@ class RolloutManager:
     def generate(self, rollout_id):
         start_time = time.time()
         self.rollout_id = rollout_id
+        self.batch_builder.rollout_id = rollout_id
         set_current_rollout_id(rollout_id)
         self.health_monitoring_resume()
-        if self.args.ci_test and self.args.use_fault_tolerance and rollout_id >= 2:
-            self._try_ci_fault_injection()
-        profile_engines = (
-            [engine for engine in self.rollout_engines if engine is not None]
-            if self._should_auto_profile(rollout_id)
-            else []
+        # The legacy flag still selects deliberate CI crash injection. It no
+        # longer gates internal health checks, and external servers are never
+        # eligible for this internal-engine test.
+        if self.serving is not None and self.args.ci_test and self.args.use_fault_tolerance and rollout_id >= 2:
+            self.servers = ray.get(self.serving.try_ci_fault_injection.remote())
+        result = self._generate(rollout_id, start_time)
+        if self.serving is not None:
+            # Refresh the local snapshot before offload/pause can target a dead
+            # actor. Replacement engines are created only before weight update.
+            self.servers = ray.get(self.serving.finish_rollout.remote())
+        return result
+
+    def _generate(self, rollout_id, start_time):
+        if self.recovery is not None and rollout_id in self.recovery.batches:
+            batch = self.recovery.batches[rollout_id]
+            logger.info("Replaying retained rollout %s with the current trainer parallelism", rollout_id)
+            if batch.converted is not None:
+                # Conversion already succeeded: reuse rewards and tokens and
+                # build only the partitions for this trainer's DP layout.
+                refs = self.batch_builder.replay_converted(
+                    (
+                        batch.converted
+                        if isinstance(batch.converted, DiskPayloadRef)
+                        else self.recovery.load_converted(rollout_id)
+                    ),
+                    batch.batch_id,
+                )
+                if self.train_data_postprocess is not None:
+                    refs = self.train_data_postprocess(
+                        self.args, rollout_id, self.recovery.load_raw(rollout_id), refs
+                    )
+                return refs
+            # A crash before conversion still leaves the accepted raw batch.
+            data, metrics = self.recovery.load_raw(rollout_id), None
+            if self.args.rollout_data_transport == "straw":
+                self.batch_builder.raw_ref = batch.raw
+        else:
+            profile_engines = (
+                [engine for engine in self.rollout_engines if engine is not None]
+                if self._should_auto_profile(rollout_id)
+                else []
+            )
+            try:
+                if profile_engines:
+                    self._start_auto_profile(profile_engines)
+                data, metrics = self._get_rollout_data(rollout_id=rollout_id)
+                metrics = {**(metrics or {}), **record_grpo_group_reward_events(self.args, data)}
+            finally:
+                if profile_engines:
+                    self._stop_auto_profile(profile_engines)
+            save_debug_rollout_data(
+                self.args.save_debug_rollout_data,
+                data,
+                rollout_id=rollout_id,
+                evaluation=False,
+                args=self.args,
+                reference=self.batch_builder.raw_ref if self.args.rollout_data_transport == "straw" else None,
+            )
+            if self.recovery is not None:
+                self.recovery.remember_raw(
+                    rollout_id,
+                    (
+                        self.batch_builder.raw_ref
+                        if self.args.rollout_data_transport == "straw"
+                        else self.args.save_debug_rollout_data
+                    ),
+                    source_state=self._source_state(),
+                )
+        log_rollout_data(
+            rollout_id, self.args, data, metrics, time.time() - start_time, weight_version=self.weight_version
         )
-        try:
-            if profile_engines:
-                self._start_auto_profile(profile_engines)
-            data, metrics = self._get_rollout_data(rollout_id=rollout_id)
-            metrics = {**(metrics or {}), **record_grpo_group_reward_events(self.args, data)}
-        finally:
-            if profile_engines:
-                self._stop_auto_profile(profile_engines)
-        save_debug_rollout_data(
-            self.args.save_debug_rollout_data,
-            data,
-            rollout_id=rollout_id,
-            evaluation=False,
-        )
-        log_rollout_data(rollout_id, self.args, data, metrics, time.time() - start_time)
         if self.args.debug_rollout_only:
             # if debug rollout only, we don't convert samples to train data and directly return
-            return
-        train_data = self._convert_samples_to_train_data(data)
-        refs = self._split_train_data_by_dp(train_data)
+            return None
+        cached = self.batch_builder.begin(
+            data, replay=self.recovery is not None and rollout_id in self.recovery.batches
+        )
+        if cached is not None:
+            if self.train_data_postprocess is not None:
+                cached = self.train_data_postprocess(self.args, rollout_id, data, cached)
+            return cached
+        samples = data
+        data = self.batch_builder.convert(samples)
+        if self.args.rollout_data_transport == "straw":
+            data = self.batch_builder.publish_converted(data)
+        if self.recovery is not None:
+            self.recovery.remember_converted(rollout_id, data, self.batch_builder.batch_id)
+        refs = self.batch_builder.split_by_dp(data)
         if self.train_data_postprocess is not None:
-            # Hooks may return pending refs; training waits when resolving them.
-            refs = self.train_data_postprocess(self.args, rollout_id, data, refs)
+            refs = self.train_data_postprocess(self.args, rollout_id, samples, refs)
         return refs
 
     def eval(self, rollout_id):
@@ -267,25 +517,84 @@ class RolloutManager:
         self.health_monitoring_resume()
 
         result = call_rollout_fn(self.eval_generate_rollout, self.args, rollout_id, self.data_source, evaluation=True)
+        if self.serving is not None:
+            # Evaluation shares the engines, so it needs the same cleanup before
+            # subsequent training controls can use the local handle snapshot.
+            self.servers = ray.get(self.serving.finish_rollout.remote())
         data = result.data
         save_debug_rollout_data(
             self.args.save_debug_rollout_data,
             data,
             rollout_id=rollout_id,
             evaluation=True,
+            args=self.args,
         )
         log_eval_rollout_data(rollout_id, self.args, data, result.metrics)
 
     def save(self, rollout_id):
-        self.data_source.save(rollout_id)
+        # Keep admission frozen across source and builder snapshots. Source.save
+        # preserves this pre-existing pause instead of resuming between files.
+        paused = []
+        try:
+            for consumer in getattr(self.data_source, "consumers", {}).values():
+                paused.append((consumer, consumer.pause()))
+            self.data_source.save(rollout_id)
+            self.batch_builder.save(rollout_id)
+        finally:
+            # Resume only consumers that this save paused, even if saving fails.
+            # Recovery may have deliberately left other consumers paused.
+            for consumer, was_paused in paused:
+                if not was_paused:
+                    consumer.resume()
+
+    def training_completed(self, rollout_id):
+        self.batch_builder.training_completed(rollout_id)
 
     def load(self, rollout_id=None):
-        self.data_source.load(rollout_id)
+        from vime.data.checkpoint import SourceRestore
+
+        if self.recovery is not None and self.recovery.loaded:
+            # The live source may be ahead of the model checkpoint. Keep that
+            # progress and replay retained batches rather than rereading prompts.
+            return
+
+        source_restore = self.data_source.load(rollout_id)
+        # Custom sources keep their existing load() contract; only the built-in
+        # queue returns a source/builder restoration handoff.
+        self.batch_builder.load(
+            rollout_id, source_restore=source_restore if isinstance(source_restore, SourceRestore) else None
+        )
+        if self.recovery is not None:
+            self.recovery.source_state = self._source_state()
+            self.recovery.initial_load_completed(rollout_id + 1)
 
     def offload(self):
+        # The first publication can discard initialization caches. Periodic
+        # refreshes use the same version schedule as the distributed updater.
+        interval = self.args.flush_cache_interval
+        mode = None
+        if self._training_prepared and interval == 1:
+            mode = "abort"
+        elif self._training_prepared:
+            mode = "keep"
+            if interval > 1:
+                version = self.get_weight_version()
+                if version is None:
+                    raise RuntimeError("Missing published weight version before a periodic cache refresh.")
+                next_version = int(version) + 1
+                if should_flush_cache(interval, next_version, getattr(self.args, "update_weight_start_version", 0)):
+                    mode = "abort"
+                logger.info("Colocated weight version %d will use %s", next_version, mode)
+        # These controls do not change topology; both internal and external
+        # serving use the current handle snapshot. The owner serializes health
+        # checks with this pause before we change memory residency.
         self.health_monitoring_pause()
         for srv in self.servers.values():
-            srv.offload()
+            if mode is None:
+                srv.offload()
+            else:
+                srv.offload(mode=mode)
+        self._offloaded_with_kv = mode == "keep"
 
     def onload(self, tags: list[str] | None = None):
         for srv in self.servers.values():
@@ -298,39 +607,70 @@ class RolloutManager:
     def onload_kv(self):
         for srv in self.servers.values():
             srv.onload_kv()
+        if self._offloaded_with_kv:
+            # All engines must finish KV restore before any resumes scheduling.
+            ray.get([ref for srv in self.servers.values() for ref in srv.resume_retained_requests()])
+            self._offloaded_with_kv = False
 
     def recover_updatable_engines(self):
-        """Restart dead updatable rollout engines before the next weight update.
-
-        Recovers the updatable model (the one that receives weight
-        updates from training).
-        """
-        self.health_monitoring_pause()
-        srv = self._get_updatable_server()
-        if self.rollout_id == -1 or srv is None:
+        if self.serving is not None:
+            self.servers = ray.get(self.serving.recover_updatable_engines.remote())
             return
-
-        srv.recover()
+        # Keep the existing external-serving recovery policy.
+        if self.rollout_id == -1:
+            return
+        server = self._get_updatable_server()
+        if server is not None:
+            server.recover()
 
     def clear_updatable_num_new_engines(self):
-        # when fault tolerance is not enabled, we need to manually clear num_new_engines after update_weights
+        if self.serving is not None:
+            return ray.get(self.serving.clear_updatable_num_new_engines.remote())
         srv = self._get_updatable_server()
         if srv:
             srv.num_new_engines = 0
+        return None
 
     def health_monitoring_pause(self) -> None:
-        for monitor in self._health_monitors:
-            monitor.pause()
+        if self.serving is not None:
+            return ray.get(self.serving.health_monitoring_pause.remote())
+        return None
 
     def health_monitoring_resume(self) -> None:
-        for monitor in self._health_monitors:
-            monitor.resume()
+        if self.serving is not None:
+            self.servers = ray.get(self.serving.health_monitoring_resume.remote())
+            return
 
     def check_weights(self, action: str):
-        return ray.get([engine.check_weights.remote(action=action) for engine in self.rollout_engines])
+        return ray.get(
+            [engine.check_weights.remote(action=action) for engine in self.rollout_engines if engine is not None]
+        )
 
     def _get_rollout_data(self, rollout_id):
         if self.args.load_debug_rollout_data:
+            if (
+                self.args.rollout_data_transport == "straw"
+                and self.args.load_debug_rollout_data.endswith(".straw.json")
+                and self.args.load_debug_rollout_data_subsample is None
+            ):
+                from vime.data.archive import RolloutArchive
+
+                path = self.args.load_debug_rollout_data.format(rollout_id=rollout_id)
+                with RolloutArchive(Path(path).expanduser()) as archive:
+                    if (
+                        archive.store.backend.root != Path(self.args.rollout_data_dir).resolve()
+                        or archive.manifest.manifest.segment.run_id != self.args.rollout_queue_run_id
+                    ):
+                        raise ValueError("Debug rollout archives must belong to the same straw storage pool and run")
+                    data = archive.load_samples()
+                    refs = [archive.contents["raw"]] if "raw" in archive.contents else archive.contents["chunks"]
+                    self.batch_builder.raw_ref = accept_raw_rollout(
+                        RolloutFnTrainOutput(samples=data, sample_refs=refs),
+                        self.args,
+                        rollout_id,
+                        controller=self.controller,
+                    )
+                return data, None
             data = load_debug_rollout_data(
                 self.args.load_debug_rollout_data,
                 rollout_id=rollout_id,
@@ -338,9 +678,30 @@ class RolloutManager:
             )
             metrics = None
         else:
+            if fully_async_metrics_enabled(self.args):
+                # The training loop keeps serving weights fixed while collecting
+                # this batch. Query only the updatable model.
+                server = self._get_updatable_server()
+                engines = [engine for engine in server.engines if engine is not None] if server else []
+                versions = ray.get([engine.get_weight_version.remote() for engine in engines])
+                valid = bool(versions) and all(
+                    str(version).isascii() and str(version).isdigit() for version in versions
+                )
+                self.weight_version = max(map(int, versions)) if valid else None
             data = call_rollout_fn(self.generate_rollout, self.args, rollout_id, self.data_source, evaluation=False)
-            metrics = data.metrics
-            data = data.samples
+            if self.args.rollout_data_transport == "straw":
+                samples = getattr(data, "samples", None)
+                data = accept_raw_rollout(data, self.args, rollout_id, controller=self.controller)
+                self.batch_builder.raw_ref = data
+                metrics = data.metrics
+                data = (
+                    samples
+                    if isinstance(samples, list) and all(not isinstance(group, DiskPayloadRef) for group in samples)
+                    else load_rollout_samples(data)
+                )
+            else:
+                metrics = data.metrics
+                data = load_rollout_samples(data.samples)
             # Enforce the rollout_id contract before flattening: any list[Sample]
             # encountered in the nested output must have rollout_id set on every
             # element. Default rollouts inherit it from the data source; compact /
@@ -349,201 +710,13 @@ class RolloutManager:
             # the rollout once instead of N times.
             validate_rollout_id_annotated(data)
             # flatten the data if it is a list of lists
-            while isinstance(data[0], list):
+            while data and isinstance(data[0], list):
                 data = list(itertools.chain.from_iterable(data))
 
         return data, metrics
 
-    def _post_process_rewards(self, samples: list[Sample] | list[list[Sample]]):
-        if self.custom_reward_post_process_func is not None:
-            return self.custom_reward_post_process_func(self.args, samples)
-
-        raw_rewards = [sample.get_reward_value(self.args) for sample in samples]
-        if (
-            self.args.advantage_estimator in ["grpo", "gspo", "cispo", "reinforce_plus_plus_baseline"]
-            and self.args.rewards_normalization
-        ):
-            rewards = normalize_rewards_by_trajectory(self.args, samples, raw_rewards)
-            return raw_rewards, rewards
-
-        return raw_rewards, raw_rewards
-
-    @ptl.perf_timer
-    def _convert_samples_to_train_data(self, samples: list[Sample] | list[list[Sample]]):
-        """
-        Convert inference generated samples to training data.
-        """
-        if self.custom_convert_samples_to_train_data_func is not None:
-            return self.custom_convert_samples_to_train_data_func(self.args, samples)
-
-        raw_rewards, rewards = self._post_process_rewards(samples)
-
-        assert len(raw_rewards) == len(samples)
-        assert len(rewards) == len(samples)
-
-        rollout_ids = [sample.rollout_id for sample in samples]
-        existed_rollout_id_values = set(rid for rid in rollout_ids if rid is not None)
-        tmp_id = 0
-        for i in range(len(rollout_ids)):
-            if rollout_ids[i] is None:
-                while tmp_id in existed_rollout_id_values:
-                    tmp_id += 1
-                rollout_ids[i] = tmp_id
-                existed_rollout_id_values.add(tmp_id)
-
-        train_data = {
-            "tokens": [sample.tokens for sample in samples],
-            "response_lengths": [sample.response_length for sample in samples],
-            # some reward model, e.g. remote rm, may return multiple rewards,
-            # we could use key to select the reward.
-            "rewards": rewards,
-            "raw_reward": raw_rewards,
-            "truncated": [1 if sample.status == Sample.Status.TRUNCATED else 0 for sample in samples],
-            "sample_indices": [sample.index for sample in samples],
-            "rollout_ids": rollout_ids,
-        }
-
-        # loss mask
-        # TODO: compress the loss mask
-        loss_masks = []
-        for sample in samples:
-            # always instantiate loss_mask if not provided
-            if sample.loss_mask is None:
-                sample.loss_mask = [1] * sample.response_length
-
-            assert (
-                len(sample.loss_mask) == sample.response_length
-            ), f"loss mask length {len(sample.loss_mask)} != response length {sample.response_length}"
-            if sample.remove_sample:
-                sample.loss_mask = [0] * sample.response_length
-            loss_masks.append(sample.loss_mask)
-        train_data["loss_masks"] = loss_masks
-
-        # Per-rollout aggregate, precomputed at the step level (where we can
-        # see every sample of every rollout) and broadcast per-sample so the
-        # per-mb loss reducer uses the correct whole-rollout denominator even
-        # when a rollout's samples land in different micro-batches (first-fit
-        # packing can split a rollout across mbs):
-        #
-        #   ``rollout_mask_sums[i]`` — sum of loss-mask totals over every
-        #   sample in sample i's rollout. Used as the reducer's denominator
-        #   so summing partial contributions across mbs yields one
-        #   token-weighted mean per rollout.
-        rollout_id_list = train_data["rollout_ids"]
-        mask_sums_per_sample = [sum(m) for m in loss_masks]
-        rollout_total_mask: dict[int, int] = {}
-        for rid, ms in zip(rollout_id_list, mask_sums_per_sample, strict=True):
-            rollout_total_mask[rid] = rollout_total_mask.get(rid, 0) + ms
-        train_data["rollout_mask_sums"] = [rollout_total_mask[rid] for rid in rollout_id_list]
-
-        # Overwrite raw_reward when available. Mixed-source batches may only
-        # populate this field for a subset of samples (e.g. SWE but not code).
-        if any(sample.metadata and "raw_reward" in sample.metadata for sample in samples):
-            train_data["raw_reward"] = [
-                sample.metadata["raw_reward"] if sample.metadata and "raw_reward" in sample.metadata else sample.reward
-                for sample in samples
-            ]
-
-        # For rollout buffer
-        if samples[0].metadata and "round_number" in samples[0].metadata:
-            train_data["round_number"] = [sample.metadata["round_number"] for sample in samples]
-
-        # Add rollout log probabilities for off-policy correction
-        if samples[0].rollout_log_probs is not None:
-            train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
-
-        if getattr(self.args, "rollout_top_p", 1.0) != 1.0:
-            for sample in samples:
-                assert sample.rollout_top_p_token_ids is not None
-                assert sample.rollout_top_p_token_offsets is not None
-                assert len(sample.rollout_top_p_token_offsets) == sample.response_length + 1, (
-                    f"top-p token offsets length {len(sample.rollout_top_p_token_offsets)} "
-                    f"!= response length + 1 {sample.response_length + 1}"
-                )
-                offset_end = int(sample.rollout_top_p_token_offsets[-1])
-                assert offset_end == len(sample.rollout_top_p_token_ids), (
-                    f"top-p token offsets[-1] {offset_end} "
-                    f"!= token ids length {len(sample.rollout_top_p_token_ids)}"
-                )
-            train_data["rollout_top_p_token_ids"] = [sample.rollout_top_p_token_ids for sample in samples]
-            train_data["rollout_top_p_token_offsets"] = [sample.rollout_top_p_token_offsets for sample in samples]
-
-        if getattr(self.args, "use_rollout_routing_replay", False):
-            train_data["rollout_routed_experts"] = collect_rollout_routed_experts(samples, self.args)
-
-        if samples[0].train_metadata is not None:
-            train_data["metadata"] = [sample.train_metadata for sample in samples]
-
-        if any(sample.multimodal_train_inputs is not None for sample in samples):
-            train_data["multimodal_train_inputs"] = [sample.multimodal_train_inputs for sample in samples]
-
-        if samples[0].teacher_log_probs is not None:
-            train_data["teacher_log_probs"] = [sample.teacher_log_probs for sample in samples]
-
-        if samples[0].metadata is not None:
-            train_data["source_names"] = [get_source(sample) for sample in samples]
-
-        return train_data
-
     def set_train_parallel_config(self, config: dict):
-        self.train_parallel_config = config
-
-    @ptl.perf_timer
-    def _split_train_data_by_dp(self, data):
-        """Compute the DP/mbs schedule and package each rank's rollout_data
-        into a Ray Box. The schedule itself is computed by
-        :func:`build_dp_schedule` so it stays unit-testable without Ray/vllm.
-
-        Step split is by rollout id (``samples[i].rollout_id``, falling back
-        to ``samples[i].index``); each step holds exactly
-        ``args.global_batch_size`` rollouts so the training-step count per
-        rollout is fixed at ``rollout_batch_size * n_samples_per_prompt //
-        global_batch_size`` regardless of how many training samples each
-        rollout produced.
-        """
-        dp_size = self.train_parallel_config["dp_size"]
-        total_lengths = [len(t) for t in data["tokens"]]
-        data["total_lengths"] = total_lengths
-        per_sample_alignment = self.args.per_sample_alignment
-        packing_lengths = [length + (-length) % per_sample_alignment for length in total_lengths]
-
-        pad_train_data_for_dp_alignment(self.args, self.train_parallel_config, data)
-
-        partitions, micro_batch_indices, num_microbatches, global_batch_sizes = build_dp_schedule(
-            self.args,
-            self.train_parallel_config,
-            data["total_lengths"],
-            global_batch_size=self.args.global_batch_size,
-            rollout_indices=data["rollout_ids"],
-            packing_lengths=packing_lengths,
-        )
-
-        # Package per-rank rollout_data
-        rollout_data_refs = []
-        for r in range(dp_size):
-            partition = partitions[r]
-            rollout_data = {"partition": partition}
-            for key in PER_SAMPLE_TRAIN_DATA_KEYS:
-                if key not in data:
-                    continue
-                rollout_data[key] = [data[key][j] for j in partition]
-            # keys that need to be splited at train side
-            for key in ["raw_reward", "total_lengths", "num_ghost_samples"]:
-                if key not in data:
-                    continue
-                rollout_data[key] = data[key]
-            rollout_data["global_batch_sizes"] = global_batch_sizes
-            rollout_data["num_microbatches"] = num_microbatches
-            rollout_data["micro_batch_indices"] = micro_batch_indices[r]
-            tensorize_rollout_data_for_training(rollout_data)
-            transport = getattr(self.args, "rollout_data_transport", "object-store")
-            if transport == "nixl":
-                rollout_data_refs.append(Box(ray.put(rollout_data, _tensor_transport="nixl")))
-            elif transport == "object-store":
-                rollout_data_refs.append(Box(ray.put(rollout_data)))
-            else:
-                raise ValueError(f"Unsupported rollout data transport: {transport!r}")
-        return rollout_data_refs
+        self.batch_builder.train_parallel_config = config
 
     def _should_auto_profile(self, rollout_id: int) -> bool:
         profile_rollout_id = getattr(self.args, "vllm_profile_rollout_id", None)

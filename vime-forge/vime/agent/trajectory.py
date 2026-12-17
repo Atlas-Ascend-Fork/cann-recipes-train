@@ -12,15 +12,25 @@ from __future__ import annotations
 import dataclasses
 import enum
 import logging
+import math
 from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
+import torch
 
 from vime.observability.trace_utils import TraceHandle, trace_event
 from vime.utils.types import Sample
 
 logger = logging.getLogger(__name__)
+
+REPLAY_FIELDS = (
+    "rollout_top_p_token_ids",
+    "rollout_top_p_token_offsets",
+    "rollout_top_p_log_probs",
+    "rollout_topk_token_ids",
+    "rollout_topk_log_probs",
+)
 
 
 # ===========================================================================
@@ -39,9 +49,13 @@ class TurnRecord:
     finish_reason: str
     output_log_probs: list[float] = dataclasses.field(default_factory=list)
     ill_formed: bool = False
-    # vLLM returns one route row for every token except the final token in the
-    # complete prompt + output sequence.
-    rollout_routed_experts: np.ndarray | None = None
+    replay: dict[str, Any] | None = None
+    weight_versions: list[str] = dataclasses.field(default_factory=list)
+    weight_version_spans: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    cache_salt: str | None = None
+    spec_info: Sample.SpecInfo = dataclasses.field(default_factory=Sample.SpecInfo)
+    prefix_cache_info: Sample.PrefixCacheInfo = dataclasses.field(default_factory=Sample.PrefixCacheInfo)
+    rollout_routed_experts: np.ndarray | torch.Tensor | None = None
 
 
 # ===========================================================================
@@ -178,9 +192,16 @@ class _SampleBuilder:
         self.tokens: list[int] = []
         self.loss_mask: list[int] = []
         self.logprobs: list[float] = []
-        self.rollout_routed_experts: np.ndarray | None = None
+        self.rollout_routed_experts: np.ndarray | torch.Tensor | None = None
         self.last_response_start_idx: int | None = None
         self.leading_prompt_len: int = 0
+        self.replay: dict[str, Any] | None = None
+        self._legacy_weight_versions: list[tuple[int, list[str]]] = []
+        # Absolute token offsets internally; to_sample converts to response offsets.
+        self.weight_version_spans: list[dict[str, Any]] = []
+        self.cache_salt: str | None = None
+        self.spec_info = Sample.SpecInfo()
+        self.prefix_cache_info = Sample.PrefixCacheInfo()
 
     def classify_token_drift(self, turn: TurnRecord) -> DriftKind:
         """Decide how this builder should absorb ``turn``'s prompt.
@@ -193,11 +214,30 @@ class _SampleBuilder:
         early to absorb). With no drift the turn is handled the CLEAN way -- a
         plain prefix extension.
         """
+        # R3 includes prompt routes, which can differ even for identical token
+        # prefixes. Token-local top-p / SC distributions can be concatenated,
+        # but routing snapshots must remain separate model invocations.
+        if self.last_response_start_idx is not None and self.cache_salt != turn.cache_salt:
+            return DriftKind.FORK
+        held_replay, new_replay = self.replay or {}, turn.replay or {}
+        if (
+            self.rollout_routed_experts is not None
+            or turn.rollout_routed_experts is not None
+            or held_replay.keys() != new_replay.keys()
+        ):
+            return DriftKind.FORK
+        if "rollout_topk_token_ids" in held_replay and (
+            torch.as_tensor(held_replay["rollout_topk_token_ids"]).shape[1:]
+            != torch.as_tensor(new_replay["rollout_topk_token_ids"]).shape[1:]
+        ):
+            return DriftKind.FORK
         realign_at = _common_prefix_len(self.tokens, turn.prompt_ids)
         drift = len(self.tokens) - realign_at
 
         if drift == 0:
             return DriftKind.CLEAN
+        if held_replay:
+            return DriftKind.FORK
 
         # REALIGN only heals drift that falls inside the most-recent response span
         # (and is short); divergence anywhere earlier, or an empty builder, forks.
@@ -215,6 +255,8 @@ class _SampleBuilder:
         route = self._prepare_routed_experts(turn)
 
         is_first_turn = self.last_response_start_idx is None
+        if turn.replay is not None:
+            self._append_replay(turn.replay, gap=0 if is_first_turn else len(turn.prompt_ids) - len(self.tokens))
 
         # --- append this turn's prompt tail (loss_mask=0) ---
         if kind is DriftKind.REALIGN:
@@ -224,22 +266,71 @@ class _SampleBuilder:
 
         # --- append this turn's generated response (loss_mask=1 unless re-emitted as context) ---
         self.last_response_start_idx = len(self.tokens)
-        self._append_tokens(
-            turn.output_ids, loss_mask=int(trained), logprobs=turn.output_log_probs if trained else None
+        # Shared sampled prefixes keep their original probabilities alongside
+        # replay metadata. Only the loss mask changes on subsequent branches.
+        self._append_tokens(turn.output_ids, loss_mask=int(trained), logprobs=turn.output_log_probs)
+        if turn.output_ids and turn.weight_versions and not turn.weight_version_spans:
+            self._legacy_weight_versions.append((self.last_response_start_idx, list(turn.weight_versions)))
+        self.weight_version_spans.extend(
+            {**span, "start": self.last_response_start_idx + span["start"],
+             "end": self.last_response_start_idx + span["end"]}
+            for span in turn.weight_version_spans
         )
+        if self.cache_salt is None:
+            self.cache_salt = turn.cache_salt
+        if trained:
+            # Shared prefixes appear in multiple samples as masked context;
+            # their generation counters belong to the first branch only.
+            self.spec_info.spec_accept_token_num += turn.spec_info.spec_accept_token_num
+            self.spec_info.spec_draft_token_num += turn.spec_info.spec_draft_token_num
+            self.spec_info.spec_verify_ct += turn.spec_info.spec_verify_ct
+            self.spec_info.completion_token_num += turn.spec_info.completion_token_num
+            self.prefix_cache_info.cached_tokens += turn.prefix_cache_info.cached_tokens
+            self.prefix_cache_info.total_prompt_tokens += turn.prefix_cache_info.total_prompt_tokens
 
-        # Every snapshot describes the complete sequence at that turn. Keep
-        # the newest complete snapshot; CLEAN, REALIGN and FORK therefore use
-        # the same rule and do not need token-level route splicing.
+        # Each routed sample uses the capture from its own model turn.
         self.rollout_routed_experts = route
 
         if is_first_turn:
             self.leading_prompt_len = len(turn.prompt_ids)
 
+    def _append_replay(self, replay: dict[str, Any], *, gap: int) -> None:
+        """Keep sampler distributions aligned across masked tool/context tokens."""
+        incoming = {key: torch.as_tensor(value) for key, value in replay.items()}
+        if self.replay is None:
+            self.replay = incoming
+            return
+        assert gap >= 0 and self.replay.keys() == incoming.keys()
+        if "rollout_top_p_token_offsets" in incoming:
+            offsets = self.replay["rollout_top_p_token_offsets"]
+            end = int(offsets[-1])
+            self.replay["rollout_top_p_token_offsets"] = torch.cat(
+                (offsets, offsets.new_full((gap,), end), incoming["rollout_top_p_token_offsets"][1:] + end)
+            )
+            for key in ("rollout_top_p_token_ids", "rollout_top_p_log_probs"):
+                if key in incoming:
+                    self.replay[key] = torch.cat((self.replay[key], incoming[key]))
+        if "rollout_topk_token_ids" in incoming:
+            k = incoming["rollout_topk_token_ids"].shape[-1]
+            for key in ("rollout_topk_token_ids", "rollout_topk_log_probs"):
+                value = self.replay[key]
+                padding = (
+                    torch.arange(k, device=value.device, dtype=value.dtype).expand(gap, k)
+                    if key.endswith("token_ids")
+                    else value.new_full((gap, k), -math.log(k))
+                )
+                self.replay[key] = torch.cat((value, padding, incoming[key]))
+
     def _align_to_prompt(self, prompt_ids: list[int]) -> None:
         """Heal REALIGN drift by overwriting the most-recent response span with
         ``prompt_ids`` as loss_mask=0: the drifted tokens carry no signal, and re-appending
         from the prompt keeps the builder contiguous. Earlier turns are untouched."""
+        preserved = _common_prefix_len(self.tokens, prompt_ids)
+        self._legacy_weight_versions = [entry for entry in self._legacy_weight_versions if entry[0] < preserved]
+        self.weight_version_spans = [
+            {**span, "end": min(span["end"], preserved)}
+            for span in self.weight_version_spans if span["start"] < preserved
+        ]
         response_start = self.last_response_start_idx
         tail = prompt_ids[response_start:]
         self.tokens[response_start:] = tail
@@ -275,6 +366,15 @@ class _SampleBuilder:
                 "Agentic routed-experts length does not match the final Sample tokens: "
                 f"routes={routed_experts.shape[0]}, tokens={len(tokens)}."
             )
+        spans = [
+            {**span, "start": max(span["start"], start) - start, "end": min(span["end"], len(tokens)) - start}
+            for span in self.weight_version_spans
+            if span["start"] < len(tokens) and span["end"] > start
+        ]
+        version_ranges = [(span["start"], [span["version"]]) for span in spans]
+        version_ranges.extend(
+            (offset - start, versions) for offset, versions in self._legacy_weight_versions if offset < len(tokens)
+        )
         md = dict(extra_metadata or {})
         sample = Sample(
             index=base_sample.index,
@@ -290,14 +390,32 @@ class _SampleBuilder:
             reward=0.0,
             status=Sample.Status.COMPLETED,
             metadata=md,
+            weight_versions=[
+                version for _, versions in sorted(version_ranges, key=lambda entry: entry[0]) for version in versions
+            ],
+            weight_version_spans=spans,
+            cache_salt=self.cache_salt,
+            spec_info=dataclasses.replace(self.spec_info),
+            prefix_cache_info=dataclasses.replace(self.prefix_cache_info),
         )
         if getattr(base_sample, "trace", None) is not None:
-            # Keep the rollout carrier on every emitted Sample, as in VIME's
-            # trace path. All segments then point to one execution trace.
+            # Retain the carrier until the orchestrator closes cleanup spans.
             sample.trace = base_sample.trace
+        if self.replay is not None:
+            count = sample.response_length
+            for key in ("rollout_topk_token_ids", "rollout_topk_log_probs"):
+                if key in self.replay:
+                    setattr(sample, key, self.replay[key][:count])
+            if "rollout_top_p_token_offsets" in self.replay:
+                offsets = self.replay["rollout_top_p_token_offsets"][: count + 1]
+                end = int(offsets[-1])
+                sample.rollout_top_p_token_offsets = offsets
+                sample.rollout_top_p_token_ids = self.replay["rollout_top_p_token_ids"][:end]
+                if "rollout_top_p_log_probs" in self.replay:
+                    sample.rollout_top_p_log_probs = self.replay["rollout_top_p_log_probs"][:end]
         return sample
 
-    def _prepare_routed_experts(self, turn: TurnRecord) -> np.ndarray | None:
+    def _prepare_routed_experts(self, turn: TurnRecord) -> np.ndarray | torch.Tensor | None:
         route = turn.rollout_routed_experts
         if route is None:
             if self._require_routed_experts and turn.output_ids:
@@ -306,7 +424,7 @@ class _SampleBuilder:
                 )
             return None
         expected_rows = max(0, len(turn.prompt_ids) + len(turn.output_ids) - 1)
-        if route.shape[0] != expected_rows:
+        if route.ndim != 3 or route.shape[0] != expected_rows:
             raise ValueError(
                 "Agentic routed-experts shape does not match the generated turn: "
                 f"got={tuple(route.shape)}, expected=({expected_rows}, layers, topk)."

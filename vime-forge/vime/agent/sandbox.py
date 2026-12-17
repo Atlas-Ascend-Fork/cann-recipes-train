@@ -34,6 +34,10 @@ ExecResult = tuple[int, str, str]
 FileContent = str | bytes | Path
 
 
+class SandboxTerminatedError(RuntimeError):
+    """The sandbox stopped while executing an agent trajectory."""
+
+
 @runtime_checkable
 class Sandbox(Protocol):
     """Minimal async sandbox interface used by agent rollouts.
@@ -45,6 +49,10 @@ class Sandbox(Protocol):
     mark whether re-sending the command after a severed response is safe to
     replay (see ``E2BSandbox._rpc_retry``). Backends without retries may
     ignore it.
+
+    A provider may expose ``emulates_root=True`` when guest user identities are
+    virtual and the host runtime already owns the writable filesystem. Account
+    setup then skips recursive guest ownership changes.
     """
 
     sandbox_id: str
@@ -66,7 +74,12 @@ class Sandbox(Protocol):
 
     async def write_file(self, sandbox_path: str, content: FileContent, *, user: str = "root") -> None: ...
 
-    async def read_file(self, sandbox_path: str, *, user: str = "root") -> str: ...
+    async def read_file(self, sandbox_path: str, *, user: str = "root") -> str:
+        """Read text, returning an empty string for a missing file.
+
+        Lifecycle, permission and transport failures must propagate.
+        """
+        ...
 
 
 EXIT_TIME_BUDGET_EXCEEDED = -1
@@ -116,10 +129,10 @@ class SandboxAdmissionTimeout(TimeoutError):
 
 
 class SandboxCommandTimeout(RuntimeError):
-    """The worker returned a complete command-timeout reply; execution is unknown.
+    """A completion check hit a confirmed command or RPC deadline.
 
-    Only read-only completion checks may retry this error. It is deliberately
-    distinct from a transport timeout, which can leave an unread RPC response.
+    Only read-only completion checks may retry this error. A backend that still
+    has an unread reply on its transport must handle that before retrying.
     """
 
 
@@ -180,7 +193,8 @@ async def _await_done_marker(sb: Sandbox, done_file: str, *, user: str, time_bud
     timeout_count = 0
     cmd = f"test -f {done_file} && cat {done_file}"
     while time.monotonic() < deadline:
-        await asyncio.sleep(min(5, max(0, deadline - time.monotonic())))
+        # Spread read-only polls from agents admitted in the same boot batch.
+        await asyncio.sleep(min(random.uniform(4, 6), max(0, deadline - time.monotonic())))
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -413,6 +427,20 @@ class E2BSandbox:
         return False
 
     @staticmethod
+    def _is_marker_deadline(error: Exception) -> bool:
+        if type(error).__name__ != "TimeoutException":
+            return False
+        for cause in _exception_chain(error):
+            code = getattr(getattr(cause, "code", None), "name", None)
+            if code is not None:
+                return code == "DEADLINE_EXCEEDED"
+        # E2B's background command reader saves the mapped exception and raises
+        # it in another task without the ConnectRPC cause. In that case use the
+        # SDK's deadline-specific message, which differs from its cancellation
+        # and sandbox-expiration messages.
+        return "This error is likely due to exceeding 'timeout'" in str(error)
+
+    @staticmethod
     def _marker_transport_cause(op_name: str, error: BaseException) -> BaseException | None:
         """Recover typed connection failures only inside completion-marker polls.
 
@@ -597,12 +625,14 @@ class E2BSandbox:
         )
 
     async def read_file(self, sandbox_path: str, *, user: str = "root") -> str:
+        from e2b.exceptions import FileNotFoundException
+
         try:
             return await self._rpc_retry(
                 f"read_file({sandbox_path})",
                 lambda: self._sb.files.read(sandbox_path, user=user),
             )
-        except Exception:
+        except FileNotFoundException:
             return ""
 
     async def _rpc_retry_impl(self, op_name: str, coro_factory, *, idempotent: bool = True):
@@ -623,6 +653,8 @@ class E2BSandbox:
                                 self.sandbox_id, attempt + 1)
                 return result
             except Exception as e:
+                if idempotent and _MARKER_RPC.get() == op_name and self._is_marker_deadline(e):
+                    raise SandboxCommandTimeout(f"{op_name} exceeded its E2B RPC deadline") from e
                 marker_cause = self._marker_transport_cause(op_name, e) if idempotent else None
                 if _MARKER_RPC.get() == op_name and _terminal_marker_error(e):
                     raise
@@ -695,11 +727,15 @@ async def ensure_agent_user(sb: Sandbox, workdir: str) -> None:
             return
         timeout = _positive_env("VIME_AGENT_WORKSPACE_PREP_TIMEOUT_SEC", 60)
         started = time.monotonic()
+        ownership = (
+            "" if getattr(sb, "emulates_root", False)
+            else f"chown -R agent:agent /home/agent {shlex.quote(workdir)} && "
+        )
         try:
             await sb.exec(
                 "id agent >/dev/null 2>&1 || useradd -m -s /bin/bash agent && "
-                f"chown -R agent:agent /home/agent {shlex.quote(workdir)} && "
-                "(if command -v git >/dev/null 2>&1; "
+                + ownership
+                + "(if command -v git >/dev/null 2>&1; "
                 "then git config --system --add safe.directory '*'; fi) && id agent",
                 user="root", check=True, timeout=timeout, idempotent=False,
             )

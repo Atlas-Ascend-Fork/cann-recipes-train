@@ -39,8 +39,7 @@ from vime.utils.misc import load_function
 from vime.utils.ppo_utils import (
     compute_approx_kl,
     compute_entropy_from_logits,
-    compute_kl_cov_loss,
-    compute_kl_cov_penalty,
+    compute_kl_cov_selection,
     compute_policy_loss,
     get_grpo_returns,
 )
@@ -614,11 +613,11 @@ def policy_loss_function(args, logits, batch, tp_group, *, vocab_parallel):
     # old policy log_probs: rollout-recorded (off-policy) or the separately computed pass; when
     # neither is present (the on-policy single-update path that skips the extra forward), reuse the
     # freshly computed log_probs detached, so the first/only update has ratio 1.
-    use_rollout_logprobs = getattr(args, "use_rollout_logprobs", False)
-    old_list = batch.get("rollout_log_probs") if use_rollout_logprobs else batch.get("log_probs")
+    use_rollout_reference = args.use_kl_cov or getattr(args, "use_rollout_logprobs", False)
+    old_list = batch.get("rollout_log_probs") if use_rollout_reference else batch.get("log_probs")
     if args.use_opd and old_list is None:
         raise ValueError("OPD requires the fixed student log-probs used to compute advantages")
-    if not use_rollout_logprobs and not old_list:
+    if not use_rollout_reference and not old_list:
         old_list = [t.detach() for t in lp["log_probs"]]
     old = torch.cat(old_list).to(new.device)
 
@@ -633,17 +632,13 @@ def policy_loss_function(args, logits, batch, tp_group, *, vocab_parallel):
     kl_cov_penalty = None
     if args.use_kl_cov:
         selected = batch.get("kl_cov_selected")
-        if selected is not None:
-            pg, selected_mask, kl_cov_penalty = compute_kl_cov_penalty(
-                new, old, adv, torch.cat(selected).to(new.device), args.kl_cov_coef
-            )
-        else:
-            pg, selected_mask, kl_cov_penalty = compute_kl_cov_loss(
-                new, old, adv, torch.cat(loss_masks).to(new.device),
-                args.kl_cov_ratio, args.kl_cov_coef,
-            )
-        # Selection uses the original valid tokens, before any custom TIS rejection.
+        if selected is None:
+            selected = compute_kl_cov_selection(old_list, batch["advantages"], loss_masks, args.kl_cov_ratio)
+        selected_mask = torch.cat(selected).to(new.device)
+        kl_cov_penalty = args.kl_cov_coef * ppo_kl.abs() * selected_mask
         kl_cov_selected_ratio = reducer(selected_mask).detach()
+        # TIS supplies the only importance ratio, as a detached weight on the score gradient.
+        pg = -adv.detach() * new
     else:
         pg, clipfrac = compute_policy_loss(
             ppo_kl, adv, args.eps_clip, getattr(args, "eps_clip_high", args.eps_clip))
@@ -655,7 +650,7 @@ def policy_loss_function(args, logits, batch, tp_group, *, vocab_parallel):
     # from old_list, which becomes rollout-recorded under use_rollout_logprobs; using old_list here
     # would make the TIS ratio exp(rollout-rollout)=1 and silently zero the mismatch metric.
     train_log_probs_for_tis = batch.get("log_probs")
-    if not train_log_probs_for_tis:
+    if args.use_kl_cov or not train_log_probs_for_tis:
         train_log_probs_for_tis = [t.detach() for t in lp["log_probs"]]
 
     # TIS / mismatch metrics (async off-policy): reweight pg by the clamped train/rollout
@@ -665,6 +660,8 @@ def policy_loss_function(args, logits, batch, tp_group, *, vocab_parallel):
         rollout_log_probs=batch.get("rollout_log_probs"), loss_masks=loss_masks,
         response_lengths=response_lengths, total_lengths=batch["total_lengths"], reducer=reducer,
     )
+    if kl_cov_penalty is not None:
+        pg = pg + kl_cov_penalty
     # todo: custom_pg_loss_reducer_function_path not yet supported
 
     # Rebuilt on the masks a custom tis_func returned, so every downstream per-rollout mean drops
@@ -697,7 +694,8 @@ def policy_loss_function(args, logits, batch, tp_group, *, vocab_parallel):
     train_rollout_logprob_abs_diff = None
     if batch.get("rollout_log_probs"):
         rollout_lp = torch.cat(batch["rollout_log_probs"]).to(new.device)
-        train_rollout_logprob_abs_diff = reducer((old - rollout_lp).abs())
+        log_probs_to_compare = new if args.use_kl_cov else old
+        train_rollout_logprob_abs_diff = reducer((log_probs_to_compare - rollout_lp).abs())
 
     # Guard against empty gradients: when sequence length is all-zero, logits has no grad_fn;
     # adding zero ensures backward does not break.
@@ -717,7 +715,6 @@ def policy_loss_function(args, logits, batch, tp_group, *, vocab_parallel):
         metrics["kl_loss"] = kl_loss.detach()
     if kl_cov_penalty is not None:
         metrics["kl_cov_selected_ratio"] = kl_cov_selected_ratio
-        # Report the unweighted penalty; TIS above reweights the full PG loss.
         metrics["kl_cov"] = reducer(kl_cov_penalty).detach()
 
     # ois / tis / tis_clipfrac / tis_abs (when use_tis or get_mismatch_metrics).

@@ -39,7 +39,7 @@ CPU 沙箱服务器 / 任务容器
   Harbor               0.24.0（CPU 服务器上的独立 Python 环境）
   Docker Engine        已安装，支持 Docker Compose v2
   Node.js              22.20.0（任务容器内）
-  Codex                0.153.0（任务容器内，包含 Linux x64 依赖的离线包）
+  Codex                0.162.1（任务容器内，官方平台原生包，版本与上游 vime 一致）
 ```
 
 ### 1.2 服务化沙盒准备
@@ -150,9 +150,8 @@ export ADAPTER_PUBLIC_PORT=18080            # Agent 和 model 的通信端口
 # 沙盒内 Agent 服务的相关配置
 export VIME_AGENT_ARTIFACT_BASE_URL=http://172.17.0.1:18123 # CPU 服务器内加载 agent 安装包的本地服务
 export VIME_AGENT_NODE_TARBALL=/data/agenticrl/artifacts/node-v22.20.0-linux-x64.tar.xz # Node 包
-export VIME_AGENT_CODEX_TARBALL=/data/agenticrl/artifacts/vime-codex-offline-0.153.0.tgz # Codex 离线包
-export VIME_AGENT_CODEX_VERSION=0.153.0      # CODEX CLI 版本
-export VIME_AGENT_CODEX_MODEL_PROFILE=gpt-5.2-codex # Codex 工具能力配置
+export VIME_AGENT_CODEX_NATIVE_TARBALL=/data/agenticrl/artifacts/codex-0.162.1-linux-arm64.tgz # Codex 官方平台包，版本与上游 vime 一致
+export VIME_AGENT_CODEX_VERSION=0.162.1      # CODEX CLI 版本
 export VIME_AGENT_NPM_ONLINE=0              # 使用离线安装包
 export VIME_AGENT_NPM_INSTALL_TIMEOUT_SEC=300 # CLI 安装超时，秒
 export VIME_AGENT_WORKSPACE_PREP_TIMEOUT_SEC=300 # 工作区准备超时，秒
@@ -166,7 +165,7 @@ export VIME_AGENT_TASK_CONDA_SH=''          # TMax 不额外激活 Conda
 export VIME_RL_SAVE_INTERVAL=off            # 本次只验证一次更新，不保存 checkpoint
 ```
 
-`VIME_AGENT_CODEX_MODEL_PROFILE` 设置 Codex 的工具能力。启动时用 `--model qwen35-4b` 选择模型配置，用 `MODEL_PATH` 指定权重目录。
+写入 Codex 配置的模型标识是 Agent harness 的标签（`vime-actor`），与上游 vime 一致，不需要单独配置；实际推理模型由 `MODEL_PATH` 指定。
 
 ### 3.2 启动 TMax 任务的 AgenticRL 训练
 

@@ -106,15 +106,12 @@ def launch_commands(
     extra_env: dict | None = None,
     external_ray: bool = False,
     master_addr: str = "127.0.0.1",
+    ray_running: bool = False,
 ) -> list[str]:
     """Build the ordered shell commands used to launch a training job."""
     all_env = {**platform.env, **(extra_env or {})}
-    commands = [
-        "pkill -9 -f '[v]llm serve|VLL[M]::'; sleep 3; "
-        + ("" if external_ray else "ray stop --force; pkill -9 ray; ")
-        + "pkill -9 vime; sleep 3; true; "
-    ]
-    if not external_ray:
+    commands = []
+    if not external_ray and not ray_running:
         exports = "".join(f"export {key}={shlex.quote(str(value))} && " for key, value in all_env.items())
         commands.append(
             f"{exports}export PYTHONUNBUFFERED=1 && ray start --head --node-ip-address {master_addr} "

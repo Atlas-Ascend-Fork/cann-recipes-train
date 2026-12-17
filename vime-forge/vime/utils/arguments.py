@@ -1,5 +1,6 @@
 import argparse
 import copy
+import importlib.util
 import json
 import logging
 import math
@@ -109,12 +110,26 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
 
         def add_train_arguments(parser):
             # --train-backend is parsed early in _pre_parse_mode() and merged later.
+            if "--use-gated-attention" not in parser._option_string_actions:
+                parser.add_argument(
+                    "--use-gated-attention",
+                    dest="attention_output_gate",
+                    action="store_true",
+                    default=argparse.SUPPRESS,
+                    help="Alias for --attention-output-gate.",
+                )
             parser.add_argument(
                 "--qwen-gdn-backend",
                 type=str,
                 choices=["fla", "flashqla"],
                 default="fla",
                 help="GDN implementation backend for Qwen linear-attention layers.",
+            )
+            parser.add_argument(
+                "--qwen-gdn-implementation",
+                choices=["replicated", "megatron"],
+                default="replicated",
+                help="Use the existing replicated wrapper or Megatron's TP/CP-sharded Qwen3.5 GDN.",
             )
             parser.add_argument(
                 "--train-env-vars",
@@ -355,6 +370,27 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--flush-cache-interval",
+                type=int,
+                default=None,
+                help=(
+                    "Flush rollout KV cache every N weight syncs after the initial publication. "
+                    "1 preserves the default abort/flush behavior; values <= 0 never flush during training. "
+                    "Other syncs pause generation in place and preserve unfinished sequences (PipelineRL). "
+                    "Values other than 1 select fully-async rollout by default."
+                ),
+            )
+            parser.add_argument(
+                "--fully-async-group-prefetch-factor",
+                type=int,
+                default=1,
+                help=(
+                    "Multiply the fully-async in-flight prompt-group pool without increasing the "
+                    "per-sample generation semaphore. Values above 1 let another group's samples "
+                    "use slots released before a slow group finishes. Completed results remain bounded."
+                ),
+            )
+            parser.add_argument(
                 "--rollout-function-path",
                 type=str,
                 default="vime.rollout.vllm_rollout.generate_rollout",
@@ -364,7 +400,9 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                     "and then set this to the path of your custom rollout function. "
                     "The signature of the function should be "
                     "`def generate_rollout(args, rollout_id, data_source, evaluation=False) -> RolloutFnTrainOutput | RolloutFnEvalOutput`"
-                    "and within the output sample, you should at least set `tokens`, `response_length`, `reward` "
+                    ". With straw transport, training output.samples may be a stored batch reference; "
+                    "legacy Sample lists are stored automatically by the manager."
+                    " Each sample must at least set `tokens`, `response_length`, `reward` "
                     "and `status`."
                 ),
             )
@@ -481,7 +519,6 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                     "use `vime.rollout.filter_hub.dynamic_sampling_filters.check_reward_nonzero_std_with_fallback`."
                 ),
             )
-
             # partial rollout
             parser.add_argument(
                 "--partial-rollout",
@@ -490,6 +527,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Whether to use partial rollout. "
                     "If set, the unfinished samples during dynamic sampling will be recycled back to data buffer. "
+                    "Agent adapters also continue interrupted model turns without restarting the sandbox or CLI. "
                     "This is useful for long responses."
                 ),
             )
@@ -549,9 +587,18 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help=(
-                    "Path to the buffer filter function. "
+                    "Path to the in-memory buffer filter function (not supported by straw). "
                     "It should be able to select the samples in the buffer. "
                     "The function should take list[list[Sample]] and return list[list[Sample]]."
+                ),
+            )
+            parser.add_argument(
+                "--buffer-sort-by-staleness",
+                action="store_true",
+                help=(
+                    "Resume buffered groups with the oldest generated-token weight version first. "
+                    "For in-memory buffers this is disabled by default and --buffer-filter-path takes precedence. "
+                    "The straw queue always uses this order within ready and partial groups."
                 ),
             )
             # update weight
@@ -565,18 +612,6 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
-                "--update-weights-interval",
-                type=int,
-                default=1,
-                help="Interval for updating the weights",
-            )
-            parser.add_argument(
-                "--keep-old-actor",
-                action="store_true",
-                help="Whether to keep the rollout model on training process",
-            )
-
-            parser.add_argument(
                 "--rollout-data-postprocess-path",
                 type=str,
                 default=None,
@@ -588,13 +623,57 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--rollout-data-transport",
                 type=str,
-                choices=["object-store", "nixl"],
+                choices=["straw", "object-store", "nixl"],
                 default="object-store",
                 help=(
-                    "Transport for rollout data refs sent from rollout manager to trainer. Large rollout "
-                    "fields are tensorized on CPU before the refs are stored. Set to nixl to transfer "
-                    "those torch tensors via Ray NIXL."
+                    "Rollout payload transport. Defaults to Ray object-store. straw uses packed storage "
+                    "under --rollout-data-dir for rollout and training payloads, sending only references through "
+                    "Ray. nixl uses Ray's NIXL tensor transport. Ray still manages actors and RPCs in every mode."
                 ),
+            )
+            parser.add_argument(
+                "--rollout-data-dir",
+                type=str,
+                default=None,
+                help=(
+                    "Shared directory for straw rollout payloads, mounted at the same absolute path on all nodes. "
+                    "Defaults to <save>/rollout_data. Required for straw transport when --save is unset. "
+                    "Files are retained for pending samples, checkpoints and debug archives."
+                ),
+            )
+            parser.add_argument("--rollout-storage-profile", choices=["local", "juicefs"], default="local")
+            parser.add_argument(
+                "--rollout-storage-declaration",
+                help=(
+                    "JSON file declaring JuiceFS mount and backing-store durability settings; "
+                    "see the straw project README."
+                ),
+            )
+            parser.add_argument(
+                "--rollout-queue-run-id",
+                default="rollout",
+                help="Persistent queue run identity within rollout-data-dir.",
+            )
+            parser.add_argument(
+                "--rollout-queue-online-gc",
+                action="store_true",
+                help="Reclaim sealed straw packs after acknowledged use; retain checkpoints explicitly.",
+            )
+            parser.add_argument("--rollout-queue-lease-seconds", type=float, default=300)
+            parser.add_argument(
+                "--rollout-queue-segment-mib",
+                type=int,
+                default=None,
+                help=(
+                    "Override straw's pack target size in MiB (straw defaults to 1 GiB). "
+                    "A single larger publication is kept intact."
+                ),
+            )
+            parser.add_argument(
+                "--rollout-io-concurrency",
+                type=int,
+                default=4,
+                help="Bounded off-event-loop rollout serialization and filesystem I/O.",
             )
             parser.add_argument(
                 "--rollout-external-engine-addrs",
@@ -607,28 +686,46 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
 
         def add_fault_tolerance_arguments(parser):
             parser.add_argument(
+                "--rollout-session-id",
+                type=str,
+                default=None,
+                help=(
+                    "Identity for retained internal serving. Defaults to the straw pool/run, "
+                    "debug dump, save directory, or model/rollout configuration."
+                ),
+            )
+            parser.add_argument(
                 "--use-fault-tolerance",
                 action="store_true",
                 default=False,
-                help="Whether to enable the fault tolerance function during rollout.",
+                help=(
+                    "Compatibility flag: internal serving always checks engine health and recovers failed engines. "
+                    "Enable the existing health-check policy for external serving."
+                ),
             )
             parser.add_argument(
                 "--rollout-health-check-interval",
                 type=float,
                 default=30.0,
-                help="Interval in seconds between rollout engine /health checks during generate/eval.",
+                help="Interval in seconds between rollout engine /health_generate checks during generate/eval.",
             )
             parser.add_argument(
                 "--rollout-health-check-timeout",
                 type=float,
                 default=30.0,
-                help="Timeout in seconds to wait for a rollout engine /health response before killing it.",
+                help="Timeout in seconds to wait for a rollout engine /health_generate response before killing it.",
             )
             parser.add_argument(
                 "--rollout-health-check-first-wait",
                 type=float,
-                default=0,
+                default=600.0,
                 help="Initial grace period (in seconds) before starting health checks. This allows time for model compilation and initialization. Increase this value significantly when using deepgemm.",
+            )
+            parser.add_argument(
+                "--rollout-cleanup-timeout",
+                type=float,
+                default=60.0,
+                help="Total time budget in seconds for detaching or disposing a training attempt.",
             )
             return parser
 
@@ -655,22 +752,14 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             )
 
             parser.add_argument(
-                "--disable-rollout-global-dataset",
-                action="store_false",
-                dest="rollout_global_dataset",
-                help=(
-                    "Whether to use a global dataset for rollout. "
-                    "If set, the rollout will use the `--prompt-data` as the prompt dataset, "
-                    "and the prompts for rollout will be sampled from the dataset. "
-                    "If not set, you need to manage the data by your self."
-                ),
-            )
-
-            parser.add_argument(
                 "--data-source-path",
                 type=str,
-                default="vime.rollout.data_source.RolloutDataSourceWithBuffer",
-                help="The data source class for rollout data.",
+                default=None,
+                help=(
+                    "The data source class. straw transport defaults to "
+                    "vime.data.queue_data_source.QueueDataSource; other transports use "
+                    "vime.data.data_source.RolloutDataSourceWithBuffer. Custom classes remain supported."
+                ),
             )
             parser.add_argument(
                 "--prompt-data",
@@ -877,6 +966,31 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
 
         def add_algo_arguments(parser):
             parser.add_argument(
+                "--pg-loss-type",
+                choices=["ppo", "reinforce"],
+                default=None,
+                help=(
+                    "Policy gradient objective. Defaults to REINFORCE with score centering, "
+                    "otherwise preserves the existing PPO/CISPO objective."
+                ),
+            )
+            parser.add_argument(
+                "--use-score-centering",
+                action="store_true",
+                help=(
+                    "Use the REINFORCE score-centering objective from "
+                    "Score Centering Stabilizes Off-policy Reinforcement Learning "
+                    "(https://arxiv.org/abs/2609.20807). Uses exact centering on the complete replay support "
+                    "when rollout-top-p < 1, otherwise uses the paper's top-k tail approximation."
+                ),
+            )
+            parser.add_argument(
+                "--score-centering-top-k",
+                type=int,
+                default=128,
+                help="Number of sampler top logprobs retained when rollout-top-p=1; ignored for exact top-p centering.",
+            )
+            parser.add_argument(
                 "--ref-load",
                 type=str,
                 default=None,
@@ -1042,7 +1156,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 default=False,
                 help=(
                     "Use unclipped policy loss with a KL-Cov penalty on high-covariance tokens. "
-                    "Automatically enables --use-tis; incompatible with --use-rollout-logprobs. "
+                    "Automatically enables --use-tis. "
                     "Requires CP=1; ignores PPO clipping thresholds."
                 ),
             )
@@ -1124,7 +1238,10 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 "--use-tis",
                 action="store_true",
                 default=False,
-                help="Enable TIS from https://fengyao.notion.site/off-policy-rl for off-policy importance sampling.",
+                help=(
+                    "Enable TIS for off-policy importance sampling. With --use-score-centering, "
+                    "center the weighted scores using the same --tis-clip/--tis-clip-low bounds."
+                ),
             )
             parser.add_argument(
                 "--tis-clip",
@@ -1162,6 +1279,12 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 action="store_true",
                 default=False,
                 help="The rollout routing replay technique from https://arxiv.org/abs/2510.11370",
+            )
+            parser.add_argument(
+                "--routing-replay-prefetch-microbatches",
+                type=int,
+                default=1,
+                help="Number of upcoming disk-backed R3 microbatches to prefetch into CPU memory.",
             )
             parser.add_argument(
                 "--use-opsm",
@@ -1326,7 +1449,8 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Save the rollout data to this path for debugging. "
-                    "The file will be saved to `save_debug_rollout_data.format(rollout_id)`."
+                    "Use a {rollout_id} template; .straw.json retains an indexed straw archive with lazy tensors, "
+                    "other suffixes write the self-contained legacy .pt format."
                 ),
             )
             # --load-debug-rollout-data, --debug-rollout-only, --debug-train-only
@@ -1547,7 +1671,8 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Path to the rollout all samples process function that "
-                    "can process all samples including filtered ones."
+                    "can process all samples including filtered ones. "
+                    "Not supported by distributed fully-async rollout."
                 ),
             )
             return parser
@@ -1803,6 +1928,11 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             help="Path to the YAML config for custom function arguments.",
         )
         reset_arg(parser, "--padded-vocab-size", type=int, default=None)
+        # New Megatron versions default to NVRX, which requires an optional
+        # dependency. Keep native async checkpointing as the default while
+        # allowing an explicit --async-strategy choice on versions that support it.
+        if parser.get_default("async_strategy") is not None:
+            parser.set_defaults(async_strategy="mcore")
 
         return parser
 
@@ -1825,7 +1955,12 @@ def _pre_parse_mode():
     return temp_args
 
 
-def parse_args(add_custom_arguments=None):
+def parse_args(add_custom_arguments=None, *, return_restore_plan=False):
+    """Return configuration, optionally paired with the driver's restore plan.
+
+    Custom argument providers and existing callers keep the Namespace contract;
+    queue connections and recovery progress are never attached to args.
+    """
     # Users may call `parse_args` very early, thus we ensure logger is configured here
     configure_logger()
 
@@ -1869,7 +2004,7 @@ def parse_args(add_custom_arguments=None):
     if args.enable_engram:
         args.vllm_engram_config = {"cpu_offload": True, "dp_shared_memory": True}
 
-    vime_validate_args(args)
+    args, restore_plan = vime_validate_args(args)
 
     if pre.train_backend == "megatron" and not args.debug_rollout_only:
         from vime.backends.megatron_utils.arguments import validate_args as megatron_validate_args
@@ -1887,7 +2022,7 @@ def parse_args(add_custom_arguments=None):
         import uuid as _uuid
         args.perf_run_id = _uuid.uuid4().hex
 
-    return args
+    return (args, restore_plan) if return_restore_plan else args
 
 
 def _apply_megatron_role_overrides(base_args, overrides, role):
@@ -2017,6 +2152,10 @@ def validate_kl_cov_args(args):
         return
     if args.loss_type != "policy_loss":
         raise ValueError("--use-kl-cov requires --loss-type policy_loss")
+    if getattr(args, "use_score_centering", False):
+        raise ValueError("--use-kl-cov cannot be combined with --use-score-centering")
+    if getattr(args, "pg_loss_type", None) == "reinforce":
+        raise ValueError("--use-kl-cov cannot be combined with --pg-loss-type reinforce")
     if args.use_kl_loss or args.kl_coef != 0:
         raise ValueError("--use-kl-cov cannot be combined with reference or reward-shaping KL")
     if args.advantage_estimator in {"gspo", "cispo"}:
@@ -2029,11 +2168,27 @@ def validate_kl_cov_args(args):
         raise ValueError("--kl-cov-coef must be finite and nonnegative")
     if (getattr(args, "context_parallel_size", 1) or 1) != 1:
         raise ValueError("--use-kl-cov currently requires context parallel size 1")
+    if args.train_backend == "torchtitan":
+        if args.rollout_top_p != 1.0 or args.rollout_top_k not in (-1, 0):
+            raise ValueError("--use-kl-cov requires --rollout-top-p 1 and disabled top-k (--rollout-top-k -1).")
+        if not math.isfinite(args.rollout_temperature) or args.rollout_temperature < 0.01:
+            raise ValueError("--use-kl-cov requires a finite --rollout-temperature >= 0.01.")
+        if getattr(args, "rollout_logprob_server_url", None):
+            raise ValueError("--use-kl-cov requires the original sampler logprobs, not logprob server recomputation.")
     args.use_tis = True
 
 
 def vime_validate_args(args):
     validate_kl_cov_args(args)
+    args = copy.deepcopy(args)
+    if getattr(args, "rollout_cleanup_timeout", 60) <= 0:
+        raise ValueError("--rollout-cleanup-timeout must be positive")
+
+    from vime.utils.ppo_utils import get_pg_loss_type
+    from vime.utils.score_centering import validate_score_centering_args
+    get_pg_loss_type(args)
+    validate_score_centering_args(args)
+
     args.eval_datasets = _resolve_eval_datasets(args)
     args.dspark_enabled = (getattr(args, "vllm_speculative_config", None) or {}).get("method") == "dspark"
 
@@ -2092,6 +2247,11 @@ def vime_validate_args(args):
         if args.opd_teacher_load is not None:
             raise ValueError("--opd-teacher-load is set but --use-opd is not enabled. Please add --use-opd flag.")
 
+    # Resolve the logical checkpoint directory before the model loader's
+    # HuggingFace/finetune fallback can replace --load or disable optimizer load.
+    from vime.data.checkpoint import resolve_checkpoint
+
+    args, restore_plan = resolve_checkpoint(args)
     # TorchTitan resolves DCP ``step-N`` directories itself. The checks below
     # describe Megatron/HF checkpoint layouts and would replace a valid DCP
     # ``--load`` path with ``--ref-load``.
@@ -2124,6 +2284,55 @@ def vime_validate_args(args):
     if args.eval_interval is not None:
         assert args.eval_datasets, "Evaluation datasets must be configured when eval_interval is set."
 
+    if importlib.util.find_spec("straw") is None:
+        if args.rollout_data_transport == "straw":
+            raise ModuleNotFoundError(
+                "--rollout-data-transport straw requires straw-queue. "
+                "Install it on every rollout/training node: pip install straw-queue",
+                name="straw",
+            )
+        logger.warning(
+            "straw-queue is not installed; continuing with %s rollout transport. "
+            "To enable --rollout-data-transport straw, run on every rollout/training node: pip install straw-queue",
+            args.rollout_data_transport,
+        )
+
+    if args.data_source_path is None:
+        args.data_source_path = (
+            "vime.data.queue_data_source.QueueDataSource"
+            if args.rollout_data_transport == "straw"
+            else "vime.data.data_source.RolloutDataSourceWithBuffer"
+        )
+    if args.rollout_data_transport != "straw":
+        if args.data_source_path == "vime.data.queue_data_source.QueueDataSource":
+            raise ValueError("QueueDataSource requires --rollout-data-transport straw")
+        if getattr(args, "rollout_queue_online_gc", False):
+            raise ValueError("--rollout-queue-online-gc requires --rollout-data-transport straw")
+    for name in (
+        "rollout_queue_lease_seconds",
+        "rollout_queue_segment_mib",
+        "rollout_io_concurrency",
+        "fully_async_group_prefetch_factor",
+    ):
+        value = getattr(args, name)
+        if name == "rollout_queue_segment_mib" and value is None:
+            continue
+        if value <= 0:
+            raise ValueError(f"--{name.replace('_', '-')} must be positive")
+
+    if not math.isfinite(args.rollout_cleanup_timeout) or args.rollout_cleanup_timeout <= 0:
+        raise ValueError("--rollout-cleanup-timeout must be finite and positive")
+
+    if args.rollout_data_transport == "straw":
+        from vime.data.transport import resolve_rollout_data_dir
+
+        if getattr(args, "buffer_filter_path", None) is not None:
+            raise ValueError(
+                "--buffer-filter-path is not supported by straw; scheduling is persisted in the queue "
+                "and prioritizes older weight versions within ready and partial groups"
+            )
+        resolve_rollout_data_dir(args)
+
     if args.save_interval is not None:
         assert args.save is not None, "'--save' is required when save_interval is set."
 
@@ -2135,7 +2344,7 @@ def vime_validate_args(args):
             "require advantage normalization. Please add `--normalize-advantages` to your command."
         )
 
-    if args.use_rollout_logprobs:
+    if args.use_rollout_logprobs and get_pg_loss_type(args) != "reinforce":
         assert not args.use_tis, "use_rollout_logprobs and use_tis cannot be set at the same time."
 
     if args.get_mismatch_metrics:
@@ -2269,7 +2478,10 @@ def vime_validate_args(args):
         args.disable_grad_buffers_cpu_backup = True
         args.disable_param_buffers_cpu_backup = True
 
-    if args.eval_function_path is None:
+    if args.flush_cache_interval is None:
+        args.flush_cache_interval = 1
+
+    if args.flush_cache_interval == 1 and args.eval_function_path is None:
         args.eval_function_path = args.rollout_function_path
 
     if args.num_steps_per_rollout is not None:
@@ -2297,11 +2509,6 @@ def vime_validate_args(args):
     if args.num_epoch is not None:
         if args.num_rollout is not None:
             logger.info("Both num_epoch and num_rollout are set, num_epoch will be ignored.")
-        else:
-            assert args.rollout_global_dataset, (
-                "num_epoch is set, but rollout_global_dataset is not set, "
-                "please remove --disable-rollout-global-dataset to use num_epoch"
-            )
     else:
         # if num_epoch is not set, we should set num_rollout
         assert args.num_rollout is not None, (
@@ -2313,6 +2520,8 @@ def vime_validate_args(args):
 
     if args.use_rollout_routing_replay:
         args.use_routing_replay = True
+        if args.routing_replay_prefetch_microbatches < 0:
+            raise ValueError("--routing-replay-prefetch-microbatches must be non-negative")
 
     if args.custom_config_path:
         with open(args.custom_config_path) as f:
@@ -2350,8 +2559,6 @@ def vime_validate_args(args):
     if args.release_train:
         if args.use_critic:
             raise ValueError("--release-train does not support critic training yet.")
-        if args.keep_old_actor:
-            raise ValueError("--release-train does not support --keep-old-actor.")
         if args.save is None:
             raise ValueError("--release-train requires --save so the next Megatron actor can reload.")
         if args.save_interval is None:
@@ -2375,3 +2582,34 @@ def vime_validate_args(args):
                 "--update-weight-mode=delta requires --update-weight-local-checkpoint-dir "
                 "(a rollout-host-local NVMe directory)."
             )
+
+    if args.flush_cache_interval != 1:
+        if not getattr(args, "vllm_enable_weight_version_cache_salt", False):
+            logger.warning(
+                "Keep weight updates can reuse KV across weight versions. "
+                "Enable --vllm-enable-weight-version-cache-salt or configure salt in the vLLM server group overrides."
+            )
+        if args.offload_rollout and args.save_interval is not None:
+            raise ValueError(
+                "Keep with rollout offload cannot checkpoint while requests are frozen. Disable periodic saves."
+            )
+        if args.debug_train_only or args.debug_rollout_only or args.load_debug_rollout_data:
+            raise ValueError("--flush-cache-interval values other than 1 require live rollout and training.")
+        if args.rollout_function_path == "vime.rollout.vllm_rollout.generate_rollout":
+            args.rollout_function_path = "vime.rollout.fully_async_rollout.generate_rollout_fully_async"
+        if args.eval_function_path is None:
+            args.eval_function_path = "vime.rollout.vllm_rollout.generate_rollout"
+
+    if args.eval_function_path is None:
+        args.eval_function_path = args.rollout_function_path
+
+    from vime.ray.training_recovery import configure_recovery_checkpoint, training_recovery_enabled
+
+    if training_recovery_enabled(args):
+        configure_recovery_checkpoint(args)
+        if args.save_debug_rollout_data is not None and "{rollout_id" not in args.save_debug_rollout_data:
+            raise ValueError(
+                "Trainer fault tolerance requires a unique --save-debug-rollout-data path containing {rollout_id}"
+            )
+
+    return args, restore_plan

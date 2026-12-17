@@ -3779,7 +3779,7 @@ index 000000000..805f56721
 +        )
 diff --git a/megatron/core/ssm/triton/l2norm.py b/megatron/core/ssm/triton/l2norm.py
 new file mode 100644
-index 000000000..64b85c241
+index 000000000..df661f1b8
 --- /dev/null
 +++ b/megatron/core/ssm/triton/l2norm.py
 @@ -0,0 +1,315 @@
@@ -3794,10 +3794,10 @@ index 000000000..64b85c241
 +import triton
 +import triton.language as tl
 +
-+from .utils import input_guard, is_amd
++from .utils import input_guard
 +
 +BT_LIST = [8, 16, 32, 64, 128]
-+NUM_WARPS_AUTOTUNE = [1, 2, 4, 8, 16] if is_amd else [1, 2, 4, 8, 16, 32]
++NUM_WARPS_AUTOTUNE = [1, 2, 4, 8, 16, 32]
 +
 +
 +@triton.autotune(
@@ -4100,7 +4100,7 @@ index 000000000..64b85c241
 +        return l2norm(x, self.eps, self.output_dtype)
 diff --git a/megatron/core/ssm/triton/solve_tril.py b/megatron/core/ssm/triton/solve_tril.py
 new file mode 100644
-index 000000000..be56bfb59
+index 000000000..f89c52497
 --- /dev/null
 +++ b/megatron/core/ssm/triton/solve_tril.py
 @@ -0,0 +1,519 @@
@@ -4116,7 +4116,7 @@ index 000000000..be56bfb59
 +import triton
 +import triton.language as tl
 +
-+from .utils import prepare_chunk_indices, make_tensor_descriptor, input_guard, is_amd
++from .utils import prepare_chunk_indices, make_tensor_descriptor, input_guard
 +
 +
 +def _ensure_slice_ops() -> bool:
@@ -4625,10 +4625,10 @@ index 000000000..be56bfb59
 +    return Ai
 diff --git a/megatron/core/ssm/triton/utils.py b/megatron/core/ssm/triton/utils.py
 new file mode 100644
-index 000000000..fc5732596
+index 000000000..7906ec618
 --- /dev/null
 +++ b/megatron/core/ssm/triton/utils.py
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,363 @@
 +# -*- coding: utf-8 -*-
 +# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 +
@@ -4787,16 +4787,9 @@ index 000000000..fc5732596
 +        return 'cpu'
 +
 +
-+def map_triton_backend_to_torch_device() -> str:
-+    backend = get_available_device()  # 'cuda' | 'hip' | 'xpu' | 'cpu' | ...
-+    return {'cuda': 'cuda', 'hip': 'cuda', 'xpu': 'xpu'}.get(backend, backend)
-+
-+
-+device = get_available_device() if get_available_device() != 'hip' else 'cuda'
++device = get_available_device()
 +device_torch_lib = getattr(torch, device)
-+device_platform = get_available_device()
-+is_amd = device_platform == 'hip'
-+is_nvidia = device_platform == 'cuda'
++is_nvidia = device == 'cuda'
 +is_nvidia_hopper = is_nvidia and (
 +    'NVIDIA H' in torch.cuda.get_device_name(0) or torch.cuda.get_device_capability()[0] >= 9
 +)

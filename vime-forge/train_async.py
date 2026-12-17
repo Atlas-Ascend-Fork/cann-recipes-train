@@ -1,78 +1,63 @@
+# Copyright 2026 Zhipu AI
+# Copyright 2026 Huawei Technologies Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+"""One-batch rollout/training pipeline using the shared serving lifecycle."""
+
 import ray
 
-from vime.ray.placement_group import create_placement_groups, initialize_rollout_and_training
+from train import main
+from vime.data.checkpoint import save_checkpoint
+from vime.observability.logging_utils import configure_logger
+from vime.ray.placement_group import create_training_models
 from vime.utils.arguments import parse_args
-from vime.observability.logging_utils import configure_logger, finish_tracking, init_tracking, update_tracking_open_metrics
 from vime.utils.misc import should_run_periodic_action
 
 
-# The framework supports other asynchronous approaches such as fully async (which is shown in examples/full_async).
-def train(args):
+def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
     assert not args.colocate, "Colocation is not supported for async training."
-    configure_logger()
-    # allocate the GPUs
-    pgs = create_placement_groups(args)
-    init_tracking(args)
-
-    rollout_manager, num_rollout_per_epoch, actor_model, critic_model, router_addr = (
-        initialize_rollout_and_training(args, pgs)
-    )
-    update_tracking_open_metrics(args, router_addr)
-
-    # Always push actor weights to rollout once weights are loaded.
+    actor_model, critic_model = create_training_models(args, pgs, rollout_manager)
     actor_model.update_weights()
-
+    ray.get(rollout_manager.training_ready.remote())
     if args.check_weight_update_equal:
         ray.get(rollout_manager.check_weights.remote(action="compare"))
 
-    # async train loop.
-    rollout_data_next_future = rollout_manager.generate.remote(args.start_rollout_id)
+    pending = rollout_manager.generate.remote(args.start_rollout_id)
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
-        # Sync the last generation
-        if rollout_data_next_future is not None:
-            rollout_data_curr_ref = ray.get(rollout_data_next_future)
-
-        # Start the next rollout early.
+        if pending is not None:
+            rollout_data_ref = ray.get(pending)
+            pending = None
         if rollout_id + 1 < args.num_rollout:
-            rollout_data_next_future = rollout_manager.generate.remote(rollout_id + 1)
+            pending = rollout_manager.generate.remote(rollout_id + 1)
 
+        actor_trains = not args.use_critic or rollout_id >= args.num_critic_only_steps
         if args.use_critic:
-            actor_trains_this_step = rollout_id >= args.num_critic_only_steps
-            value_refs = critic_model.async_train(rollout_id, rollout_data_curr_ref)
-            if actor_trains_this_step:
-                ray.get(actor_model.async_train(rollout_id, rollout_data_curr_ref, external_data=value_refs))
-            else:
-                ray.get(value_refs)
+            values = critic_model.async_train(rollout_id, rollout_data_ref)
+            ray.get(
+                actor_model.async_train(rollout_id, rollout_data_ref, external_data=values) if actor_trains else values
+            )
         else:
-            ray.get(actor_model.async_train(rollout_id, rollout_data_curr_ref))
+            ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
+        ray.get(rollout_manager.training_completed.remote(rollout_id))
 
-        if should_run_periodic_action(rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout):
-            if (not args.use_critic) or rollout_id >= args.num_critic_only_steps:
-                actor_model.save_model(
-                    rollout_id,
-                    force_sync=rollout_id == args.num_rollout - 1,
-                )
-            if args.use_critic:
-                critic_model.save_model(
-                    rollout_id,
-                    force_sync=rollout_id == args.num_rollout - 1,
-                )
-            if args.rollout_global_dataset:
-                ray.get(rollout_manager.save.remote(rollout_id))
-
-        if (rollout_id + 1) % args.update_weights_interval == 0:
-            # sync generate before update weights to prevent update weight in the middle of generation
-            rollout_data_curr_ref = ray.get(x) if (x := rollout_data_next_future) is not None else None
-            rollout_data_next_future = None
-            actor_model.update_weights()
-
+        save = should_run_periodic_action(rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout)
+        # Finish the prefetched batch before snapshotting or pushing weights.
+        # Its result is retained for the next training iteration.
+        if pending is not None:
+            rollout_data_ref = ray.get(pending)
+            pending = None
+        was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
+        if save:
+            save_checkpoint(args, rollout_id, actor_model, critic_model, rollout_manager, actor_trains=actor_trains)
+        actor_model.update_weights()
+        if rollout_id + 1 < args.num_rollout:
+            ray.get(rollout_manager.resume_rollout_admission.remote(was_paused))
+        if not args.offload_train:
+            (actor_model if actor_trains else critic_model).clear_memory()
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
             ray.get(rollout_manager.eval.remote(rollout_id))
 
-    ray.get(rollout_manager.dispose.remote())
-    finish_tracking(args)
-
 
 if __name__ == "__main__":
-    args = parse_args()
-    train(args)
+    args, restore_plan = parse_args(return_restore_plan=True)
+    configure_logger()
+    main(args, restore_plan, train_fn=train)

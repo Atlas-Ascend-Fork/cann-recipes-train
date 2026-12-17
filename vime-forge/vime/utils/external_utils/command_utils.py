@@ -6,6 +6,7 @@ import datetime
 import json
 import os
 import random
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -116,6 +117,14 @@ def execute_train(
     # byte-identical to upstream.
     platform = current_platform()
     if platform.name != "cuda":
+        ray_running = False
+        if not get_bool_env_var("VIME_SCRIPT_EXTERNAL_RAY"):
+            ray_running = (
+                subprocess.run(
+                    ["ray", "status"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30
+                ).returncode
+                == 0
+            )
         cmds = launch_commands(
             platform,
             train_args=train_args,
@@ -126,6 +135,7 @@ def execute_train(
             extra_env={**extra_env_vars, **_parse_extra_env_vars(config.extra_env_vars)},
             external_ray=get_bool_env_var("VIME_SCRIPT_EXTERNAL_RAY"),
             master_addr=os.environ.get("MASTER_ADDR", "127.0.0.1"),
+            ray_running=ray_running,
         )
         for cmd in cmds[:-1]:
             exec_command(cmd)
@@ -137,29 +147,24 @@ def execute_train(
     external_ray = get_bool_env_var("VIME_SCRIPT_EXTERNAL_RAY")
     master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
 
-    exec_command(
-        "pkill -9 -f '[v]llm serve|VLL[M]::'; "
-        "sleep 3; "
-        f"{'' if external_ray else 'ray stop --force; '}"
-        f"{'' if external_ray else 'pkill -9 ray; '}"
-        # cannot be run in CI, o/w kill the parent script
-        # TODO: do we really need this kill? (or can we instead kill vime)
-        # "pkill -9 python; "
-        "pkill -9 vime; "
-        "sleep 3; "
-        f"{'' if external_ray else 'pkill -9 ray; '}"
-        # "pkill -9 python; "
-        "pkill -9 vime; "
-        "pkill -9 redis; "
-        "true; "
-    )
-
+    # Launching another trainer must preserve independently owned serving.
+    # Successful training cleans up its own resources; failures retain them.
     if not external_ray:
-        exec_command(
-            # will prevent ray from buffering stdout/stderr
-            f"export PYTHONUNBUFFERED=1 && "
-            f"ray start --head --node-ip-address {master_addr} --num-gpus {num_gpus_per_node} --disable-usage-stats"
+        # A manual trainer restart must leave the Ray head and its detached
+        # rollout session alive. A stale address file alone is not proof of a
+        # running cluster, so query the head before deciding to start one.
+        ray_running = (
+            subprocess.run(
+                ["ray", "status"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30
+            ).returncode
+            == 0
         )
+        if not ray_running:
+            exec_command(
+                # will prevent ray from buffering stdout/stderr
+                f"export PYTHONUNBUFFERED=1 && "
+                f"ray start --head --node-ip-address {master_addr} --num-gpus {num_gpus_per_node} --disable-usage-stats"
+            )
 
     if (f := before_ray_job_submit) is not None:
         f()
@@ -197,40 +202,15 @@ def execute_train(
             else ""
         )
         model_args = "${MODEL_ARGS[@]}" if megatron_model_type is not None else ""
-        import torch
-
-        if torch.version.hip is not None:
-            # ROCm: `ray job submit` intermittently hits a "No available agent"
-            # race in the ROCm container. Run the train script directly against
-            # the ray head started above; pass the ray runtime-env as exports.
-            amd_env = {
-                "no_proxy": f"127.0.0.1,{master_addr}",
-                "PYTHONUNBUFFERED": "1",
-                "PYTHONPATH": f"{repo_base_dir}:/root/Megatron-LM/",
-                "RAY_USE_UVLOOP": "0",
-                "CUDA_DEVICE_MAX_CONNECTIONS": "1",
-                "MASTER_ADDR": master_addr,
-                **extra_env_vars,
-                **_parse_extra_env_vars(config.extra_env_vars),
-            }
-            import shlex
-
-            amd_exports = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in amd_env.items())
-            exec_command(
-                f"export {amd_exports} && "
-                f"{cmd_megatron_model_source}"
-                f"python3 {train_script} {model_args} {train_args}"
-            )
-        else:
-            exec_command(
-                f"export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && "
-                f"{cmd_megatron_model_source}"
-                f'ray job submit --address="http://127.0.0.1:8265" '
-                f"--runtime-env-json='{runtime_env_json}' "
-                f"-- python3 {train_script} "
-                f"{model_args} "
-                f"{train_args}"
-            )
+        exec_command(
+            f"export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && "
+            f"{cmd_megatron_model_source}"
+            f'ray job submit --address="http://127.0.0.1:8265" '
+            f"--runtime-env-json='{runtime_env_json}' "
+            f"-- python3 {train_script} "
+            f"{model_args} "
+            f"{train_args}"
+        )
 
 
 def _parse_extra_env_vars(text: str):

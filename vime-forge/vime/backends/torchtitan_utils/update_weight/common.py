@@ -13,52 +13,51 @@
 # limitations under the License.
 
 """torchtitan weight iteration and HF format conversion utilities."""
+import logging
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.nn.utils.stateless import _reparametrize_module
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 
+from ..weights_backuper import TitanWeightsBackuper, _live_tensors
 from .weight_quantization import iter_block_mx_tensors, iter_named_tensors, quantize_and_gather_weight, view_as_uint8
 
+logger = logging.getLogger(__name__)
 
-def _state_dict_chunks(model, *, fsdp_param_dtypes=None):
-    """Yield the model's state_dict a piece at a time, one transformer block per piece.
 
-    Keys match the whole-model ones. Chunking keeps one layer's ``FusedQKVLinear`` save-hook
-    tensors materialized at a time instead of the whole stack.
-    """
+def _state_dict_sections(model):
     for name, child in model.named_children():
         if isinstance(child, (nn.ModuleDict, nn.ModuleList)):
             for sub_name, sub in child.named_children():
-                prefix = f"{name}.{sub_name}."
-                if fsdp_param_dtypes is None:
-                    yield sub.state_dict(prefix=prefix)
-                else:
-                    yield sub.state_dict(
-                        destination=_FSDPExportStateDict(fsdp_param_dtypes),
-                        prefix=prefix,
-                        keep_vars=True,
-                    )
+                yield sub, f"{name}.{sub_name}.", True
         else:
-            if fsdp_param_dtypes is None:
-                yield child.state_dict(prefix=f"{name}.")
-            else:
-                yield child.state_dict(
-                    destination=_FSDPExportStateDict(fsdp_param_dtypes),
-                    prefix=f"{name}.",
-                    keep_vars=True,
-                )
+            yield child, f"{name}.", True
+    yield model, "", False
 
-    # Anything held directly on the model rather than on a child.
-    own = _FSDPExportStateDict(fsdp_param_dtypes) if fsdp_param_dtypes is not None else {}
-    own.update(model.named_parameters(recurse=False))
-    own.update(model.named_buffers(recurse=False))
-    if own:
-        yield own
+
+def _section_state_dict(module, prefix, recurse, fsdp_param_dtypes):
+    if recurse and fsdp_param_dtypes is None:
+        return module.state_dict(prefix=prefix)
+    state = _FSDPExportStateDict(fsdp_param_dtypes) if fsdp_param_dtypes is not None else {}
+    if recurse:
+        return module.state_dict(destination=state, prefix=prefix, keep_vars=True)
+    state.update(module.named_parameters(recurse=False))
+    state.update(module.named_buffers(recurse=False))
+    return state
+
+
+def _state_dict_chunks(model, *, fsdp_param_dtypes=None):
+    """Yield one transformer block at a time, with keys matching the whole-model state dict."""
+    for module, prefix, recurse in _state_dict_sections(model):
+        state = _section_state_dict(module, prefix, recurse, fsdp_param_dtypes)
+        if state:
+            yield state
 
 
 class _FSDPExportStateDict(OrderedDict):
@@ -131,6 +130,84 @@ def _hf_params_dict(model_parts, sd_adapter, raw_params=None, *, fsdp_param_dtyp
     return params
 
 
+def _move_local_weight(weight, device):
+    if weight.device == device:
+        return weight
+    flatten = getattr(weight, "__tensor_flatten__", None)
+    if callable(flatten):
+        names, metadata = flatten()
+        tensors = {
+            name: _move_local_weight(getattr(weight, name), device) for name in names
+        }
+        return type(weight).__tensor_unflatten__(tensors, metadata, weight.shape, weight.stride())
+    raw = view_as_uint8(weight)
+    if raw.dtype != weight.dtype:
+        return raw.to(device=device).view(weight.dtype)
+    return weight.to(device=device)
+
+
+class _CpuWeightShard:
+    def __init__(self, weight, host):
+        self.layout = None
+        if isinstance(weight, DTensor):
+            self.layout = (weight.device_mesh, weight.placements, weight.shape, weight.stride())
+        self.host = host
+
+    def materialize(self, device):
+        weight = _move_local_weight(self.host, torch.device(device))
+        if self.layout is None:
+            return weight
+        mesh, placements, shape, stride = self.layout
+        return DTensor.from_local(weight, mesh, placements, run_check=False, shape=shape, stride=stride)
+
+
+class CpuWeightSnapshot:
+    """Use the actor's original-dtype CPU shards for both restore and IPC export."""
+
+    def __init__(self, model_parts, sd_adapter, *, fsdp_param_dtypes=None, backuper=None):
+        self.model_parts = model_parts
+        self.sd_adapter = sd_adapter
+        self.fsdp_param_dtypes = fsdp_param_dtypes or {}
+        self.backuper = backuper if backuper is not None else TitanWeightsBackuper(model_parts)
+
+    def capture(self):
+        started = time.monotonic()
+        self.backuper.backup("actor")
+        logger.info("CPU IPC weight snapshot captured in %.3f s", time.monotonic() - started)
+
+    def restore(self):
+        self.backuper.restore("actor")
+
+    @torch.no_grad()
+    def export_chunks(self, device):
+        for model, snapshot in zip(self.model_parts, self.backuper.get("actor"), strict=True):
+            live = _live_tensors(model)
+            host_by_id = {id(tensor): snapshot[name] for name, tensor in live.items()}
+            for module, prefix, recurse in _state_dict_sections(model):
+                state = self._export_section(module, prefix, recurse, host_by_id, device)
+                if state:
+                    yield state
+                del state
+
+    def _export_section(self, module, prefix, recurse, host_by_id, device):
+        # Run state-dict hooks over staging tensors while the original NPU storage
+        # is unmapped. Staging keeps the training dtype until the usual export cast.
+        live = dict(module.named_parameters(recurse=recurse))
+        live.update(module.named_buffers(recurse=recurse))
+        staged = {
+            name: _CpuWeightShard(tensor, host_by_id[id(tensor)]).materialize(device)
+            for name, tensor in live.items()
+        }
+        dtypes = {
+            id(staged[name]): self.fsdp_param_dtypes[id(tensor)]
+            for name, tensor in live.items()
+            if id(tensor) in self.fsdp_param_dtypes
+        }
+        with _reparametrize_module(module, staged):
+            state = _section_state_dict(module, prefix, recurse, dtypes)
+        return self.sd_adapter.to_hf(state) if state and self.sd_adapter is not None else state
+
+
 @torch.no_grad()
 def _get_export_tensors(param, device):
     """Export either inference payload/scale or a full ordinary tensor."""
@@ -167,6 +244,7 @@ def get_hf_per_tensor(
     raw_params=None,
     yield_experts_on_all_ranks=False,
     use_block_mx_quant: bool = False,
+    cpu_snapshot=None,
 ) -> Callable[[], Iterator[tuple[str, torch.Tensor]]]:
     """Return a reusable HF weight factory; all ranks must consume each iterator.
 
@@ -177,7 +255,9 @@ def get_hf_per_tensor(
     def _iter_weights():
         ep_group, ep_size = _get_ep_group(parallel_dims)
         param_dtypes = param_dtype if param_dtype is not None else fsdp_param_dtypes
-        if ep_group is not None:
+        if cpu_snapshot is not None:
+            chunks = cpu_snapshot.export_chunks(device)
+        elif ep_group is not None:
             chunks = [_hf_params_dict(model_parts, sd_adapter, raw_params, fsdp_param_dtypes=param_dtypes)]
         elif raw_params is not None:
             chunk = _FSDPExportStateDict(param_dtypes) if param_dtypes is not None else {}
@@ -193,7 +273,7 @@ def get_hf_per_tensor(
         tied_embedding = None
         saw_lm_head = False
         for chunk in chunks:
-            if ep_group is None and sd_adapter is not None:
+            if cpu_snapshot is None and ep_group is None and sd_adapter is not None:
                 chunk = sd_adapter.to_hf(chunk)
             for name, param in chunk.items():
                 if ep_group is not None and ".experts." in name:
@@ -202,28 +282,43 @@ def get_hf_per_tensor(
                 export_tensors = _get_export_tensors(param, device)
                 saw_lm_head = saw_lm_head or name == "lm_head.weight"
                 if name == "model.embed_tokens.weight":
-                    tied_embedding = export_tensors
+                    tied_embedding = param if cpu_snapshot is not None else export_tensors
                 yield from format_tensors(name, export_tensors)
 
+            if cpu_snapshot is not None and ep_group is not None:
+                yield from _iter_ep_weights(
+                    expert_params, ep_group, ep_size, device, yield_experts_on_all_ranks, format_tensors
+                )
+                expert_params.clear()
+            del chunk
+
         if tied_embedding is not None and not saw_lm_head:
+            if cpu_snapshot is not None:
+                tied_embedding = _get_export_tensors(tied_embedding, device)
             yield from format_tensors("lm_head.weight", tied_embedding)
-        if ep_group is not None:
-            ep_names = [None] * ep_size
-            dist.all_gather_object(ep_names, [name for name, _ in expert_params], group=ep_group)
-            assert all(len(names) == len(expert_params) for names in ep_names), (
-                f"EP ranks hold different expert counts {[len(names) for names in ep_names]}; "
-                "names and tensors would be paired wrongly"
+        if ep_group is not None and cpu_snapshot is None:
+            yield from _iter_ep_weights(
+                expert_params, ep_group, ep_size, device, yield_experts_on_all_ranks, format_tensors
             )
-            is_src = (not dist.is_initialized()) or dist.get_rank() == 0
-            for index, (_, param) in enumerate(expert_params):
-                # Restore TP/FSDP shards before gathering experts across EP ranks.
-                export_tensors = _get_export_tensors(param, device)
-                gathered = [_ep_all_gather(tensor, ep_group, ep_size) for tensor in export_tensors]
-                if is_src or yield_experts_on_all_ranks:
-                    for ep_rank, expert_tensors in enumerate(zip(*gathered)):
-                        yield from format_tensors(ep_names[ep_rank][index], expert_tensors)
 
     return _iter_weights
+
+
+def _iter_ep_weights(expert_params, ep_group, ep_size, device, yield_experts_on_all_ranks, format_tensors):
+    ep_names = [None] * ep_size
+    dist.all_gather_object(ep_names, [name for name, _ in expert_params], group=ep_group)
+    assert all(len(names) == len(expert_params) for names in ep_names), (
+        f"EP ranks hold different expert counts {[len(names) for names in ep_names]}; "
+        "names and tensors would be paired wrongly"
+    )
+    is_src = not dist.is_initialized() or dist.get_rank() == 0
+    for index, (_, param) in enumerate(expert_params):
+        # Restore TP/FSDP shards before gathering experts across EP ranks.
+        export_tensors = _get_export_tensors(param, device)
+        gathered = [_ep_all_gather(tensor, ep_group, ep_size) for tensor in export_tensors]
+        if is_src or yield_experts_on_all_ranks:
+            for ep_rank, expert_tensors in enumerate(zip(*gathered)):
+                yield from format_tensors(ep_names[ep_rank][index], expert_tensors)
 
 
 def _get_ep_group(parallel_dims):

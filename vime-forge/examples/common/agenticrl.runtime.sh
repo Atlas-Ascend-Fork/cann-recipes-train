@@ -64,7 +64,7 @@ configure_agentic_workers() {
 }
 
 configure_task_options() {
-    local model='' model_profile model_options='dsv4|qwen35-4b|qwen35-9b'
+    local model='' model_options='dsv4|qwen35-4b|qwen35-9b'
     TASK_BUNDLE=''; TASK_AGENT=''; TASK_LAUNCH_ARGS=()
     while (( $# )); do
         case "$1" in
@@ -96,31 +96,17 @@ configure_task_options() {
         dsv4)
             AGENTIC_RUN_PREFIX=dsv4
             AGENTIC_MODEL_SCRIPT=run-dsv4.sh
-            model_profile=DeepSeek-V4
             AGENTIC_TOOL_CALL_PARSER=deepseek_v4
             AGENTIC_REASONING_PARSER=deepseek_v4
             ;;
         qwen35-4b|qwen35-9b)
             if [[ "$MODEL" == qwen35-9b ]]; then
                 AGENTIC_RUN_PREFIX=qwen35-9B
-                model_profile=Qwen3.5-9B
                 if [[ "$VIME_RL_TASK" == terminalbench ]]; then
-                    # Entropy guard of the 9B recipe: KL-Cov on the old-actor anchor. TIS joins the
-                    # guard automatically (MODE=async), forming the strict IS factorization
-                    # exp(new-old_actor) * exp(old_actor-rollout) = exp(new-rollout).
-                    export VIME_RL_KL_COV="${VIME_RL_KL_COV:-on}"
-                    # The 9B model entry defaults to four TP=1 rollout engines; 16 concurrent trials
-                    # keeps four sessions per engine and covers the dynamic filter's backfill rounds.
-                    export VIME_RL_TRIAL_CONCURRENCY="${VIME_RL_TRIAL_CONCURRENCY:-16}"
-                    # TMax active-sampling equivalent: drop zero-variance groups after grading and
-                    # backfill until the batch carries signal. Easily-solved pilot tasks score
-                    # [1.0, 1.0] on every resample and would spin the backfill loop until the
-                    # rollout guard expires, so smoke runs can skip it (VIME_RL_DYNAMIC_FILTER=off).
-                    export VIME_RL_DYNAMIC_FILTER="${VIME_RL_DYNAMIC_FILTER:-on}"
+                    VIME_RL_DYNAMIC_FILTER="${VIME_RL_DYNAMIC_FILTER:-on}"
                 fi
             else
                 AGENTIC_RUN_PREFIX=qwen35-4B
-                model_profile=Qwen3.5-4B
             fi
             AGENTIC_MODEL_SCRIPT=run-qwen35.sh
             AGENTIC_TOOL_CALL_PARSER=qwen3_coder
@@ -129,7 +115,6 @@ configure_task_options() {
         '') fail "Specify --model ($model_options)" ;;
         *) fail "Unknown model: $MODEL (expected $model_options)" ;;
     esac
-    export VIME_AGENT_CODEX_MODEL_PROFILE="${VIME_AGENT_CODEX_MODEL_PROFILE:-$model_profile}"
     MODE=${MODE:-async}
     EVAL_ON=${EVAL_ON:-off}; SAVE_ON=${SAVE_ON:-off}
     RUN_NAME=${RUN_NAME:-${AGENTIC_RUN_PREFIX:-agenticrl}-${VIME_RL_TASK}-$(date +%Y%m%d-%H%M%S)}
@@ -139,8 +124,9 @@ configure_task_options() {
 # Resolves the task configuration and sets the run paths, context lengths and
 # task data that the model script expands. Called before sourcing the model.
 configure_agentic_runtime() {
-    [[ "$MODE" == async ]] || fail 'AgenticRL requires MODE=async'
-    [[ "$COLOCATE" == off ]] || fail 'AgenticRL requires COLOCATE=off'
+    # All three launcher modes are accepted (sync: train.py, async: train_async.py
+    # with one-step prefetch, fully-async: train.py with the background rollout
+    # pool, see agenticrl.default.sh); the launcher validates MODE itself.
     [[ -z "$TASK_BUNDLE" ]] || export VIME_RL_PREPARED_BUNDLE="$TASK_BUNDLE"
     [[ -z "$TASK_AGENT" ]] || export VIME_RL_AGENT="$TASK_AGENT"
     load_agentic_config "$VIME_RL_TASK" || return $?
@@ -165,7 +151,7 @@ configure_agentic_runtime() {
     if [[ -n "$REPLAY_DIR" || "$VIME_RL_DUMP_MODE" == off ]]; then DUMP_DIR=''
     else DUMP_DIR="${DUMP_DIR:-$OUTPUT_DIR/rollout_dumps}"; fi
     # Derived from the resolved task so a task override cannot leave a stale project name.
-    TB_PROJECT=${TB_PROJECT:-${AGENTIC_RUN_PREFIX:-agenticrl}-${VIME_RL_TASK}-async}
+    TB_PROJECT=${TB_PROJECT:-${AGENTIC_RUN_PREFIX:-agenticrl}-${VIME_RL_TASK}-${MODE}}
     export HCCL_WHITELIST_DISABLE="${HCCL_WHITELIST_DISABLE:-1}"
     export HCCL_DETERMINISTIC=strict
     export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-1}" STREAMS_PER_DEVICE="${STREAMS_PER_DEVICE:-32}"

@@ -42,7 +42,8 @@ def save_hf_model_to_path(
         )
 
     import torch.distributed as dist
-    from transformers import AutoConfig
+
+    from vime.utils.model_config import load_hf_config
 
     from .update_weight.common import named_params_and_buffers
     from .update_weight.hf_weight_iterator_direct import HfWeightIteratorDirect
@@ -68,7 +69,7 @@ def save_hf_model_to_path(
     else:
         if is_save_rank:
             try:
-                hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
+                hf_config = load_hf_config(args.hf_checkpoint, trust_remote_code=True)
                 payload = [
                     (
                         type(hf_config).__name__.lower() if args.model_name is None else args.model_name,
@@ -108,7 +109,7 @@ def save_hf_model_to_path(
             progress_desc=progress_desc,
             # Megatron-to-HF conversion is stateful for some parameters.  For
             # example, q_a_proj and kv_a_proj can land in adjacent chunks but
-            # must be emitted together for VLLM compatibility.  Every node
+            # must be emitted together for vLLM compatibility.  Every node
             # writer therefore has to observe every chunk so that pairs can
             # cross chunk boundaries.  Writers still only persist their
             # modulo-assigned shards below; non-writer ranks skip conversion.

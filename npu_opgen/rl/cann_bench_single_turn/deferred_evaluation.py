@@ -251,8 +251,6 @@ def start(args, entrypoint):
     """Install example adapters before serializing args to native Ray workers."""
     if entrypoint != "train_async.py" or args.debug_rollout_only or args.colocate:
         raise ValueError("async CANN evaluation requires non-colocated train_async.py training")
-    if args.update_weights_interval != 1:
-        raise ValueError("async CANN evaluation requires update_weights_interval=1")
     if args.group_rm or args.partial_rollout or args.over_sampling_batch_size != args.rollout_batch_size:
         raise ValueError("async CANN evaluation requires per-sample RM, no partial rollout, and no oversampling")
     if getattr(args, "dynamic_sampling_filter_path", None) not in {

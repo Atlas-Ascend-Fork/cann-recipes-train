@@ -17,6 +17,7 @@ from pathlib import Path
 from vime.agent.sandbox import Sandbox
 
 from .common import BaseHarness, HarnessContext, install_npm_cli, run_agent
+from .common import _artifact_base_url, _fetch_cli_tarball_via_http
 
 
 class CodexHarness(BaseHarness):
@@ -25,24 +26,23 @@ class CodexHarness(BaseHarness):
     # host paths + CLI knobs, all under the agent-layer VIME_AGENT_* prefix
     node_tarball_env = "VIME_AGENT_NODE_TARBALL"
     cli_tarball_env = "VIME_AGENT_CODEX_TARBALL"
+    native_tarball_env = "VIME_AGENT_CODEX_NATIVE_TARBALL"
     extra_args_env = "VIME_AGENT_CODEX_EXTRA_ARGS"
     extra_envs_env = "VIME_AGENT_CODEX_EXTRA_ENVS"
     context_window_env = "VIME_AGENT_MAX_CONTEXT_TOKENS"
     context_reserve_tokens_env = "VIME_AGENT_CODEX_CONTEXT_RESERVE_TOKENS"
     auto_compact_tokens_env = "VIME_AGENT_CODEX_AUTO_COMPACT_TOKENS"
-    model_profile_env = "VIME_AGENT_CODEX_MODEL_PROFILE"
+    max_compactions_env = "VIME_AGENT_CODEX_MAX_COMPACTIONS"
+    context_window_env = "VIME_AGENT_CODEX_CONTEXT_WINDOW"
+    compact_token_limit_env = "VIME_AGENT_CODEX_COMPACT_TOKEN_LIMIT"
 
-    # Codex 0.153.0 decides which built-in tools to expose from its model
-    # metadata.  The generic ``vime-actor`` fallback has no apply_patch tool,
-    # while this bundled profile advertises the native freeform tool.  This is
-    # only a CLI capability profile: the adapter still serves the model loaded
-    # by vLLM and intentionally ignores the request's model field.
-    default_model_profile = "gpt-5.2-codex"
-
-    # SWE rollouts must be able to edit the checked-out workspace. Codex
-    # otherwise defaults to read-only in non-interactive execution.
-    # --skip-git-repo-check also lets it run in brittle/shallow workdirs.
-    exec_flags = "--sandbox workspace-write --skip-git-repo-check"
+    # static flags after ``codex exec``; --skip-git-repo-check lets it run in
+    # workdirs whose git check is brittle (e.g. shallow clones)
+    # The outer Sandbox owns isolation. Codex's nested bwrap cannot run inside
+    # an unprivileged PRoot sandbox. Never use this harness directly on the host.
+    exec_flags = (
+        "--skip-git-repo-check --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust --json"
+    )
 
     # config.toml written into the sandbox. base_url MUST be inline here (Codex
     # only honours env vars for the default OpenAI provider). {model} / {base_url}
@@ -50,15 +50,18 @@ class CodexHarness(BaseHarness):
     config_toml = (
         'model = "{model}"\n'
         'model_provider = "vime"\n'
+        'web_search = "disabled"\n'
+        'model_reasoning_effort = "medium"\n'
         "\n"
         "[model_providers.vime]\n"
         'name = "vime"\n'
         'base_url = "{base_url}"\n'
         'env_key = "OPENAI_API_KEY"\n'
         'wire_api = "responses"\n'
-        "\n"
-        "[features]\n"
-        "apply_patch_freeform = true\n"
+        "requires_openai_auth = false\n"
+        "supports_websockets = false\n"
+        "\n[features]\n"
+        "multi_agent = false\n"
     )
 
     async def install_cli(self, sb: Sandbox) -> None:
@@ -73,12 +76,31 @@ class CodexHarness(BaseHarness):
             )
             if code == 0 and out.strip().split()[-1:] == [expected]:
                 return
-        missing = [key for key in (self.node_tarball_env, self.cli_tarball_env) if not os.environ.get(key)]
-        if missing:
-            raise RuntimeError("Codex installation requires: " + ", ".join(missing))
         check_cmd = "codex --version"
         if expected:
             check_cmd += f" | grep -Eq {shlex.quote('(^| )' + re.escape(expected) + '$')}"
+        if archive := os.environ.get(self.native_tarball_env):
+            # Official @openai/codex platform npm archive: keep the sibling
+            # resources/tools beside bin/codex. This is an offline install and
+            # needs neither Node nor an npm optional-dependency download.
+            archive_path = Path(archive)
+            base_url = _artifact_base_url()
+            destination = "/tmp/codex-native.tgz"
+            if not (base_url and await _fetch_cli_tarball_via_http(sb, base_url, archive_path, destination)):
+                await sb.write_file(destination, archive_path)
+            await sb.exec(
+                "mkdir -p /opt/codex /usr/local/bin && "
+                "tar xzf /tmp/codex-native.tgz -C /opt/codex --strip-components=3 && "
+                "ln -sf /opt/codex/bin/codex /usr/local/bin/codex && "
+                "ln -sf /opt/codex/codex-path/rg /usr/local/bin/rg && " + check_cmd,
+                user="root",
+                timeout=180,
+                check=True,
+            )
+            return
+        missing = [key for key in (self.node_tarball_env, self.cli_tarball_env) if not os.environ.get(key)]
+        if missing:
+            raise RuntimeError("Codex installation requires: " + ", ".join(missing))
         await install_npm_cli(
             sb,
             node_runtime=Path(os.environ[self.node_tarball_env]),
@@ -87,14 +109,21 @@ class CodexHarness(BaseHarness):
         )
 
     async def write_config(self, sb: Sandbox, ctx: HarnessContext) -> None:
-        context_window = int(ctx.max_context_tokens or os.environ.get(self.context_window_env, "0"))
+        limit = int(os.environ.get(self.max_compactions_env, "-1"))
+        if limit < -1:
+            raise ValueError(f"{self.max_compactions_env} must be -1 or nonnegative")
+        context_window = int(
+            os.environ.get(self.context_window_env)
+            or ctx.max_context_tokens
+            or os.environ.get("VIME_AGENT_MAX_CONTEXT_TOKENS", "0")
+        )
         context_config = ""
         if context_window > 0:
             configured_reserve = os.environ.get(self.context_reserve_tokens_env, "").strip()
             context_reserve = (
                 int(configured_reserve)
                 if configured_reserve
-                else min(1024, max(1, context_window // 10))
+                else 0 if os.environ.get(self.context_window_env) else min(1024, max(1, context_window // 10))
             )
             if not 0 <= context_reserve < context_window:
                 raise ValueError(
@@ -102,7 +131,9 @@ class CodexHarness(BaseHarness):
                     f"model context - 1 ({context_window - 1}), got {context_reserve}"
                 )
             advertised_context = context_window - context_reserve
-            configured_compact = os.environ.get(self.auto_compact_tokens_env, "").strip()
+            configured_compact = (
+                os.environ.get(self.compact_token_limit_env) or os.environ.get(self.auto_compact_tokens_env, "")
+            ).strip()
             auto_compact = (
                 int(configured_compact)
                 if configured_compact
@@ -117,12 +148,8 @@ class CodexHarness(BaseHarness):
                 f"model_context_window = {advertised_context}\n"
                 f"model_auto_compact_token_limit = {auto_compact}\n"
             )
-        model_profile = (
-            os.environ.get(self.model_profile_env, "").strip()
-            or self.default_model_profile
-        )
         toml = context_config + self.config_toml.format(
-            model=model_profile,
+            model=ctx.model_label,
             base_url=f"{ctx.adapter_url}/v1",
         )
         toml_b64 = base64.b64encode(toml.encode("utf-8")).decode("ascii")
@@ -134,6 +161,20 @@ class CodexHarness(BaseHarness):
             user="root",
             check=True,
             timeout=60,
+        )
+        hook_path = "/tmp/slime-codex-compaction.py"
+        await sb.write_file(hook_path, Path(__file__).with_name("compaction.py"))
+        command = f"python3 {hook_path} {shlex.quote(ctx.workdir + '/.harness')} {limit} json"
+        await sb.write_file(
+            "/home/agent/.codex/hooks.json",
+            json.dumps(
+                {
+                    "hooks": {
+                        event: [{"hooks": [{"type": "command", "command": command, "timeout": 10}]}]
+                        for event in ("PreCompact", "PostCompact")
+                    }
+                }
+            ),
         )
 
     async def launch_and_wait(self, sb: Sandbox, ctx: HarnessContext, prompt: str, time_budget_sec: int) -> int:
@@ -153,4 +194,20 @@ class CodexHarness(BaseHarness):
         extra_envs = os.environ.get(self.extra_envs_env, "").strip()
         if extra_envs:
             env.update(json.loads(extra_envs))
+        directory = shlex.quote(f"{ctx.workdir}/.harness")
+        cmd = (
+            f'printf \'%s\\n\' \'{{"attempts":0,"count":0,"limit_reached":false}}\' '
+            f"> {directory}/compaction.json; {cmd}"
+        )
         return await run_agent(sb, workdir=ctx.workdir, start_cmd=cmd, env=env, time_budget_sec=time_budget_sec)
+
+    async def collect_metrics(self, sb: Sandbox, *, workdir: str) -> dict[str, int | float]:
+        contents = await sb.read_file(f"{workdir}/.harness/compaction.json")
+        if not contents.strip():
+            return {}
+        state = json.loads(contents)
+        return {
+            "compact_count": int(state.get("count", 0)),
+            "compact_attempts": int(state.get("attempts", 0)),
+            "compact_limit_reached": int(state.get("limit_reached", False)),
+        }

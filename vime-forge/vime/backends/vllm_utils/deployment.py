@@ -24,7 +24,7 @@ def _start_router(
     prefill_urls: list | None = None,
     decode_urls: list | None = None,
 ) -> tuple[str, int, int | None]:
-    """Start the rollout HTTP gateway (vllm-router)."""
+    """Start vllm_router and return (router_ip, router_port, prometheus_port)."""
     if bind is not None:
         router_ip, router_port = bind
     else:
@@ -36,7 +36,7 @@ def _start_router(
         else:
             router_port = args.vllm_router_port
 
-    from vllm_router.router_args import RouterArgs
+    from vllm_router.launch_router import RouterArgs
 
     from vime.utils.http_utils import run_router
 
@@ -48,15 +48,21 @@ def _start_router(
 
     if has_pd_disaggregation:
         router_args.vllm_pd_disaggregation = True
+        if router_args.kv_connector == "mooncake":
+            router_args.intra_node_data_parallel_size = (
+                getattr(args, "vllm_dp_size", None) or args.vllm_data_parallel_size or 1
+            )
 
     if prefill_urls is not None:
         router_args.prefill_urls = prefill_urls
         router_args.decode_urls = decode_urls
 
-    # Disable circuit breaker to prevent RDMA transfer timeouts from
-    # marking workers as dead. Timeouts are transient (PCIe contention under
-    # high load) and do not indicate a dead server.
+    # RDMA transfer timeouts are transient and should not mark decode workers dead.
     router_args.disable_circuit_breaker = True
+
+    # RolloutHealthMonitor owns engine health checks.
+    if hasattr(router_args, "disable_health_check"):
+        router_args.disable_health_check = True
 
     logger.info(f"Launch router with args: {router_args}")
 
@@ -99,57 +105,76 @@ def start_rollout_servers(args, pg) -> tuple[dict[str, Any], list[Any]]:
     servers: dict[str, RolloutServer] = {}
     encoder_metadata: dict[str, tuple[str, list[str]]] = {}
     pending_init_handles: list[Any] = []
+    # Models initialize concurrently, so ports allocated to earlier models may
+    # not be bound yet. Carry the cursors across every model and group.
+    port_cursors: dict[str, int] = {}
 
     for model_idx, model_config in enumerate(config.models):
         model_config.resolve(args)
+        placement.update_weights = model_config.update_weights
         has_pd = model_config.has_pd_disaggregation
-
-        if has_pd:
+        static_pd = has_pd and not (model_idx == 0 and args.vllm_router_ip is not None)
+        if static_pd:
             router_ip = _wrap_ipv6(get_host_info()[1])
-            router_port = find_available_port(random.randint(3000, 4000))
+            router_port = (
+                args.vllm_router_port if model_idx == 0 and args.vllm_router_port is not None
+                else find_available_port(random.randint(3000, 4000))
+            )
             prometheus_port = None
-            engine_router_ip = engine_router_port = None
         else:
             router_ip, router_port, prometheus_port = _start_router(
-                args,
-                force_new=(model_idx > 0),
+                args, has_pd_disaggregation=has_pd, force_new=(model_idx > 0)
             )
-            engine_router_ip, engine_router_port = router_ip, router_port
+        engine_router_ip, engine_router_port = router_ip, router_port
 
         if model_idx == 0:
             args.vllm_router_ip = router_ip
             args.vllm_router_port = router_port
 
         if model_config.has_encoder_disaggregation:
-            server_groups, init_handles, encoder_endpoints = start_epd_server_groups(
+            server_groups, init_handles, port_cursors, encoder_urls = start_epd_server_groups(
                 model_config,
                 placement,
                 engine_router_ip,
                 engine_router_port,
+                port_cursors,
+                register_to_router=not static_pd,
             )
             encoder_metadata[model_config.name] = (
                 server_groups[0].model_path,
-                encoder_endpoints,
+                encoder_urls,
             )
-        else:
-            server_groups, init_handles = start_pd_server_groups(
+        elif model_config.has_pd_disaggregation:
+            server_groups, init_handles, port_cursors = start_pd_server_groups(
                 model_config,
                 placement,
                 engine_router_ip,
                 engine_router_port,
+                port_cursors,
+                register_to_router=not static_pd,
             )
+        else:
+            server_groups = []
+            init_handles = []
+            for group_config in model_config.server_groups:
+                group = placement.create(group_config, engine_router_ip, engine_router_port)
+                handles, port_cursors = group.start_engines(port_cursors)
+                init_handles.extend(handles)
+                server_groups.append(group)
 
         pending_init_handles.extend(init_handles)
-
-        if has_pd:
+        if static_pd:
+            # Addresses are retained before engine.init completes. Seed the old
+            # router without joining model initialization and serializing training.
             prefill_urls, decode_urls = collect_pd_urls(server_groups)
             _, _, prometheus_port = _start_router(
-                args,
-                has_pd_disaggregation=True,
-                bind=(router_ip, router_port),
-                prefill_urls=prefill_urls,
-                decode_urls=decode_urls,
+                args, has_pd_disaggregation=True, bind=(router_ip, router_port),
+                prefill_urls=prefill_urls, decode_urls=decode_urls,
             )
+            # Initial actors were seeded statically. Replacements must register
+            # dynamically at this model's router, using their newly allocated URL.
+            for group in server_groups:
+                group.register_to_router = True
 
         servers[model_config.name] = RolloutServer(
             server_groups=server_groups,

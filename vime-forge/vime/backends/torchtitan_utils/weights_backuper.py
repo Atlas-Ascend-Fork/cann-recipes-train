@@ -44,7 +44,7 @@ def _reshard(model) -> None:
 
 def _live_tensors(model) -> dict[str, torch.Tensor]:
     # Non-persistent buffers included on purpose: the MoE expert bias and token counts are updated
-    # in place by every forward, and a ref or old_actor forward must not leave its counts behind.
+    # in place by every forward, and a ref forward must not leave its counts behind.
     tensors = {**dict(model.named_parameters()), **dict(model.named_buffers())}
     for name, module in model.named_modules():
         if getattr(module, "uses_host_offload", False):
@@ -64,6 +64,9 @@ class TitanWeightsBackuper:
     @property
     def backup_tags(self):
         return list(self._backups)
+
+    def get(self, tag: str):
+        return self._backups[tag]
 
     @torch.no_grad()
     def backup(self, tag: str) -> None:

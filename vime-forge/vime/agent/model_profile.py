@@ -46,11 +46,6 @@ def load_checkpoint_model_type(checkpoint: str) -> str | None:
     return model_type
 
 
-def uses_qwen3_apply_patch_policy(model_type: str | None) -> bool:
-    """Select the shared JSON patch contract for Qwen3 and dense Qwen3.5 checkpoints."""
-    return model_type in {"qwen3", "qwen3_moe", "qwen3_5"}
-
-
 def uses_single_system_message_policy(model_type: str | None) -> bool:
     """Qwen3.5's validated dense checkpoint accepts only an initial system message."""
     return model_type == "qwen3_5"
@@ -71,7 +66,6 @@ class ModelProfile:
     reasoning_parser: str | None = None
     reasoning_mode: ReasoningMode = "visible_verbatim"
     chat_template_kwargs: dict[str, Any] = dataclasses.field(default_factory=dict)
-    normalize_apply_patch_description: bool = False
     coalesce_system_messages: bool = False
 
     def __post_init__(self) -> None:
@@ -88,7 +82,6 @@ class ModelProfile:
         tool_parser: str | None = None,
         reasoning_parser: str | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
-        normalize_apply_patch_description: bool = False,
         coalesce_system_messages: bool = False,
     ) -> ModelProfile:
         return cls(
@@ -97,7 +90,6 @@ class ModelProfile:
             reasoning_parser=reasoning_parser or None,
             reasoning_mode="separate" if reasoning_parser else "visible_verbatim",
             chat_template_kwargs=dict(chat_template_kwargs or {}),
-            normalize_apply_patch_description=normalize_apply_patch_description,
             coalesce_system_messages=coalesce_system_messages,
         )
 
@@ -106,6 +98,5 @@ __all__ = [
     "ModelProfile",
     "ReasoningMode",
     "load_checkpoint_model_type",
-    "uses_qwen3_apply_patch_policy",
     "uses_single_system_message_policy",
 ]

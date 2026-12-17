@@ -64,8 +64,8 @@ ROLLOUT_GPUS=${ROLLOUT_GPUS:-4}
 VLLM_RANKS_PER_ENGINE=${VLLM_RANKS_PER_ENGINE:-${ROLLOUT_GPUS}}
 
 # ⚠ Scale-dependent: this is the 4-layer smoke recipe. A real (multi-node) run needs
-# the full stack, set in common/local.sh:
-#   DSV4_RECIPE=vime_dsv4_flash_43layers_256experts EP_DEGREE=32
+# the tailored stack, set in common/local.sh:
+#   DSV4_RECIPE=vime_dsv4_flash_43layers_256experts_fa_mxfp8 EP_DEGREE=32
 EP_DEGREE=${EP_DEGREE:-4}
 CP_DEGREE=${CP_DEGREE:-1}
 DSV4_RECIPE=${DSV4_RECIPE:-vime_dsv4_flash_4layers_256experts_fa_mxfp8}
@@ -143,8 +143,6 @@ else
    VLLM_ARGS+=(--rollout-num-gpus-per-engine "${VLLM_RANKS_PER_ENGINE}")
 fi
 
-add_when ENABLE_MXFP4 1 VLLM_ARGS -- --vllm-enable-mxfp4
-
 EVAL_ARGS=(
    --eval-interval 20
    # Datasets and their per-dataset graders live in the config, so eval can use
@@ -197,6 +195,7 @@ GRPO_ARGS=(
    --eps-clip 0.2
    --eps-clip-high 0.28
 )
+add_when TIS_ON 1 GRPO_ARGS -- --use-tis --tis-clip 2.0 --tis-clip-low 0.0
 
 if [[ "$ENABLE_OPD" == 1 ]]; then
    CKPT_ARGS+=(
@@ -210,7 +209,6 @@ if [[ "$ENABLE_OPD" == 1 ]]; then
       --calculate-per-token-loss
    )
 fi
-add_when TIS_ON 1 GRPO_ARGS -- --use-tis --tis-clip 2.0 --tis-clip-low 0.0
 
 TB_ARGS=(
    --use-tensorboard

@@ -1,5 +1,6 @@
 import importlib
 import subprocess
+import warnings
 from collections import defaultdict
 from collections.abc import Iterable
 from functools import cache
@@ -10,7 +11,12 @@ import torch
 from vime.utils.http_utils import is_port_available
 
 
-def decode_int32_meta_array(meta_info: dict[str, Any], keys: str | Iterable[str]) -> torch.Tensor | None:
+def decode_meta_array(
+    meta_info: dict[str, Any],
+    keys: str | Iterable[str],
+    *,
+    dtype: torch.dtype,
+) -> torch.Tensor | None:
     if isinstance(keys, str):
         keys = (keys,)
     for key in keys:
@@ -27,12 +33,18 @@ def decode_int32_meta_array(meta_info: dict[str, Any], keys: str | Iterable[str]
 
         value = pybase64.b64decode(value.encode("ascii"))
     if isinstance(value, bytes | bytearray | memoryview):
-        return torch.frombuffer(bytearray(value), dtype=torch.int32)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="The given buffer is not writable", category=UserWarning)
+            return torch.frombuffer(value, dtype=dtype)
     if torch.is_tensor(value):
-        return value.detach().to(device="cpu", dtype=torch.int32).reshape(-1)
+        return value.detach().to(device="cpu", dtype=dtype).reshape(-1)
     if hasattr(value, "flags") and not value.flags.writeable:
         value = value.copy()
-    return torch.as_tensor(value, dtype=torch.int32).reshape(-1)
+    return torch.as_tensor(value, dtype=dtype).reshape(-1)
+
+
+def decode_int32_meta_array(meta_info: dict[str, Any], keys: str | Iterable[str]) -> torch.Tensor | None:
+    return decode_meta_array(meta_info, keys, dtype=torch.int32)
 
 
 @cache
@@ -96,12 +108,11 @@ def get_current_node_ip():
     return address
 
 
-def get_free_port(start_port=10000, consecutive=1):
-    # find the port where port, port + 1, port + 2, ... port + consecutive - 1 are all available
-    port = start_port
-    while not all(is_port_available(port + i) for i in range(consecutive)):
-        port += 1
-    return port
+def get_free_port(start_port=10000, consecutive=1, *, end_port=65535):
+    for port in range(start_port, end_port - consecutive + 2):
+        if all(is_port_available(port + i) for i in range(consecutive)):
+            return port
+    raise RuntimeError(f"No block of {consecutive} free TCP ports in {start_port}..{end_port}")
 
 
 def should_run_periodic_action(

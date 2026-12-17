@@ -24,17 +24,20 @@
 COLOCATE="${COLOCATE:-off}"
 
 # sync | async | fully-async. async switches the entry point to train_async.py
-# and turns TIS on; fully-async additionally routes rollout through the
-# in-flight pool and drops eval (that rollout raises in eval mode).
+# and turns TIS on; fully-async uses train.py with the background rollout pool.
 MODE="${MODE:-sync}"
+
+# fully-async keep policy: 0 = never flush KV mid-training (N = every N syncs);
+# PARTIAL_ROLLOUT=1 continues interrupted model turns.
+FLUSH_CACHE_INTERVAL="${FLUSH_CACHE_INTERVAL:-0}"
+PARTIAL_ROLLOUT="${PARTIAL_ROLLOUT:-1}"
 
 # Checkpoint saving: off by default for local/smoke runs. Set SAVE_ON=on in
 # common/local.sh to enable periodic checkpoint saves.
 SAVE_ON="${SAVE_ON:-off}"
 
-# EVAL_ON is not set here: it follows MODE (on for sync/async, off for
-# fully-async, whose rollout raises in eval mode). Set EVAL_ON=off in local.sh
-# to skip eval on a throughput or smoke run.
+# EVAL_ON defaults to on. Fully-async uses the normal rollout function for eval.
+# Set EVAL_ON=off in local.sh to skip eval on a throughput or smoke run.
 
 # ── Environment: roots ────────────────────────────────────────────────
 
@@ -68,8 +71,9 @@ ASCEND_CACHE_PATH="${ASCEND_CACHE_PATH:-${VIME_WORKSPACE}/.ascend_cache}"
 VIME_RAY_PORT="${VIME_RAY_PORT:-$(( 6379 + VIME_SLOT ))}"
 VIME_RAY_DASHBOARD_PORT="${VIME_RAY_DASHBOARD_PORT:-$(( 8265 + VIME_SLOT ))}"
 VIME_RAY_DASHBOARD_AGENT_PORT="${VIME_RAY_DASHBOARD_AGENT_PORT:-$(( 52365 + VIME_SLOT ))}"
-RAY_MIN_WORKER_PORT="${RAY_MIN_WORKER_PORT:-30000}"
-RAY_MAX_WORKER_PORT="${RAY_MAX_WORKER_PORT:-30999}"
+RAY_MIN_WORKER_PORT="${RAY_MIN_WORKER_PORT:-$(( 30000 + VIME_SLOT * 1000 ))}"
+RAY_MAX_WORKER_PORT="${RAY_MAX_WORKER_PORT:-$(( 30999 + VIME_SLOT * 1000 ))}"
+VIME_VLLM_ENGINE_PORT_BASE="${VIME_VLLM_ENGINE_PORT_BASE:-$(( 15000 + VIME_SLOT * 500 ))}"
 HCCL_HOST_SOCKET_PORT_RANGE="${HCCL_HOST_SOCKET_PORT_RANGE:-$(( 60000 + VIME_SLOT * 100 ))-$(( 60050 + VIME_SLOT * 100 ))}"
 HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-$(( 61000 + VIME_SLOT * 100 ))-$(( 61050 + VIME_SLOT * 100 ))}"
 # Kept short on purpose: ray's AF_UNIX socket paths cap at 107 bytes.

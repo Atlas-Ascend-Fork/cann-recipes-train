@@ -20,6 +20,7 @@ ARG TORCH_RELEASE_BASE=https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/
 ARG TORCH_213_ARCHIVE_URL=${TORCH_RELEASE_BASE}/v2.13.0/20261112.1/pytorch_v2.13.0_py312.tar.gz
 ARG TORCH_214_ARCHIVE_URL=${TORCH_RELEASE_BASE}/v2.14.0/20261110.1/pytorch_v2.14.0_py312.tar.gz
 ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
+ARG STRAW_QUEUE_VERSION=0.1.8
 ARG TORCH_213_VERSION=2.13.0+cpu
 ARG TORCH_214_VERSION=2.14.0+cpu
 
@@ -279,7 +280,7 @@ RUN set -eux; \
 RUN set -eux; \
     source /usr/local/Ascend/cann/set_env.sh; \
     python3 -m pip install --no-cache-dir setuptools-rust; \
-    sed '/^vllm-router/d' /app/vime-forge/requirements.txt > /tmp/vime-requirements.txt; \
+    sed -E '/^(vllm-router|straw-queue)/d' /app/vime-forge/requirements.txt > /tmp/vime-requirements.txt; \
     python3 -c "from importlib.metadata import version; print('torch=='+version('torch')); print('torch-npu=='+version('torch-npu'))" > /tmp/torch-constraints.txt; \
     python3 -m pip install -c /tmp/torch-constraints.txt -r /tmp/vime-requirements.txt
 
@@ -314,7 +315,13 @@ RUN set -eux; \
     cd /app/vllm-router; \
     python3 -m build; \
     python3 -m pip install --no-cache-dir -c /tmp/torch-constraints.txt dist/*.whl; \
-    rm -rf /root/.cargo /root/.rustup
+    rm -rf /app/vllm-router/dist
+
+# Use the Huawei Cloud mirror as the default package index for uv.
+RUN mkdir -p /root/.config/uv && \
+    printf '%s\n' '[[index]]' 'name = "huaweicloud"' \
+      'url = "https://mirrors.huaweicloud.com/repository/pypi/simple"' 'default = true' \
+      > /root/.config/uv/uv.toml
 
 # Create the inference environment before overriding Torch for training.
 RUN set -eux; \
@@ -339,7 +346,20 @@ RUN set -eux; \
     uv pip install --python /app/uv-train/bin/python --no-build-isolation --no-deps -e /app/torchtitan-npu/experiments/torchao-npu; \
     /app/uv-train/bin/python -c 'import torch, torch_npu, torchao_npu; print("train", torch.__version__, torch_npu.__version__)'; \
     /app/uv-vllm/bin/python -c 'import torch, torch_npu, vllm, vllm_ascend, vllm_router; print("rollout", torch.__version__, torch_npu.__version__)'; \
-    rm -rf /opt/wheels /app/npu_patch /root/.cache /tmp/*
+    rm -rf /opt/wheels /app/npu_patch /tmp/*
+
+# Reuse the router's Rust toolchain for Straw's ARM64 source build.
+RUN set -eux; \
+    source /root/.cargo/env; \
+    ARCH=$(cat /etc/vime_target_arch); \
+    if [ "${ARCH}" = aarch64 ]; then \
+      CARGO_NET_GIT_FETCH_WITH_CLI=true uv pip install --python /app/uv-train/bin/python \
+        --no-binary straw-queue "straw-queue==${STRAW_QUEUE_VERSION}"; \
+    else \
+      uv pip install --python /app/uv-train/bin/python "straw-queue==${STRAW_QUEUE_VERSION}"; \
+    fi; \
+    /app/uv-train/bin/python -c 'from straw.coordinator import Coordinator'; \
+    rm -rf /root/.cache
 
 # Application sources are supplied at runtime (see the README source setup).
 # Only requirements, the release lock, validator, and patches are copied here.

@@ -43,17 +43,17 @@ from dataclasses import dataclass
 from typing import Any
 
 from vime.agent.adapters import AnthropicAdapter, ResponsesAdapter
+from vime.agent.adapters.common import close_session_on_cancel
 from vime.agent.aiohttp_threaded import FilteredAccessLogger, run_app_in_thread
 from vime.agent.config import bundle_path, effective_sandbox_env, rl_value, sandbox_backend, validate_sandbox_config
 from vime.agent.harness import ClaudeCodeHarness, CodexHarness
 from vime.agent.model_profile import (
     ModelProfile,
     load_checkpoint_model_type,
-    uses_qwen3_apply_patch_policy,
     uses_single_system_message_policy,
 )
 from vime.agent.sandbox import E2BSandbox, Sandbox, SandboxAdmissionTimeout, sandbox_preparation
-from vime.utils.misc import SingletonMeta
+from vime.utils.misc import SingletonMeta, get_current_node_ip
 from vime.utils.processing_utils import load_tokenizer
 from vime.utils.types import Sample
 
@@ -196,14 +196,11 @@ class _AdapterService(metaclass=SingletonMeta):
             name=str(args.hf_checkpoint),
             tool_parser=self.tool_parser,
             reasoning_parser=self.reasoning_parser,
-            normalize_apply_patch_description=uses_qwen3_apply_patch_policy(checkpoint_model_type),
             coalesce_system_messages=uses_single_system_message_policy(checkpoint_model_type),
         )
         logger.info(
-            "[terminal_agent_rl] checkpoint_model_type=%s normalize_apply_patch_description=%s "
-            "coalesce_system_messages=%s",
+            "[terminal_agent_rl] checkpoint_model_type=%s coalesce_system_messages=%s",
             checkpoint_model_type,
-            self.model_profile.normalize_apply_patch_description,
             self.model_profile.coalesce_system_messages,
         )
         vllm_url = f"http://{args.vllm_router_ip}:{args.vllm_router_port}"
@@ -222,7 +219,7 @@ class _AdapterService(metaclass=SingletonMeta):
             model_profile=self.model_profile,
             fork_threshold_tokens=CONFIG.fork_merge_threshold,
             max_turns_per_sid=CONFIG.max_turns_per_session,
-            require_routed_experts=bool(getattr(args, "use_rollout_routing_replay", False)),
+            rollout_args=args,
         )
         # handler_cancellation=True so a client disconnect cancels the handler
         # coroutine, tearing down the in-flight engine ``/inference/v1/generate``
@@ -238,8 +235,9 @@ class _AdapterService(metaclass=SingletonMeta):
                 "access_log_class": FilteredAccessLogger,
             },
         )
+        public_host = get_current_node_ip() if CONFIG.adapter_public_host == "auto" else CONFIG.adapter_public_host
         public_port = CONFIG.adapter_public_port or self.app_handle.port
-        self.adapter_url = f"http://{CONFIG.adapter_public_host}:{public_port}"
+        self.adapter_url = f"http://{public_host}:{public_port}"
         logger.info(
             "[terminal_agent_rl] tokenizer=%s adapter=%s max_context_len=%s tool_parser=%s reasoning_parser=%s",
             args.hf_checkpoint,
@@ -272,7 +270,10 @@ async def generate(args, base_sample: Sample, sampling_params: dict[str, Any], e
                                max_context_tokens=state.max_context_len)
     try:
         async with asyncio.timeout(CONFIG.rollout_guard_sec):
-            async with boot_agent_sandbox(md["image"], task_id, md) as sb:
+            async with (
+                boot_agent_sandbox(md["image"], task_id, md) as sb,
+                close_session_on_cancel(state.adapter, session_id),
+            ):
                 agent_exit_code = await HARNESS_CLS().run(
                     sb, workdir=md["workdir"], session_id=session_id,
                     adapter_url=state.adapter_url, time_budget_sec=CONFIG.agent_time_budget_sec,
@@ -307,6 +308,10 @@ async def generate(args, base_sample: Sample, sampling_params: dict[str, Any], e
         return _abort_result(base_sample, f"exception:{type(error).__name__}", task_id)
     finally:
         await state.adapter.drop_session(session_id, wait_timeout=30)
+
+
+# Rollout abort cancels this trajectory and its sandbox session directly.
+generate.abort_mode = "request"
 
 
 def _session_id(sample: Sample, task_id: str) -> str:

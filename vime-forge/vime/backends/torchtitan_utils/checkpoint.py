@@ -20,8 +20,10 @@ name rather than stored in the checkpoint. RNG goes to per-rank sidecar files
 tensors would conflict inside DCP.
 """
 
+import json
 import logging
 import os
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -60,22 +62,40 @@ def step_dir(folder: str, step: int) -> str:
     return os.path.join(folder, f"step-{step}")
 
 
-def save(checkpointer, args, rollout_id: int) -> None:
+def save(checkpointer, args, rollout_id: int, *, force_sync: bool = False) -> None:
     """Save training checkpoint. step uses rollout_id (vime semantics), maintained by actor for alignment."""
     if getattr(args, "save", None) is None or getattr(args, "debug_rollout_only", False):
         return
-    checkpointer.save(curr_step=rollout_id, last_step=False)
+    saved = checkpointer.save(curr_step=rollout_id, last_step=False)
+    if saved is False:
+        if force_sync:
+            raise RuntimeError("TorchTitan skipped a required checkpoint; check checkpoint enable/interval settings")
+        return
+    checkpointer.maybe_wait_for_staging()
+    if force_sync:
+        checkpointer.maybe_wait_for_saving()
     dist.barrier()
 
     # RNG sidecar (one per rank, stored in this step's directory). Non-critical; failure only warns.
     try:
         this_step = step_dir(checkpointer.folder, rollout_id)
-        if os.path.isdir(this_step):
-            rank = dist.get_rank() if dist.is_initialized() else 0
-            torch.save(_capture_rng_state(), _rng_path(this_step, rank))
+        # The async DCP writer may not have created the directory yet.
+        os.makedirs(this_step, exist_ok=True)
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        torch.save(_capture_rng_state(), _rng_path(this_step, rank))
     except Exception as e:  # noqa: BLE001
         logger.warning("Failed to save RNG sidecar (ignored): %s", e)
     dist.barrier()
+    if force_sync and dist.get_rank() == 0:
+        model = Path(step_dir(checkpointer.folder, rollout_id))
+        world_size = dist.get_world_size()
+        required = [model / ".metadata", *(model / f"rng-rank{rank}.pt" for rank in range(world_size))]
+        if any(not item.is_file() for item in required):
+            raise RuntimeError(f"Incomplete TorchTitan DCP/RNG checkpoint: {model}")
+        state = {"version": 1, "rollout_id": rollout_id, "world_size": world_size}
+        temporary = model / "vime_state.json.tmp"
+        temporary.write_text(json.dumps(state))
+        temporary.replace(model / "vime_state.json")
     logger.info("torchtitan checkpoint saved @ rollout_id=%d -> %s", rollout_id, checkpointer.folder)
 
 
@@ -107,7 +127,7 @@ def load_from(
     )
 
 
-def load(checkpointer, args) -> int:
+def load(checkpointer, args, *, initialization_region=None) -> int:
     """Load weights once and return the rollout id they came from, or -1 for a fresh start.
 
     Naming any of --load / --load-step / --load-mode reads that one checkpoint directly. Otherwise
@@ -116,6 +136,11 @@ def load(checkpointer, args) -> int:
     """
     weights_only = getattr(args, "load_mode", "full") == "weights"
     load_step = getattr(args, "load_step", None)
+    checkpoint_step = getattr(args, "ckpt_step", None)
+    if checkpoint_step is not None:
+        if load_step is not None and load_step != checkpoint_step:
+            raise ValueError("--load-step differs from the recovered checkpoint boundary")
+        load_step = checkpoint_step
 
     if args.load or load_step is not None or weights_only:
         source = args.load or args.save
@@ -124,6 +149,15 @@ def load(checkpointer, args) -> int:
         load_from(checkpointer, step_dir(source, step), model_only=weights_only)
     else:
         step = checkpointer._find_load_step()
+        if (
+            initialization_region is not None
+            and step == -1
+            and checkpointer.initial_load_in_hf
+            and checkpointer.initial_load_model_only
+        ):
+            # HF loading copies into existing parameter storage. Keep its transient
+            # tensors in the default allocator so empty_cache can release them.
+            initialization_region.close()
         checkpointer.load(step=-1)
         source = checkpointer.folder
 

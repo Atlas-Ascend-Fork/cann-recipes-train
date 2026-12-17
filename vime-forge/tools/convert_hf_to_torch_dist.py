@@ -17,12 +17,14 @@ from vime.backends.megatron_utils.hf_to_megatron import load_hf_weights
 from vime.backends.megatron_utils.initialize import init
 from vime.backends.megatron_utils.model_provider import get_model_provider_func
 from vime.observability.logging_utils import configure_logger
-from vime.utils import accelerator
 from vime.utils.memory_utils import print_memory
 
 
 def add_convertion_args(parser):
     """Add conversion arguments to the parser"""
+    for flag in ("--use-gated-attention", "--post-self-attn-layernorm", "--post-mlp-layernorm"):
+        if flag not in parser._option_string_actions:
+            parser.add_argument(flag, action="store_true")
     parser.add_argument("--hf-checkpoint", type=str, required=True, help="HuggingFace model path")
     parser.add_argument(
         "--custom-model-provider-path",

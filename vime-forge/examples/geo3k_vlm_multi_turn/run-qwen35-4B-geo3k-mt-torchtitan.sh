@@ -141,12 +141,8 @@ TB_ARGS=(
    --tb-experiment-name "${RUN_NAME}-${RUN_STAMP}"
 )
 
-ASYNC_ARGS=(--update-weights-interval 1)
-add_when ROLLOUT_FN nonempty ASYNC_ARGS -- --rollout-function-path "${ROLLOUT_FN}"
-gate_when IS_ASYNC 1 ASYNC_ARGS
-
 TRAIN_ARGS=(
-   "${PLACEMENT_ARGS[@]}" "${ASYNC_ARGS[@]}" "${CKPT_ARGS[@]}" "${ROLLOUT_ARGS[@]}"
+   "${PLACEMENT_ARGS[@]}" "${CKPT_ARGS[@]}" "${ROLLOUT_ARGS[@]}"
    "${VLLM_ARGS[@]}"      "${EVAL_ARGS[@]}"  "${PERF_ARGS[@]}" "${GRPO_ARGS[@]}"
    "${RECIPE_ARGS[@]}"    "${TB_ARGS[@]}"
 )

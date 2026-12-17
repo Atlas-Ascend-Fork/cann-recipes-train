@@ -7,30 +7,6 @@ from vime.utils.misc import chunk_named_params_by_size
 from ..megatron_to_hf import postprocess_hf_param
 from ..megatron_to_hf.processors import quantize_params
 from ..misc_utils import strip_param_name_prefix
-def _patch_bridge_expert_cache_to_cpu():
-    """Monkey-patch GPTOSSBridge class to cache expert weights on CPU.
-
-    This avoids GPU OOM when torch.cat merges all experts, especially in
-    colocated mode where vLLM and Megatron share the same GPU.
-    """
-    try:
-        from megatron.bridge.models.gpt_oss.gpt_oss_bridge import GPTOSSBridge
-    except ImportError:
-        return
-
-    if getattr(GPTOSSBridge, "_cpu_cache_patched", False):
-        return
-
-    _orig = GPTOSSBridge.maybe_modify_converted_hf_weight
-
-    def _patched(self, task, converted_weights_dict):
-        cpu_dict = {k: v.cpu() for k, v in converted_weights_dict.items()}
-        result = _orig(self, task, cpu_dict)
-        # Move merged result back to GPU for CUDA IPC serialization
-        return {k: v.cuda() for k, v in result.items()} if result else result
-
-    GPTOSSBridge.maybe_modify_converted_hf_weight = _patched
-    GPTOSSBridge._cpu_cache_patched = True
 
 
 class HfWeightIteratorBridge:
@@ -45,7 +21,6 @@ class HfWeightIteratorBridge:
         self._bridge = megatron_bridge_utils.patch_auto_bridge_hf_config(
             AutoBridge.from_hf_pretrained(self.args.hf_checkpoint, trust_remote_code=True)
         )
-        _patch_bridge_expert_cache_to_cpu()
 
     def get_hf_weight_chunks(self, megatron_local_weights, progress_desc: str = "Update weights"):
         # TODO support quantization (e.g. modify megatron-bridge to provide megatron param name)

@@ -8,7 +8,6 @@ from PIL import Image
 from transformers import (
     AutoProcessor,
     AutoTokenizer,
-    PreTrainedTokenizerBase,
     PreTrainedTokenizerFast,
     PretrainedConfig,
     ProcessorMixin,
@@ -92,48 +91,6 @@ def build_processor_kwargs(multimodal_inputs: dict | None = None) -> dict:
     return result
 
 
-def _try_load_glm4v_processor(name_or_path: str, **kwargs):
-    """Fallback: manually construct a Glm4vProcessor for GLM-4.6V / GLM-4.5V models.
-
-    AutoProcessor fails for these models on transformers < 5.0 because
-    the Glm46VProcessor / Glm4vMoeProcessor classes are not registered.
-    The underlying Glm4vProcessor (non-MoE) works for both variants since
-    they share the same vision architecture.
-    """
-    try:
-        from transformers.models.glm4v.image_processing_glm4v import Glm4vImageProcessor
-        from transformers.models.glm4v.processing_glm4v import Glm4vProcessor
-        from transformers.models.glm4v.video_processing_glm4v import Glm4vVideoProcessor
-    except ImportError:
-        return None
-
-    pp_path = Path(name_or_path) / "preprocessor_config.json"
-    vp_path = Path(name_or_path) / "video_preprocessor_config.json"
-    if not pp_path.exists():
-        return None
-
-    skip_keys = {"image_processor_type", "processor_class", "video_processor_type"}
-    with open(pp_path) as f:
-        pp_cfg = {k: v for k, v in json.load(f).items() if k not in skip_keys}
-    image_processor = Glm4vImageProcessor(**pp_cfg)
-
-    video_processor = None
-    if vp_path.exists():
-        with open(vp_path) as f:
-            vp_cfg = {k: v for k, v in json.load(f).items() if k not in skip_keys}
-        video_processor = Glm4vVideoProcessor(**vp_cfg)
-
-    tokenizer = AutoTokenizer.from_pretrained(name_or_path, **kwargs)
-    proc = Glm4vProcessor(
-        image_processor=image_processor,
-        tokenizer=tokenizer,
-        video_processor=video_processor,
-        chat_template=tokenizer.chat_template,
-    )
-    logger.info(f"Loaded Glm4vProcessor manually for {name_or_path}")
-    return proc
-
-
 def load_processor(name_or_path: str, **kwargs):
     try:
         proc = AutoProcessor.from_pretrained(name_or_path, **kwargs)
@@ -141,12 +98,7 @@ def load_processor(name_or_path: str, **kwargs):
         logger.warning(f"Failed to load processor from {name_or_path}: {e}")
         proc = None
 
-    # If HF returned a tokenizer instead of a proper processor, discard it.
-    if isinstance(proc, PreTrainedTokenizerBase) or not isinstance(proc, ProcessorMixin):
-        # Fallback: try to construct a GLM-4.6V / GLM-4.5V processor manually.
-        proc = _try_load_glm4v_processor(name_or_path, **kwargs)
-
-    return proc
+    return proc if isinstance(proc, ProcessorMixin) else None
 
 
 def _extract_images_from_messages(messages):

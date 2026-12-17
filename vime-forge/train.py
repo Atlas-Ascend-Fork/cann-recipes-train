@@ -1,40 +1,38 @@
+# Copyright 2026 Zhipu AI
+# Copyright 2026 Huawei Technologies Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+import logging
+
 import ray
 
-from vime.ray.placement_group import create_placement_groups, initialize_rollout_and_training
+from vime.data.checkpoint import save_checkpoint
+from vime.observability.logging_utils import configure_logger, finish_tracking, init_tracking
+from vime.ray.placement_group import create_rollout_manager, create_training_models
 from vime.utils import perf_timeline as ptl
 from vime.utils.arguments import parse_args
-from vime.observability.logging_utils import configure_logger, finish_tracking, init_tracking, update_tracking_open_metrics
+from vime.utils.cleanup import Cleanup
 from vime.utils.misc import should_run_periodic_action
 
 
-def train(args):
-    configure_logger()
-    ptl.init_perf_timeline(args)
+def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
     release_train = args.release_train
-    # allocate the GPUs
-    pgs = create_placement_groups(args)
-    init_tracking(args)
 
-    (
-        rollout_manager,
-        num_rollout_per_epoch,
-        actor_model,
-        critic_model,
-        router_addr,
-    ) = initialize_rollout_and_training(args, pgs)
-    update_tracking_open_metrics(args, router_addr)
+    actor_model, critic_model = create_training_models(args, pgs, rollout_manager)
 
     if args.offload_rollout and not release_train:
         ray.get(rollout_manager.onload_weights.remote())
 
     # Always push actor weights to rollout once weights are loaded.
     actor_model.update_weights()
+    if args.offload_rollout:
+        ray.get(rollout_manager.onload_kv.remote())
+
+    # Reattached async producers stay paused until serving is ready.
+    # This startup notification resumes them once, before entering the train loop.
+    ray.get(rollout_manager.training_ready.remote())
 
     if args.check_weight_update_equal:
         ray.get(rollout_manager.check_weights.remote(action="compare"))
-
-    if args.offload_rollout:
-        ray.get(rollout_manager.onload_kv.remote())
 
     # special case for eval-only
     if args.num_rollout == 0 and args.eval_interval is not None:
@@ -49,69 +47,97 @@ def train(args):
             else:
                 critic_model.clear_memory()
 
-    def save(rollout_id, force_sync=False):
-        actor_trains_this_step = (not args.use_critic) or rollout_id >= args.num_critic_only_steps
-        if actor_trains_this_step:
-            actor_model.save_model(
-                rollout_id,
-                force_sync=force_sync or rollout_id == args.num_rollout - 1,
-            )
-        if args.use_critic:
-            critic_model.save_model(
-                rollout_id,
-                force_sync=rollout_id == args.num_rollout - 1,
-            )
-        if args.rollout_global_dataset:
-            ray.get(rollout_manager.save.remote(rollout_id))
-
     # train loop.
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         ptl.set_perf_timeline_step(rollout_id)
-        _span = ptl.start_perf_span("rl_step")
+        span = ptl.start_perf_span("rl_step")
         if args.eval_interval is not None and rollout_id == 0 and not args.skip_eval_before_train:
             ray.get(rollout_manager.eval.remote(rollout_id))
 
         rollout_data_ref = ray.get(rollout_manager.generate.remote(rollout_id))
 
         if args.offload_rollout:
+            was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
             ray.get(rollout_manager.offload.remote())
 
         if release_train:
             actor_model.create()
 
-        actor_trains_this_step = (not args.use_critic) or rollout_id >= args.num_critic_only_steps
-
+        actor_trains = (not args.use_critic) or rollout_id >= args.num_critic_only_steps
         if args.use_critic:
             value_refs = critic_model.async_train(rollout_id, rollout_data_ref)
-            if actor_trains_this_step:
+            if actor_trains:
                 ray.get(actor_model.async_train(rollout_id, rollout_data_ref, external_data=value_refs))
             else:
                 ray.get(value_refs)
         else:
             ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
 
+        # Runtime completion releases queue capacity, without claiming that the
+        # model/optimizer or this data progress have a durable joint checkpoint.
+        ray.get(rollout_manager.training_completed.remote(rollout_id))
+
+        if not args.offload_rollout:
+            was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
         if release_train or should_run_periodic_action(
             rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
         ):
-            save(rollout_id, force_sync=release_train)
+            save_checkpoint(
+                args,
+                rollout_id,
+                actor_model,
+                critic_model,
+                rollout_manager,
+                actor_trains=actor_trains,
+            )
 
-        offload_train(actor_trains_this_step)
+        offload_train(actor_trains)
         if args.offload_rollout and not release_train:
             ray.get(rollout_manager.onload_weights.remote())
         actor_model.update_weights()
-
         if args.offload_rollout:
             ray.get(rollout_manager.onload_kv.remote())
 
+        # Final evaluation uses the synchronized engines directly. Keep training
+        # producers paused when no later rollout will consume their new work.
+        if rollout_id + 1 < args.num_rollout:
+            ray.get(rollout_manager.resume_rollout_admission.remote(was_paused))
+
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
             ray.get(rollout_manager.eval.remote(rollout_id))
-        ptl.end_perf_span(_span)
+        ptl.end_perf_span(span)
 
-    ray.get(rollout_manager.dispose.remote())
-    ptl.shutdown_perf_timeline()
-    finish_tracking(args)
+
+def main(args, restore_plan, *, train_fn=None):
+    """Own the attempt's exit policy; actors only clean up their own resources."""
+    with Cleanup() as cleanup:
+        init_tracking(args)
+        ptl.init_perf_timeline(args)
+        startup = None
+        try:
+            # Create or reattach rollout resources, then run this training attempt.
+            startup = create_rollout_manager(args, restore_plan=restore_plan)
+            (train if train_fn is None else train_fn)(
+                startup.args, startup.placements, startup.manager, startup.num_rollout_per_epoch, startup.restore_plan
+            )
+        except BaseException:
+            # Failures and interruptions retain serving and replay data for a manual
+            # restart. Detach this driver's trainers instead of disposing the session.
+            if startup is not None:
+                try:
+                    startup.close(failed=True)
+                except Exception:
+                    logging.getLogger(__name__).exception("Failed to clean up training attempt")
+            raise
+        else:
+            startup.close(failed=False)
+        finally:
+            # Finish this driver's tracking on success, startup failure, or interruption.
+            cleanup.run("finish performance timeline", ptl.shutdown_perf_timeline)
+            cleanup.run("finish driver tracking", finish_tracking, args)
 
 
 if __name__ == "__main__":
-    args = parse_args()
-    train(args)
+    args, restore_plan = parse_args(return_restore_plan=True)
+    configure_logger()
+    main(args, restore_plan)

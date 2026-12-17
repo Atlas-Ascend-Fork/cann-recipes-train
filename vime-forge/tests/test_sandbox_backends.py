@@ -31,6 +31,7 @@ from vime.agent.sandbox import (
     SandboxAdmissionTimeout,
     SandboxCommandTimeout,
     _MARKER_RPC,
+    _await_done_marker,
     exec_and_wait,
 )
 from vime.agent.config import sandbox_backend, validate_sandbox_config
@@ -304,6 +305,52 @@ class AdmissionProtocolTests(unittest.IsolatedAsyncioTestCase):
             async with sb.preparation():
                 pass
         sb._queue_hosts.assert_not_awaited()
+
+
+class E2BMarkerDeadlineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retries_only_completion_marker_deadlines(self):
+        class TimeoutException(Exception):
+            pass
+
+        rpc_error = RuntimeError("Request timed out")
+        rpc_error.code = SimpleNamespace(name="DEADLINE_EXCEEDED")
+        deadline_error = TimeoutException("Request timed out")
+        deadline_error.__context__ = rpc_error
+
+        sb = E2BSandbox("task")
+        cmd = "test -f /tmp/agent.done && cat /tmp/agent.done"
+        op_name = f"exec({cmd[:60]!r})"
+        rpc = AsyncMock(side_effect=[deadline_error, (0, "7", "")])
+
+        async def exec_marker(command, **kwargs):
+            self.assertEqual(command, cmd)
+            return await sb._rpc_retry_impl(op_name, rpc, idempotent=True)
+
+        sb.exec = exec_marker
+        with patch("vime.agent.sandbox.asyncio.sleep", new_callable=AsyncMock):
+            self.assertEqual(await _await_done_marker(sb, "/tmp/agent.done", user="root", time_budget_sec=60), 7)
+        self.assertEqual(rpc.await_count, 2)
+
+        # E2B's background stream can report the deadline without an exception cause.
+        unchained = TimeoutException("Request timed out: This error is likely due to exceeding 'timeout'")
+        rpc.reset_mock(side_effect=True)
+        rpc.side_effect = [unchained, (0, "7", "")]
+        with patch("vime.agent.sandbox.asyncio.sleep", new_callable=AsyncMock):
+            self.assertEqual(await _await_done_marker(sb, "/tmp/agent.done", user="root", time_budget_sec=60), 7)
+        self.assertEqual(rpc.await_count, 2)
+
+        outside_poll = AsyncMock(side_effect=deadline_error)
+        with self.assertRaises(TimeoutException):
+            await sb._rpc_retry_impl(op_name, outside_poll)
+        self.assertEqual(outside_poll.await_count, 1)
+
+        rpc_error.code.name = "CANCELED"
+        rpc.reset_mock(side_effect=True)
+        rpc.side_effect = deadline_error
+        with patch("vime.agent.sandbox.asyncio.sleep", new_callable=AsyncMock):
+            with self.assertRaises(TimeoutException):
+                await _await_done_marker(sb, "/tmp/agent.done", user="root", time_budget_sec=60)
+        self.assertEqual(rpc.await_count, 1)
 
 
 class MarkerCancellationTests(unittest.IsolatedAsyncioTestCase):

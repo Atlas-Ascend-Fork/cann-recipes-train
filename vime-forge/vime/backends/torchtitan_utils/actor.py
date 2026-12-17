@@ -24,7 +24,9 @@ Implements the TrainRayActor contract on top of torchtitan components.
 
 import logging
 import os
+from contextlib import ExitStack
 import random
+import time
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +36,7 @@ import torch._dynamo
 import torch.distributed as dist
 from torch_memory_saver import torch_memory_saver
 
+from vime.data.tensor import materialize_tensor_refs
 from vime.observability import logging_utils
 from vime.observability.profile_utils import TrainProfiler
 from vime.observability.train_data_utils import save_debug_train_data
@@ -48,6 +51,7 @@ from vime.utils import perf_timeline as ptl
 from vime.utils.misc import load_function
 from vime.utils.precision_guard import attach as pg_attach  # precision-guard
 from vime.utils.processing_utils import load_tokenizer
+from vime.utils.routed_experts import materialize_routed_experts
 from vime.utils.routing_replay import RoutingReplay
 from vime.utils.types import RolloutBatch
 
@@ -56,7 +60,8 @@ from .data import get_data_iterator, log_perf_data, log_rollout_data, packed_row
 from .engine import TitanEngine
 from .loss import compute_advantages_and_returns, get_log_probs_and_entropy
 from .opd import teacher_checkpoint_path, teacher_forward_context
-from .update_weight.common import get_hf_per_tensor
+from .optimizer_memory import track_optimizer_state_in_tms
+from .update_weight.common import CpuWeightSnapshot, get_hf_per_tensor
 from .update_weight.update_weight_from_distributed import UpdateWeightFromDistributed
 from .update_weight.update_weight_from_tensor import UpdateWeightFromTensor
 from .weights_backuper import TitanWeightsBackuper
@@ -75,11 +80,6 @@ def _current_lrs(optimizer) -> list[float]:
         for group in opt.param_groups:
             lrs.append(float(group["lr"]))
     return lrs
-
-
-def _needs_actor_snapshot(*, with_ref: bool, keep_old_actor: bool, with_opd_teacher: bool = False) -> bool:
-    """Whether training needs a CPU actor snapshot for model switching."""
-    return with_ref or keep_old_actor or with_opd_teacher
 
 
 class TorchTitanTrainRayActor(TrainRayActor):
@@ -123,15 +123,21 @@ class TorchTitanTrainRayActor(TrainRayActor):
             logger.info("Set torch_memory_saver.memory_margin_bytes to %d", margin)
             torch_memory_saver.memory_margin_bytes = margin
 
-        # Keep a CPU-backed copy of TorchTitan's FSDP shards and optimizer state.
-        # ``sleep`` then releases the NPU allocations while rollout owns the colocated cards.
-        tms_region_ctx = None
+        snapshot_model = args.colocate and args.offload_train and role == "actor"
+        # TMS backs up training state. In the CPU IPC path the model allocation
+        # uses its own pool and the actor snapshot supplies the parameter data.
+        with ExitStack() as initialization_region:
+            if args.offload_train and accelerator.device_type() == "npu":
+                initialization_region.enter_context(
+                    torch_memory_saver.region(tag="training", enable_cpu_backup=True)
+                )
+            self.engine, loaded_rollout_id = TitanEngine.initialize(
+                args, self.hf_config, initialization_region=initialization_region, snapshot_model=snapshot_model
+            )
         if args.offload_train and accelerator.device_type() == "npu":
-            tms_region_ctx = torch_memory_saver.region(tag="training", enable_cpu_backup=True)
-            tms_region_ctx.__enter__()
-        self.engine, loaded_rollout_id = TitanEngine.initialize(args, self.hf_config)
-        if tms_region_ctx is not None:
-            tms_region_ctx.__exit__(None, None, None)
+            # DCP allocations were covered above. Track states created later
+            # without enrolling the whole optimizer step's temporary buffers.
+            track_optimizer_state_in_tms(self.engine.optimizers, torch_memory_saver.region)
         pd = self.engine.parallel_dims
 
         # Build the DP-scoped gloo group now that the mesh exists (collective: all ranks reach here).
@@ -154,11 +160,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
         # rather than on state_dict because the hook-produced keys cannot be written back.
         self.weights_backuper = TitanWeightsBackuper(self.engine.model_parts)
         self._active_model_tag: str | None = "actor"
-        if _needs_actor_snapshot(
-            with_ref=with_ref,
-            keep_old_actor=getattr(args, "keep_old_actor", False),
-            with_opd_teacher=with_opd_teacher,
-        ):
+        if with_ref or with_opd_teacher:
             self.weights_backuper.backup("actor")
 
         if with_ref:
@@ -171,16 +173,6 @@ class TorchTitanTrainRayActor(TrainRayActor):
                 teacher_path,
                 from_hf=not (Path(teacher_path) / ".metadata").is_file(),
             )
-            self._switch_model("actor")
-
-        if getattr(args, "keep_old_actor", False):
-            # Initialize old_actor = actor (PPO ratio=1 on the first update; semantically
-            # correct since old_actor is the "previous policy" and actor starts from the
-            # same seed weights). Using copy instead of load_other_checkpoint avoids the
-            # DCP-format limitation of load_other_checkpoint (only HF safetensors supported).
-            self.weights_backuper.copy(src_tag="actor", dst_tag="old_actor")
-            if args.update_weights_interval == 1:
-                self.weights_backuper.backup("rollout_actor")
 
         # Loading ref/teacher above left their weights as the live model; restore actor so the
         # initial weight push to the rollout engines and the first forward use actor weights.
@@ -198,6 +190,15 @@ class TorchTitanTrainRayActor(TrainRayActor):
         else:
             update_weight_cls = UpdateWeightFromDistributed
 
+        self._ipc_cpu_snapshot = None
+        if snapshot_model:
+            self._ipc_cpu_snapshot = CpuWeightSnapshot(
+                self.engine.model_parts,
+                self.engine.sd_adapter,
+                fsdp_param_dtypes=self.engine.fsdp_param_dtypes,
+                backuper=self.weights_backuper,
+            )
+
         # The updater calls the returned factory to read fresh weights on every synchronization.
         self.weight_updater = update_weight_cls(
             args,
@@ -209,6 +210,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
                 parallel_dims=self.engine.parallel_dims,
                 yield_experts_on_all_ranks=args.colocate,
                 use_block_mx_quant=args.use_block_mx_quant,
+                cpu_snapshot=self._ipc_cpu_snapshot,
             ),
         )
 
@@ -216,6 +218,8 @@ class TorchTitanTrainRayActor(TrainRayActor):
 
         if args.offload_train:
             self._switch_model("actor")
+            if self._ipc_cpu_snapshot is not None and "actor" not in self.weights_backuper.backup_tags:
+                self._ipc_cpu_snapshot.capture()
             self.sleep()
 
         self.rollout_data_postprocess = None
@@ -240,6 +244,9 @@ class TorchTitanTrainRayActor(TrainRayActor):
         clear_memory()
         print_memory("before wake_up TorchTitan model")
         torch_memory_saver.resume()
+        if self.role == "actor" and self._ipc_cpu_snapshot is not None:
+            self._ipc_cpu_snapshot.restore()
+            self._active_model_tag = "actor"
         clear_memory()
         print_memory("after wake_up TorchTitan model")
 
@@ -251,6 +258,17 @@ class TorchTitanTrainRayActor(TrainRayActor):
             self._dp_rank(),
             self.engine.dp_size,
         )
+
+        for key in (
+            "tokens",
+            "loss_masks",
+            "rollout_mask_sums",
+            "rollout_log_probs",
+            "teacher_log_probs",
+            "multimodal_train_inputs",
+        ):
+            if key in rollout_data:
+                rollout_data[key] = materialize_tensor_refs(rollout_data[key])
 
         device = self.engine.device
 
@@ -299,7 +317,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
             # Convert to torch.Tensor and clone (avoid aliasing the source buffer), keep on
             # CPU: RoutingReplay.record stores to CPU pinned memory, no GPU transfer needed.
             rollout_data["rollout_routed_experts"] = [
-                (torch.from_numpy(r) if isinstance(r, np.ndarray) else torch.as_tensor(r)).clone()
+                materialize_routed_experts(r).clone()
                 for r in rollout_data["rollout_routed_experts"]
             ]
 
@@ -380,7 +398,11 @@ class TorchTitanTrainRayActor(TrainRayActor):
 
         if self.args.offload_train:
             del rollout_data
-            self.sleep()  # todo: offload_train not supported
+            # The optimizer step and gradient diagnostics have completed.
+            self.engine.optimizers.zero_grad(set_to_none=True)
+            if self.role == "actor" and self._ipc_cpu_snapshot is not None:
+                self._ipc_cpu_snapshot.capture()
+            self.sleep()
 
         return result
 
@@ -430,8 +452,8 @@ class TorchTitanTrainRayActor(TrainRayActor):
                             self.compute_log_prob(data_iterator, num_microbatches, store_prefix="teacher_")
                         )
 
-                # Switch to actor (or old_actor) to compute old/cur log_probs.
-                self._switch_model("old_actor" if getattr(self.args, "keep_old_actor", False) else "actor")
+                # Compute log_probs with the actor weights before training.
+                self._switch_model("actor")
 
                 # Short-circuit: when these hold, the separate old-logprob forward is skipped and
                 # the loss reuses the freshly computed log_probs as old (ratio 1 on the single update).
@@ -445,7 +467,6 @@ class TorchTitanTrainRayActor(TrainRayActor):
                     and not use_rollout_logprobs
                     and not get_mismatch_metrics
                     and not getattr(self.args, "use_critic", False)
-                    and not getattr(self.args, "keep_old_actor", False)
                     and not getattr(self.args, "use_opd", False)
                     and (not self.args.use_routing_replay or self.args.use_rollout_routing_replay)
                     and self.args.advantage_estimator != "gspo"
@@ -468,7 +489,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
                             store_prefix="",
                         )
                     )
-                    # old_actor and actor train read the same routing data, each from the
+                    # The logprob and training forwards read the same routing data, each from the
                     # start, so the forward index goes back to 0 between them. The recorded
                     # indices and the backward index stay.
                     if self.args.use_rollout_routing_replay:
@@ -491,12 +512,12 @@ class TorchTitanTrainRayActor(TrainRayActor):
 
                 # Select once across this actor's DP partition before microbatching.
                 # A single GRPO response has constant advantage, so microbatch-local
-                # covariance can be zero everywhere. Reuse the old-policy pre-pass.
-                if self.args.use_kl_cov and rollout_data.get("log_probs"):
+                # covariance can be zero everywhere. Rank using the recorded rollout policy.
+                if self.args.use_kl_cov:
                     from vime.utils.ppo_utils import compute_kl_cov_selection
 
                     rollout_data["kl_cov_selected"] = compute_kl_cov_selection(
-                        rollout_data["log_probs"],
+                        rollout_data["rollout_log_probs"],
                         rollout_data["advantages"],
                         rollout_data["loss_masks"],
                         self.args.kl_cov_ratio,
@@ -544,11 +565,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
         save_debug_train_data(self.args, rollout_id=rollout_id, rollout_data=rollout_data)
 
         # Refresh the CPU snapshot only when a later model switch needs it.
-        if _needs_actor_snapshot(
-            with_ref=self.with_ref,
-            keep_old_actor=getattr(self.args, "keep_old_actor", False),
-            with_opd_teacher=self.with_opd_teacher,
-        ):
+        if (self.with_ref or self.with_opd_teacher) and self._ipc_cpu_snapshot is None:
             span = ptl.start_perf_span("backup_weights", self.args)
             self.weights_backuper.backup("actor")
             ptl.end_perf_span(span)
@@ -708,12 +725,11 @@ class TorchTitanTrainRayActor(TrainRayActor):
 
     @timer
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
-        # todo: async_save force_sync not supported
         if self.args.debug_rollout_only:
             return
         if self.args.offload_train:
             self.wake_up()  # todo: offload_train not supported
-        ckpt.save(self.engine.checkpointer, self.args, rollout_id)
+        ckpt.save(self.engine.checkpointer, self.args, rollout_id, force_sync=force_sync)
         if self.args.save_hf is not None and self.role == "actor":
             self.engine.save_hf_model(rollout_id)
         if self.args.offload_train:
@@ -725,14 +741,19 @@ class TorchTitanTrainRayActor(TrainRayActor):
     def update_weights(self) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
-        # todo: use_fault_tolerance not supported
+        started = time.monotonic()
+        if dist.get_rank() == 0:
+            logger.info("TorchTitan weight publication started")
+        if not self.args.rollout_external:
+            if dist.get_rank() == 0:
+                ray.get(self.rollout_manager.recover_updatable_engines.remote())
+            dist.barrier(group=get_gloo_group())
         (rollout_engines, rollout_engine_lock, num_new_engines,
          engine_gpu_counts, engine_gpu_offsets, engine_parallel_configs) = ray.get(
             self.rollout_manager.get_updatable_engines_and_lock.remote())
-        # The NPU IPC sender reads device tensors. Restore the CPU-backed
-        # TorchTitan shards only for the transfer, then offload them again
-        # before vLLM recreates its KV cache.
-        if self.args.offload_train:
+        # Only the legacy IPC path reads live training allocations.
+        wake_train_for_ipc = self.args.offload_train and self._ipc_cpu_snapshot is None
+        if wake_train_for_ipc:
             self.wake_up()
         if num_new_engines > 0:
             self.weight_updater.connect_rollout_engines(
@@ -745,8 +766,17 @@ class TorchTitanTrainRayActor(TrainRayActor):
                 ray.get(self.rollout_manager.clear_updatable_num_new_engines.remote())
         self.weight_updater.update_weights()
         self.published_policy_version = str(self.weight_updater.weight_version)
-        if self.args.offload_train:
+        if wake_train_for_ipc:
             self.sleep()
+        elif self._ipc_cpu_snapshot is not None:
+            # Release cached staging memory before rollout restores its KV.
+            clear_memory()
+        if dist.get_rank() == 0:
+            logger.info(
+                "TorchTitan weight publication %s completed in %.3f s",
+                self.published_policy_version,
+                time.monotonic() - started,
+            )
         if self.args.ci_test and len(rollout_engines) > 0:
             engine = random.choice(rollout_engines)
             engine_version = ray.get(engine.get_weight_version.remote())
@@ -755,16 +785,6 @@ class TorchTitanTrainRayActor(TrainRayActor):
                     f"Weight version mismatch! Engine: {engine_version}, "
                     f"Updater: {self.weight_updater.weight_version}"
                 )
-        # keep_old_actor: rotate the policy snapshot queue after each weight push.
-        # update_weights_interval==1: queue rotation (rollout_actor -> old_actor, actor -> rollout_actor).
-        # update_weights_interval>1: old_actor = current actor (no rollout_actor needed).
-        if getattr(self.args, "keep_old_actor", False):
-            if self.args.update_weights_interval == 1:
-                logger.info("updating model queue: rollout_actor -> old_actor, actor -> rollout_actor")
-                self.weights_backuper.copy(src_tag="rollout_actor", dst_tag="old_actor")
-                self.weights_backuper.backup("rollout_actor")
-            else:
-                self.weights_backuper.backup("old_actor")
 
     def load_other_checkpoint(
         self, model_tag: str, path: str, *, from_hf: bool = True,

@@ -31,14 +31,10 @@ non-streaming choice, so we parse it inline exactly like
 :func:`vime.rollout.vllm_rollout.generate`.
 """
 
-import base64
-import io
 import json
 import logging
 from argparse import Namespace
 from typing import Any
-
-import numpy as np
 
 from vime.observability.trace_utils import build_vllm_meta_trace_attrs, trace_span
 from vime.rollout.vllm_rollout import (
@@ -47,13 +43,15 @@ from vime.rollout.vllm_rollout import (
     _build_inference_sampling_params,
     _coerce_flat_int_token_ids,
     _inference_generate_meta_info,
+    _inference_generate_metrics,
+    _inference_generate_tokens_and_logprobs,
     _mm_render_response_to_generate_body,
     _prepare_prompt_ids,
     prime_encoder,
 )
 from vime.utils import http_utils
 from vime.utils.processing_utils import build_multimodal_messages
-from vime.utils.types import Sample
+from vime.utils.types import Sample, validate_weight_version_spans
 
 __all__ = ["generate_streaming"]
 
@@ -66,6 +64,9 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
     Writes the cumulative state from each SSE chunk onto ``sample`` so an
     abort that cuts the stream still leaves a coherent partial sample behind.
     """
+    if getattr(args, "use_score_centering", False):
+        raise ValueError("Score centering does not support streaming rollout.")
+
     if args.ci_test:
         assert isinstance(sample.prompt, str)
 
@@ -106,10 +107,12 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
     payload: dict[str, Any]
     if messages:
         render_payload = {"model": args.hf_checkpoint, "messages": messages}
-        await prime_encoder(args, render_payload["messages"])
+        ec_transfer_params = await prime_encoder(args, render_payload["messages"])
         with trace_span(sample, "vllm_mm_render", attrs={"model": args.hf_checkpoint}):
             render_data = await http_utils.post(f"{base}/v1/chat/completions/render", render_payload, headers=headers)
         payload = _mm_render_response_to_generate_body(render_data, args.hf_checkpoint)
+        if ec_transfer_params:
+            payload["ec_transfer_params"] = ec_transfer_params
         if token_ids:
             _align_mm_feature_placeholders_to_tokens(payload, token_ids)
             payload["token_ids"] = token_ids
@@ -123,6 +126,8 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
             "stream": True,
         }
 
+    if sample.cache_salt is not None:
+        payload["cache_salt"] = sample.cache_salt
     payload["stream_options"] = {"include_usage": True}
 
     # Snapshot pre-call sample state. vLLM's SSE chunks are *deltas* within this
@@ -133,6 +138,8 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
     base_response = sample.response or ""
     base_response_length = sample.response_length
     base_log_probs = list(sample.rollout_log_probs or [])
+    base_weight_versions = list(sample.weight_versions)
+    base_weight_version_spans = list(sample.weight_version_spans)
     base_loss_mask = list(sample.loss_mask) if sample.loss_mask is not None else None
 
     skip_sp = params.get("skip_special_tokens")
@@ -142,8 +149,8 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
     call_log_probs: list[float] = []
     last_choice: dict[str, Any] | None = None
     last_usage: dict[str, Any] | None = None
-    weight_version: str | None = None
-    request_spec_decode_stats: dict[str, int] | None = None
+    weight_versions: list[str] = []
+    response_metrics: dict[str, Any] = {}
     trace_metadata: dict[str, Any] = {}
     finish_reason: Any = None
 
@@ -167,11 +174,11 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
                     logger.warning("vllm_streaming: skipping non-JSON chunk: %r", data_str[:120])
                     continue
 
-                if chunk.get("weight_version") is not None:
-                    weight_version = str(chunk["weight_version"])
-                if chunk.get("request_spec_decode_stats") is not None:
-                    request_spec_decode_stats = chunk["request_spec_decode_stats"]
-                for key in ("request_id", "request_metrics"):
+                chunk_metrics = _inference_generate_metrics(chunk)
+                if chunk_metrics:
+                    response_metrics.update(chunk_metrics)
+                    trace_metadata["metrics"] = response_metrics
+                for key in ("request_id",):
                     if chunk.get(key) is not None:
                         trace_metadata[key] = chunk[key]
 
@@ -183,25 +190,33 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
                     continue
                 choice = choices[0]
                 last_choice = choice
+                chunk_meta = _inference_generate_meta_info(chunk)
+                if "weight_versions" in choice or chunk.get("weight_version") is not None:
+                    weight_versions = chunk_meta["weight_versions"]
                 if chunk.get("usage"):
                     last_usage = chunk["usage"]
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
 
                 # Each chunk carries only its delta tokens + logprobs; accumulate.
-                delta_tokens = choice.get("token_ids") or []
-                delta_log_probs = []
-                lp = choice.get("logprobs")
-                if isinstance(lp, dict):
-                    content_items = lp.get("content") or []
-                    delta_log_probs = [
-                        float(it.get("logprob", 0.0)) if isinstance(it, dict) else 0.0 for it in content_items
-                    ]
-                if len(delta_log_probs) != len(delta_tokens):
-                    delta_log_probs = (delta_log_probs + [0.0] * len(delta_tokens))[: len(delta_tokens)]
+                delta_tokens, delta_log_probs = _inference_generate_tokens_and_logprobs(choice)
                 if delta_tokens:
                     call_tokens += delta_tokens
                     call_log_probs += delta_log_probs
+
+                if "cache_salt" in chunk_meta:
+                    salt = chunk_meta["cache_salt"]
+                    if sample.cache_salt is not None and sample.cache_salt != salt:
+                        raise ValueError("A response continuation changed its KV cache salt")
+                    sample.cache_salt = salt
+                if "weight_version_spans" in chunk_meta:
+                    spans = chunk_meta["weight_version_spans"]
+                    validate_weight_version_spans(spans, len(call_tokens))
+                    sample.weight_version_spans = base_weight_version_spans + [
+                        {**span, "start": base_response_length + span["start"],
+                         "end": base_response_length + span["end"]}
+                        for span in spans
+                    ]
 
                 # Surface partial state on the sample immediately. If the outer
                 # abort path cuts us, whatever we've written so far is what
@@ -212,12 +227,14 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
                 )
                 sample.response_length = base_response_length + len(call_tokens)
                 sample.rollout_log_probs = base_log_probs + call_log_probs
+                if call_tokens:
+                    sample.weight_versions = base_weight_versions + weight_versions
                 if base_loss_mask is not None:
                     assert args.partial_rollout and args.mask_offpolicy_in_partial_rollout
                     sample.loss_mask = base_loss_mask + [1] * len(call_tokens)
                 sample._apply_meta_info(
                     args,
-                    _inference_generate_meta_info(chunk),
+                    chunk_meta,
                     new_token_count=len(delta_tokens),
                     update_terminal_info=False,
                 )
@@ -229,54 +246,14 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
             span.update(build_vllm_meta_trace_attrs({**trace_metadata, "choices": [last_choice], "usage": last_usage}))
 
     if finish_reason and last_choice is not None:
-        new_response_tokens = call_tokens
-        if len(call_log_probs) == len(call_tokens):
-            new_response_log_probs = [float(x) for x in call_log_probs]
-        else:
-            new_response_log_probs = ([float(x) for x in call_log_probs] + [0.0] * len(call_tokens))[
-                : len(call_tokens)
-            ]
-
-        # Build meta_info from the terminal choice + usage, mirroring generate().
-        fr = last_choice.get("finish_reason") or "stop"
-        if isinstance(fr, dict):
-            finish = fr
-        elif fr == "length":
-            finish = {"type": "length"}
-        elif fr in ("abort", "cancelled"):
-            finish = {"type": "abort"}
-        else:
-            finish = {"type": "stop"}
-        meta: dict[str, Any] = {"finish_reason": finish}
-        if weight_version is not None:
-            meta["weight_version"] = weight_version
-        if last_usage:
-            meta["prompt_tokens"] = last_usage.get("prompt_tokens", 0)
-            meta["completion_tokens"] = last_usage.get("completion_tokens", 0)
-            meta["cached_tokens"] = (last_usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-        if request_spec_decode_stats:
-            meta["spec_accept_token_num"] = request_spec_decode_stats.get(
-                "num_accepted_draft_tokens", request_spec_decode_stats.get("num_accepted_tokens", 0)
-            )
-            meta["spec_draft_token_num"] = request_spec_decode_stats.get("num_draft_tokens", 0)
-            meta["spec_verify_ct"] = request_spec_decode_stats.get(
-                "num_spec_steps", request_spec_decode_stats.get("num_verify_steps", 0)
-            )
-        if new_response_tokens:
-            meta["output_token_logprobs"] = [
-                [float(lp), int(tid)] for lp, tid in zip(new_response_log_probs, new_response_tokens, strict=True)
-            ]
-
-        # MoE routing replay ships on the terminal choice as a base64 .npy blob; decode
-        # into meta_info. Guard on value: vLLM emits ``routed_experts: null`` when off.
-        if last_choice.get("routed_experts") is not None:
-            raw = base64.b64decode(last_choice["routed_experts"].encode("ascii"), validate=True)
-            meta["routed_experts"] = np.load(io.BytesIO(raw), allow_pickle=False)
+        meta = _inference_generate_meta_info(
+            {"choices": [last_choice], "usage": last_usage, "metrics": response_metrics}
+        )
+        # Token ranges were applied with the cumulative stream above.
+        meta.pop("weight_version_spans", None)
         # tokens already accumulated above; finalize metadata only (no token re-append).
         sample.append_response_tokens(args, meta_info=meta)
     elif state.aborted:
-        if weight_version is not None:
-            sample.weight_versions.append(weight_version)
         sample.status = Sample.Status.ABORTED
     else:
         raise RuntimeError("vLLM streaming response ended without a terminal finish_reason.")

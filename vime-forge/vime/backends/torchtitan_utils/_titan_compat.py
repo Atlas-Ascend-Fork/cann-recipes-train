@@ -47,12 +47,9 @@ _HF_MODEL_TYPE_TO_TORCHTITAN_NAME = {
     "qwen3_moe": "qwen3",
     "qwen3_5": "qwen3_5",
     "qwen3_5_text": "qwen3_5",
-    "llama": "llama3",
-    "llama4": "llama4",
     "deepseek_v3": "deepseek_v3",
     "deepseek_v4": "deepseek_v4",
     "deepseek_v41_text": "deepseek_v4_1",
-    "gpt_oss": "gpt_oss",
 }
 
 

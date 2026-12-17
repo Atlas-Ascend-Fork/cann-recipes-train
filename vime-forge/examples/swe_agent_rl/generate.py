@@ -18,8 +18,8 @@
 
 generate() is a four-stage orchestrator: swe.prepare_workspace + harness.run
 -> swe.git_diff -> swe.run_evaluation -> adapter.finish_session. The (harness,
-adapter) pair is chosen by VIME_RL_AGENT (legacy: SWE_AGENT; claude_code | codex); see
-_AGENTS below.
+adapter) pair is chosen by sample.metadata.agent, falling back to VIME_RL_AGENT
+(legacy: SWE_AGENT; claude_code | codex); see _AGENTS below.
 Sandbox-side work is split across three layers: the provider-agnostic sandbox
 contract (vime.agent.sandbox), the swappable harness lifecycle
 (vime.agent.harness), and the SWE task layer (examples.swe_agent_rl.swe --
@@ -32,29 +32,39 @@ schema and produces the md dict consumed below.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import random
 import secrets
+import sys
 import time
 import traceback
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from vime.agent.adapters import AnthropicAdapter, ResponsesAdapter
+from vime.agent.adapters.common import close_session_on_cancel
 from vime.agent.aiohttp_threaded import FilteredAccessLogger, run_app_in_thread
 from vime.agent.config import bundle_path, effective_sandbox_env, rl_value, sandbox_backend, validate_sandbox_config
 from vime.agent.harness import ClaudeCodeHarness, CodexHarness
 from vime.agent.model_profile import (
     ModelProfile,
     load_checkpoint_model_type,
-    uses_qwen3_apply_patch_policy,
     uses_single_system_message_policy,
 )
-from vime.agent.sandbox import E2BSandbox, Sandbox, SandboxAdmissionTimeout, sandbox_preparation
-from vime.observability.trace_utils import TraceHandle, bind_trace
+from vime.agent.sandbox import (
+    EXIT_TIME_BUDGET_EXCEEDED,
+    E2BSandbox,
+    Sandbox,
+    SandboxAdmissionTimeout,
+    SandboxTerminatedError,
+    sandbox_preparation,
+)
+from vime.observability.trace_utils import TraceHandle, bind_trace, export_trace, import_trace, trace_event, trace_span
 from vime.utils.misc import SingletonMeta
 from vime.utils.processing_utils import load_tokenizer
 from vime.utils.types import Sample
@@ -75,6 +85,13 @@ AGENT_NAME = rl_value("swegym", "AGENT", "claude_code")
 if AGENT_NAME not in _AGENTS:
     raise ValueError(f"VIME_RL_AGENT={AGENT_NAME!r} not in {sorted(_AGENTS)}")
 HARNESS_CLS, ADAPTER_CLS = _AGENTS[AGENT_NAME]
+
+
+def agent_name_for(sample: Sample) -> str:
+    name = (sample.metadata or {}).get("agent", AGENT_NAME)
+    if name not in _AGENTS:
+        raise ValueError(f"Unknown coding agent {name!r}; expected one of {sorted(_AGENTS)}")
+    return name
 
 
 @dataclass(frozen=True)
@@ -126,7 +143,7 @@ class SweConfig:
             agent_time_budget_sec=agent_time_budget,
             eval_timeout_sec=eval_timeout,
             rollout_guard_sec=guard,
-            boot_concurrency=int(rl_value("swegym", "BOOT_CONCURRENCY", "16")),
+            boot_concurrency=int(rl_value("swegym", "BOOT_CONCURRENCY", "0")),
             boot_retries=int(rl_value("swegym", "BOOT_RETRIES", "2")),
             sandbox_selector_mode=selector_mode,
             agentenv_template_map=template_map,
@@ -139,10 +156,13 @@ CONFIG = SweConfig.from_env()
 TEMPLATE_MAPPING = load_template_mapping(CONFIG.agentenv_template_map) if CONFIG.agentenv_template_map else None
 VERIFIER_SPECS = load_verifier_specs(CONFIG.verifier_spec_map) if CONFIG.verifier_spec_map else None
 
-_BOOT_SEM = asyncio.Semaphore(CONFIG.boot_concurrency)
+if CONFIG.boot_concurrency < 0:
+    raise ValueError("Boot concurrency must be nonnegative; 0 disables the limit")
+_BOOT_SEM = asyncio.Semaphore(CONFIG.boot_concurrency) if CONFIG.boot_concurrency else None
+_TRACE_FILE_ID = secrets.token_hex(8)
 
 
-async def _initialize_agent_sandbox(sb: Sandbox, instance_id: str, md: dict) -> None:
+async def _initialize_agent_sandbox(sb: Sandbox, instance_id: str, md: dict, harness) -> str:
     started = time.monotonic()
     await sb.__aenter__()
     logger.info(
@@ -150,12 +170,12 @@ async def _initialize_agent_sandbox(sb: Sandbox, instance_id: str, md: dict) -> 
         instance_id, sb.sandbox_id, time.monotonic() - started,
     )
     for stage, operation in (
-        ("install_cli", lambda: HARNESS_CLS().install_cli(sb)),
+        ("install_cli", lambda: harness.install_cli(sb)),
         ("workspace", lambda: swe.prepare_workspace(sb, md["workdir"], md)),
     ):
         started = time.monotonic()
         try:
-            await operation()
+            result = await operation()
         except BaseException as error:
             logger.warning(
                 "[swe_agent_rl] %s sandbox=%s stage=%s status=%s elapsed_sec=%.3f",
@@ -166,13 +186,14 @@ async def _initialize_agent_sandbox(sb: Sandbox, instance_id: str, md: dict) -> 
             "[swe_agent_rl] %s sandbox=%s stage=%s status=ok elapsed_sec=%.3f",
             instance_id, sb.sandbox_id, stage, time.monotonic() - started,
         )
+    return result
 
 
-async def _provision_agent_sandbox(sb: Sandbox, instance_id: str, md: dict) -> None:
-    async with _BOOT_SEM:
+async def _provision_agent_sandbox(sb: Sandbox, instance_id: str, md: dict, harness) -> str:
+    async with _BOOT_SEM if _BOOT_SEM is not None else nullcontext():
         try:
             async with sandbox_preparation(sb):
-                await _initialize_agent_sandbox(sb, instance_id, md)
+                return await _initialize_agent_sandbox(sb, instance_id, md, harness)
         except BaseException:
             await sb.__aexit__(None, None, None)
             raise
@@ -180,8 +201,8 @@ async def _provision_agent_sandbox(sb: Sandbox, instance_id: str, md: dict) -> N
 
 @asynccontextmanager
 async def boot_agent_sandbox(
-    image: str, instance_id: str, md: dict, *, trace: TraceHandle | None = None
-) -> AsyncIterator[Sandbox]:
+    image: str, instance_id: str, md: dict, *, harness, trace: TraceHandle | None = None
+) -> AsyncIterator[tuple[Sandbox, str]]:
     """Boot a fresh sandbox and prepare its toolchain and task workspace.
 
     Create the sandbox from the dataset image, install Node 22 + the harness CLI
@@ -193,7 +214,12 @@ async def boot_agent_sandbox(
     for attempt in range(CONFIG.boot_retries):
         cand = create_sandbox(image, trace=trace)
         try:
-            await _provision_agent_sandbox(cand, instance_id, md)
+            with (
+                trace_span(trace, "sandbox_provision", attrs={"attempt": attempt}, record_error=False)
+                if trace
+                else nullcontext()
+            ):
+                baseline = await _provision_agent_sandbox(cand, instance_id, md, harness)
             sb = cand
             break
         except SandboxAdmissionTimeout:
@@ -215,13 +241,15 @@ async def boot_agent_sandbox(
         assert last_err is not None
         raise last_err
     try:
-        yield sb
+        yield sb, baseline
     finally:
-        await sb.__aexit__(None, None, None)
+        with trace_span(trace, "sandbox_cleanup", record_error=False) if trace else nullcontext():
+            await sb.__aexit__(*sys.exc_info())
 
 
 class _AdapterService(metaclass=SingletonMeta):
     def __init__(self, args) -> None:
+        self.args = args
         self.tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
         self.max_context_len = int(getattr(args, "rollout_max_context_len", 0) or 0)
         self.tool_parser = getattr(args, "vllm_tool_call_parser", None) or None
@@ -231,62 +259,122 @@ class _AdapterService(metaclass=SingletonMeta):
             name=str(args.hf_checkpoint),
             tool_parser=self.tool_parser,
             reasoning_parser=self.reasoning_parser,
-            normalize_apply_patch_description=uses_qwen3_apply_patch_policy(checkpoint_model_type),
             coalesce_system_messages=uses_single_system_message_policy(checkpoint_model_type),
         )
         logger.info(
-            "[swe_agent_rl] checkpoint_model_type=%s normalize_apply_patch_description=%s "
-            "coalesce_system_messages=%s",
+            "[swe_agent_rl] checkpoint_model_type=%s coalesce_system_messages=%s",
             checkpoint_model_type,
-            self.model_profile.normalize_apply_patch_description,
             self.model_profile.coalesce_system_messages,
         )
-        vllm_url = f"http://{args.vllm_router_ip}:{args.vllm_router_port}"
+        self.vllm_url = f"http://{args.vllm_router_ip}:{args.vllm_router_port}"
         if not CONFIG.adapter_public_host:
             raise RuntimeError(
                 "ADAPTER_PUBLIC_HOST is not set. Export it to the host IP that "
                 "sandboxes can reach for reverse-connection to the adapter; "
                 "without it the sandbox cannot dial back and the rollout aborts."
             )
-        self.adapter = ADAPTER_CLS(
+        self._endpoints = {}
+        self.adapter, self.adapter_url, self.app_handle = self.endpoint(AGENT_NAME)
+
+    def endpoint(self, agent_name):
+        if agent_name in self._endpoints:
+            return self._endpoints[agent_name]
+        _, adapter_cls = _AGENTS[agent_name]
+        adapter = adapter_cls(
             tokenizer=self.tokenizer,
-            vllm_url=vllm_url,
+            vllm_url=self.vllm_url,
             tool_parser=self.tool_parser,
             reasoning_parser=self.reasoning_parser,
             model_profile=self.model_profile,
             fork_threshold_tokens=CONFIG.fork_merge_threshold,
             max_turns_per_sid=CONFIG.max_turns_per_session,
-            require_routed_experts=bool(getattr(args, "use_rollout_routing_replay", False)),
+            rollout_args=self.args,
         )
         # handler_cancellation=True so a client disconnect cancels the handler
         # coroutine, tearing down the in-flight engine ``/inference/v1/generate``
         # request. Without it a cancelled client leaves an inflight generate that
         # races with the next release_memory_occupation.
-        self.app_handle = run_app_in_thread(
-            self.adapter.app,
+        app_handle = run_app_in_thread(
+            adapter.app,
             host=CONFIG.adapter_bind_host,
-            port=CONFIG.adapter_port,
-            thread_name="anthropic-adapter",
+            port=CONFIG.adapter_port if not self._endpoints else 0,
+            thread_name=f"{agent_name}-adapter",
             runner_kwargs={
                 "handler_cancellation": True,
                 "access_log_class": FilteredAccessLogger,
             },
         )
-        public_port = CONFIG.adapter_public_port or self.app_handle.port
-        self.adapter_url = f"http://{CONFIG.adapter_public_host}:{public_port}"
+        public_host = CONFIG.adapter_public_host
+        if public_host == "auto":
+            from vime.utils.misc import get_current_node_ip
+
+            public_host = get_current_node_ip()
+        public_port = (
+            CONFIG.adapter_public_port if agent_name == AGENT_NAME and CONFIG.adapter_public_port else app_handle.port
+        )
+        adapter_url = f"http://{public_host}:{public_port}"
         logger.info(
-            "[swe_agent_rl] tokenizer=%s adapter=%s max_context_len=%s tool_parser=%s reasoning_parser=%s",
-            args.hf_checkpoint,
-            self.adapter_url,
+            "[swe_agent_rl] agent=%s tokenizer=%s adapter=%s max_context_len=%s tool_parser=%s reasoning_parser=%s",
+            agent_name,
+            self.args.hf_checkpoint,
+            adapter_url,
             self.max_context_len,
             self.tool_parser,
             self.reasoning_parser,
         )
+        self._endpoints[agent_name] = (adapter, adapter_url, app_handle)
+        return self._endpoints[agent_name]
+
+
+    def stop(self):
+        for _, _, handle in self._endpoints.values():
+            handle.stop()
 
 
 async def generate(args, base_sample: Sample, sampling_params: dict[str, Any], evaluation: bool = False):
+    """Trace every trajectory, including those later rejected by group filtering."""
+    samples = []
+    try:
+        with trace_span(base_sample, "swe_rollout", record_error=False):
+            samples = await _generate(args, base_sample, sampling_params, evaluation)
+        return samples
+    finally:
+        # The carrier is copied to emitted Samples by TrajectoryManager. Keep
+        # the final trace on the base Sample for upstream debug dumps too.
+        if samples and getattr(base_sample, "trace", None) is not None:
+            for sample in samples:
+                sample.trace = base_sample.trace
+        # One append-only shard per worker, without prompts, commands, images,
+        # endpoints, or environment variables. Keep failed attempts as well.
+        if trace_dir := os.environ.get("SWE_TRACE_DIR"):
+            try:
+                path = Path(trace_dir)
+                path.mkdir(parents=True, exist_ok=True)
+                record = {
+                    "index": base_sample.index,
+                    "group_index": base_sample.group_index,
+                    "trace": base_sample.trace,
+                    "status": samples[0].status.value if samples else "interrupted",
+                    "reward": float(samples[0].reward or 0) if samples else 0.0,
+                    "response_length": sum(sum(s.loss_mask or []) for s in samples),
+                    "metadata": {"agent": agent_name_for(base_sample), "segments": len(samples)},
+                }
+                with (path / f"rollouts-{_TRACE_FILE_ID}.jsonl").open("a") as stream:
+                    stream.write(json.dumps(record) + "\n")
+            except Exception:
+                logger.exception("Could not write coding rollout trace")
+
+
+# Rollout abort cancels this trajectory and its sandbox session directly.
+generate.abort_mode = "request"
+
+
+async def _generate(args, base_sample: Sample, sampling_params: dict[str, Any], evaluation: bool = False):
     """Per-sample agent function with wall-clock guard (see rollout_guard_sec)."""
     state = _AdapterService(args)
+    agent_name = agent_name_for(base_sample)
+    harness = _AGENTS[agent_name][0]()
+    adapter, adapter_url, _ = state.endpoint(agent_name)
     protocol = CONFIG.eval_protocol if evaluation else CONFIG.train_protocol
     md = swe.get_metadata(base_sample, protocol)
     instance_id = md["instance_id"]
@@ -311,32 +399,48 @@ async def generate(args, base_sample: Sample, sampling_params: dict[str, Any], e
         return _abort_result(base_sample, f"unevaluatable:{reason}", instance_id)
 
     session_id = base_sample.session_id = _session_id(base_sample, instance_id)
-    state.adapter.open_session(
-        session_id,
-        sampling_defaults=sampling_params,
-        max_context_tokens=state.max_context_len,
-    )
-    trace = bind_trace(base_sample) if sandbox_backend() == "agentenv" else None
+    trace = bind_trace(base_sample)
+    session_opened = False
     t0 = time.time()
     try:
         async with asyncio.timeout(CONFIG.rollout_guard_sec):
-            async with boot_agent_sandbox(md["image"], instance_id, md, trace=trace) as sb:
-                agent_exit_code = await HARNESS_CLS().run(
-                    sb,
-                    workdir=md["workdir"],
-                    session_id=session_id,
-                    adapter_url=state.adapter_url,
-                    time_budget_sec=CONFIG.agent_time_budget_sec,
-                    prompt=swe.SWE_PROMPT,
-                )
-                diff_text = await swe.git_diff(sb, md["workdir"])
+            async with (
+                boot_agent_sandbox(md["image"], instance_id, md, harness=harness, trace=trace) as (sb, baseline),
+                close_session_on_cancel(adapter, session_id),
+            ):
+                with trace_span(base_sample, "agent_run", record_error=False) as span:
+                    adapter.open_session(
+                        session_id,
+                        trace=import_trace(export_trace(bind_trace(base_sample)), base_sample.trace),
+                        sampling_defaults=sampling_params,
+                        max_context_tokens=state.max_context_len,
+                        apply_chat_template_kwargs={
+                            **(getattr(args, "apply_chat_template_kwargs", None) or {}),
+                            **(base_sample.apply_chat_template_kwargs or {}),
+                        },
+                    )
+                    session_opened = True
+                    agent_exit_code = await harness.run(
+                        sb,
+                        workdir=md["workdir"],
+                        session_id=session_id,
+                        adapter_url=adapter_url,
+                        time_budget_sec=CONFIG.agent_time_budget_sec,
+                        prompt=swe.SWE_PROMPT,
+                    )
+                    span.set("exit_code", agent_exit_code)
+                agent_metrics = await harness.collect_metrics(sb, workdir=md["workdir"])
+                with trace_span(base_sample, "patch_extract", record_error=False):
+                    diff_text = await swe.git_diff(sb, md["workdir"], baseline)
 
-            eval_result = await swe.run_evaluation(
-                md,
-                diff_text=diff_text,
-                timeout_sec=CONFIG.eval_timeout_sec,
-                trace=trace,
-            )
+            with trace_span(base_sample, "evaluation", record_error=False) as span:
+                eval_result = await swe.run_evaluation(
+                    md,
+                    diff_text=diff_text,
+                    timeout_sec=CONFIG.eval_timeout_sec,
+                    trace=trace,
+                )
+                span.set("reward", eval_result.reward)
             reward = eval_result.reward
             applied_cleanly = eval_result.applied_cleanly
             if eval_result.infra_failure:
@@ -346,18 +450,19 @@ async def generate(args, base_sample: Sample, sampling_params: dict[str, Any], e
                         f"verifier_infra_error:{eval_result.reason or 'unknown'}",
                         instance_id,
                     )
-                samples = await state.adapter.finish_session(
-                    session_id,
-                    base_sample=base_sample,
-                    reward=0.0,
-                    extra_metadata={
-                        "instance_id": instance_id,
-                        "verifier_spec_id": md.get("verifier_spec_id"),
-                        "verifier_status": eval_result.status,
-                        "verifier_infra_failure": True,
-                        "verifier_reason": eval_result.reason,
-                    },
-                )
+                with trace_span(base_sample, "trajectory_finalize", record_error=False):
+                    samples = await adapter.finish_session(
+                        session_id,
+                        base_sample=base_sample,
+                        reward=0.0,
+                        extra_metadata={
+                            "instance_id": instance_id,
+                            "verifier_spec_id": md.get("verifier_spec_id"),
+                            "verifier_status": eval_result.status,
+                            "verifier_infra_failure": True,
+                            "verifier_reason": eval_result.reason,
+                        },
+                    )
                 if not samples:
                     return _abort_result(base_sample, "verifier_infra_error:empty_session", instance_id)
                 for sample in samples:
@@ -382,27 +487,38 @@ async def generate(args, base_sample: Sample, sampling_params: dict[str, Any], e
                     instance_id=instance_id,
                 )
 
-            samples = await state.adapter.finish_session(
-                session_id,
-                base_sample=base_sample,
-                reward=float(reward),
-                extra_metadata={
-                    "grading_solved": float(reward) == 1.0,
-                    "instance_id": instance_id,
-                    "sandbox_template_id": md.get("template_id"),
-                    "sandbox_source_image": md.get("source_image"),
-                    "verifier_spec_id": md.get("verifier_spec_id"),
-                    "verifier_status": eval_result.status,
-                    "verifier_infra_failure": False,
-                    "verifier_reason": eval_result.reason,
-                },
-            )
+            with trace_span(base_sample, "trajectory_finalize", record_error=False):
+                samples = await adapter.finish_session(
+                    session_id,
+                    base_sample=base_sample,
+                    reward=float(reward),
+                    extra_metadata={
+                        "grading_solved": float(reward) == 1.0,
+                        "instance_id": instance_id,
+                        "sandbox_template_id": md.get("template_id"),
+                        "sandbox_source_image": md.get("source_image"),
+                        "verifier_spec_id": md.get("verifier_spec_id"),
+                        "verifier_status": eval_result.status,
+                        "verifier_infra_failure": False,
+                        "verifier_reason": eval_result.reason,
+                        "agent": agent_name,
+                        "agent_metrics": agent_metrics,
+                    },
+                )
             if not samples:
                 return _abort_result(base_sample, "adapter_session_empty", instance_id)
 
             for s in samples:
                 s.metadata = {**(s.metadata or {}), "agent_exit_code": agent_exit_code}
-            if agent_exit_code != 0:
+                if agent_metrics.get("compact_limit_reached") or agent_exit_code == EXIT_TIME_BUDGET_EXCEEDED:
+                    s.status = Sample.Status.TRUNCATED
+                    s.metadata.update(
+                        truncated=True,
+                        truncation_reason=(
+                            "compact_limit" if agent_metrics.get("compact_limit_reached") else "time_budget"
+                        ),
+                    )
+            if agent_exit_code != 0 and not agent_metrics.get("compact_limit_reached"):
                 reason = "time budget exceeded" if agent_exit_code < 0 else f"CLI error (exit {agent_exit_code})"
                 logger.warning(
                     "[swe_agent_rl] %s: agent_exit_code=%d (%s)",
@@ -424,6 +540,39 @@ async def generate(args, base_sample: Sample, sampling_params: dict[str, Any], e
     except SandboxAdmissionTimeout as error:
         logger.warning("[swe_agent_rl] %s: preparation admission failed: %s", instance_id, error)
         return _abort_result(base_sample, "preparation_admission_timeout", instance_id)
+    except SandboxTerminatedError as error:
+        if not session_opened:
+            return _abort_result(base_sample, "sandbox_terminated_before_generation", instance_id)
+        # A terminal sandbox failure is an observed trajectory outcome. Keep
+        # its sampled actions and train them with zero reward instead of
+        # discarding the trajectory and retrying until execution succeeds.
+        metadata = {
+            "grading_solved": False,
+            "instance_id": instance_id,
+            "agent": agent_name,
+            "agent_error": str(error),
+            "agent_error_type": "sandbox_terminated",
+        }
+        if evaluation:
+            samples = _eval_result(
+                base_sample, reward=0.0, applied_cleanly=False, agent_exit_code=None, instance_id=instance_id
+            )
+            samples[0].metadata.update(metadata)
+        else:
+            with trace_span(base_sample, "trajectory_finalize", record_error=False):
+                samples = await adapter.finish_session(
+                    session_id, base_sample=base_sample, reward=0.0, extra_metadata=metadata
+                )
+            if not samples:
+                return _abort_result(base_sample, "sandbox_terminated_before_generation", instance_id)
+        logger.info(
+            "[swe_agent_rl] %s: reward=0.00 agent_error=%s elapsed=%.1fs segments=%d",
+            instance_id,
+            error,
+            time.time() - t0,
+            len(samples),
+        )
+        return samples
     except asyncio.TimeoutError:
         _log_timeout_diagnostic(t0, instance_id)
         return _abort_result(base_sample, "wall_clock_timeout", instance_id)
@@ -436,7 +585,9 @@ async def generate(args, base_sample: Sample, sampling_params: dict[str, Any], e
         )
         return _abort_result(base_sample, f"exception:{type(e).__name__}", instance_id)
     finally:
-        await state.adapter.drop_session(session_id, wait_timeout=30)  # cleanup only, idempotent
+        if session_opened:
+            with trace_span(base_sample, "adapter_cleanup", record_error=False):
+                await adapter.drop_session(session_id, wait_timeout=30)  # cleanup only, idempotent
         await asyncio.sleep(10)
 
 
@@ -473,6 +624,7 @@ def _session_id(sample: Sample, instance_id: str) -> str:
 def _abort_result(sample: Sample, reason: str, instance_id: str) -> list[Sample]:
     """Mark ``sample`` aborted in place and return it in the list shape this
     fan-out generate function always yields."""
+    trace_event(sample, "agentic.trial_aborted", attrs={"reason": reason})
     # Preserve one identity per attempt, just as normal trajectory segments do.
     if sample.rollout_id is None:
         sample.rollout_id = sample.index

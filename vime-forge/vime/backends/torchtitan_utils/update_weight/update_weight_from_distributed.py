@@ -37,6 +37,7 @@ import torch.distributed as dist
 
 from vime.utils import accelerator
 from vime.utils.distributed_utils import get_gloo_group
+from vime.utils.weight_sync import should_flush_cache
 
 logger = logging.getLogger(__name__)
 
@@ -55,16 +56,25 @@ class UpdateWeightFromDistributed:
     def __init__(self, args, weights_iter_factory):
         self.args = args
         self._weights_iter_factory = weights_iter_factory  # callable[[], Iterator[(name, tensor)]]
-        self.weight_version = 0
+        self.weight_version = getattr(args, "update_weight_start_version", 0)
         self._group_name = "vime-tt"
         self._model_update_groups = None
         self._is_src = dist.get_rank() == 0
+        self.prefill_engines = []
+        self.non_prefill_engines = []
 
     def connect_rollout_engines(
         self, rollout_engines, rollout_engine_lock, engine_gpu_counts=None,
         engine_gpu_offsets=None, engine_parallel_configs=None,
     ):
-        del engine_parallel_configs
+        self.prefill_engines.clear()
+        self.non_prefill_engines.clear()
+        configs = engine_parallel_configs or [{} for _ in rollout_engines]
+        for engine, config in zip(rollout_engines, configs, strict=True):
+            if config.get("worker_type") == "prefill":
+                self.prefill_engines.append(engine)
+            else:
+                self.non_prefill_engines.append(engine)
         self.rollout_engines = rollout_engines
         self.rollout_engine_lock = rollout_engine_lock
         if self._is_src:
@@ -81,14 +91,24 @@ class UpdateWeightFromDistributed:
     @torch.no_grad()
     def update_weights(self):
         self.weight_version += 1
+        flush_cache = should_flush_cache(
+            self.args.flush_cache_interval, self.weight_version, getattr(self.args, "update_weight_start_version", 0)
+        )
         if self._is_src:
-            ray.get([e.pause_generation.remote() for e in self.rollout_engines])
-            ray.get([e.flush_cache.remote() for e in self.rollout_engines])
+            # Drain P while D can still consume the pending KV handoffs.
+            ray.get([e.pause_generation.remote(mode="wait") for e in self.prefill_engines])
+            pause_mode = "abort" if flush_cache else "in_place"
+            ray.get([e.pause_generation.remote(mode=pause_mode) for e in self.non_prefill_engines])
+            if flush_cache:
+                ray.get([e.flush_cache.remote() for e in self.rollout_engines])
+            else:
+                ray.get([e.invalidate_unsalted_prefix_cache.remote() for e in self.rollout_engines])
             # Begin the weight update session: the PR#9152 worker is a state machine, so
             # start_weight_update must be called before update_weights.
             ray.get([e.start_weight_update.remote() for e in self.rollout_engines])
         dist.barrier(group=get_gloo_group())
 
+        completed = False
         try:
             bucket, bucket_bytes = [], 0
             _logged_expert = False
@@ -118,12 +138,14 @@ class UpdateWeightFromDistributed:
                 torch.cuda.synchronize()
                 if self._is_src and bucket:
                     self._flush(bucket)
+            completed = True
         finally:
             # ⚠ Device sync before ending the session: the HCCL send is async, and a train or
             # backup that races it corrupts the weights vllm receives.
             if self._is_src:
                 torch.cuda.synchronize()
-                ray.get([e.finish_weight_update.remote() for e in self.rollout_engines])
+                ray.get([e.finish_weight_update.remote(weight_version=str(self.weight_version) if completed else None)
+                         for e in self.rollout_engines])
             dist.barrier(group=get_gloo_group())
 
         if self._is_src:

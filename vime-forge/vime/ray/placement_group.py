@@ -1,12 +1,14 @@
 import copy
 import logging
 import socket
+from dataclasses import dataclass
 
 import ray
 from ray.util.placement_group import placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from vime.utils import accelerator
+from vime.utils.cleanup import Cleanup
 
 from .actor_group import RayTrainGroup
 from .utils import add_default_ray_env_vars
@@ -142,6 +144,20 @@ def _get_placement_group_layout(args) -> tuple[int, int]:
 def create_placement_groups(args):
     """Create placement groups for actor, critic, and rollout engines."""
 
+    if not args.colocate and not args.rollout_external and not args.debug_train_only and not args.debug_rollout_only:
+        # Separate allocations let a restarted trainer resize without moving
+        # the serving engines that still hold rollout state.
+        actor_pg = _create_placement_group(args.actor_num_nodes * args.actor_num_gpus_per_node)
+        try:
+            rollout_pg = _create_placement_group(args.rollout_num_gpus)
+        except BaseException:
+            from ray.util.placement_group import remove_placement_group
+
+            if actor_pg[0] is not None:
+                Cleanup().run("remove partial training placement", remove_placement_group, actor_pg[0])
+            raise
+        return {"actor": actor_pg, "critic": actor_pg if args.use_critic else None, "rollout": rollout_pg}
+
     num_gpus, rollout_offset = _get_placement_group_layout(args)
 
     logger.info(f"Creating placement group with {num_gpus} GPUs...")
@@ -245,103 +261,166 @@ def create_training_models(args, pgs, rollout_manager, actor_cls=None):
     if args.start_rollout_id is None:
         args.start_rollout_id = start_rollout_ids[0]
 
-    if rollout_manager is not None:
-        restore_rollout_dataset(args, rollout_manager)
+    ray.get(rollout_manager.prepare_training.remote())
+    ray.get(rollout_manager.load.remote(args.start_rollout_id - 1))
 
     return actor_model, critic_model
 
 
-def attach_rollout_manager(args, actor_model, critic_model, rollout_manager) -> None:
-    """Attach the ready rollout manager after concurrent actor initialization."""
-    actor_model.set_rollout_manager(rollout_manager)
-    if critic_model is not None:
-        critic_model.set_rollout_manager(rollout_manager)
-    restore_rollout_dataset(args, rollout_manager)
+@dataclass
+class RolloutStartup:
+    """One driver's attempt, including resources acquired before startup ends."""
+
+    args: object
+    restore_plan: object = None
+    manager: object = None
+    serving: object = None
+    placements: dict | None = None
+    num_rollout_per_epoch: int | None = None
+
+    def close(self, *, failed):
+        timeout = getattr(self.args, "rollout_cleanup_timeout", 60)
+        with Cleanup(timeout) as cleanup:
+            if failed and self.serving is not None:
+                # A live but wedged manager must not prevent the independent
+                # serving owner from releasing this driver's training actors.
+                if self.manager is not None:
+                    try:
+                        ray.get(self.manager.detach_training.remote(), timeout=cleanup.remaining / 2)
+                    except Exception:
+                        logger.exception("Manager could not pause for restart; replacing it on the next attempt")
+                        cleanup.run("terminate unresponsive manager", ray.kill, self.manager, no_restart=True)
+                reusable = cleanup.run(
+                    "detach training from serving",
+                    lambda: ray.get(
+                        self.serving.detach_training.remote(ray.get_runtime_context().get_job_id(), cleanup.remaining),
+                        timeout=cleanup.remaining,
+                    ),
+                )
+                if reusable is False:
+                    # Failed engine initialization cannot be retained for restart.
+                    if self.manager is not None:
+                        cleanup.run(
+                            "dispose failed startup manager",
+                            lambda: ray.get(self.manager.dispose.remote(cleanup.remaining), timeout=cleanup.remaining),
+                        )
+                        cleanup.run("terminate failed startup manager", ray.kill, self.manager, no_restart=True)
+                    cleanup.run("terminate failed serving startup", ray.kill, self.serving, no_restart=True)
+                return
+
+            # Successful completion disposes both owners independently. A
+            # broken custom source/manager cannot skip engine or PG cleanup.
+            for name, actor, fraction in (("manager", self.manager, 0.5), ("serving", self.serving, 1)):
+                if actor is not None:
+                    timeout = cleanup.remaining * fraction
+                    cleanup.run(
+                        f"dispose {name}",
+                        lambda actor=actor, timeout=timeout: ray.get(actor.dispose.remote(timeout), timeout=timeout),
+                    )
+                    cleanup.run(f"terminate {name}", ray.kill, actor, no_restart=True)
+            if self.serving is None and self.placements:
+                from ray.util.placement_group import remove_placement_group
+
+                # External engines are not ours, but driver-created placements are.
+                for group in {value[0] for value in self.placements.values() if value and value[0]}:
+                    cleanup.run("remove training placement", remove_placement_group, group)
 
 
-def restore_rollout_dataset(args, rollout_manager) -> None:
-    """Resume the global dataset cursor after training determines the start ID."""
-    if args.rollout_global_dataset:
-        ray.get(rollout_manager.load.remote(args.start_rollout_id - 1))
+def create_rollout_manager(args, *, restore_plan=None):
+    # Keep the caller's requested configuration intact. Runtime discovery and
+    # checkpoint selection produce an attempt-local Namespace for old hooks.
+    startup = RolloutStartup(copy.deepcopy(args), restore_plan)
+    try:
+        _attach_rollout_manager(startup)
+    except BaseException:
+        # Startup can fail after serving attaches but before the caller receives
+        # this object. Roll back that partial attempt at the acquisition boundary.
+        try:
+            startup.close(failed=True)
+        except Exception:
+            logger.exception("Failed to detach partially started training")
+        raise
+    return startup
 
 
-def initialize_rollout_and_training(args, pgs):
-    """Initialize rollout and training sides, overlapping startup when safe.
-
-    Inferring ``num_rollout`` from the rollout manager requires a blocking Ray
-    call, so that case cannot overlap training initialization. In parallel mode,
-    rollout failures may surface only after the blocking training init finishes;
-    this helper does not provide fail-fast monitoring or cross-side cleanup.
-    """
-    if getattr(args, "colocate", False):
-        serial_reason = "colocate"
-    elif getattr(args, "rollout_external", False):
-        serial_reason = "rollout_external"
-    elif getattr(args, "debug_train_only", False):
-        serial_reason = "debug_train_only"
-    elif getattr(args, "debug_rollout_only", False):
-        serial_reason = "debug_rollout_only"
-    elif args.num_rollout is None:
-        serial_reason = "num_rollout is unset; inferring it waits for rollout initialization"
-    else:
-        serial_reason = None
-    parallel_startup = serial_reason is None
-    logger.info(
-        "Starting rollout and training initialization in %s mode%s.",
-        "parallel" if parallel_startup else "serial",
-        "" if parallel_startup else f" ({serial_reason})",
-    )
-    rollout_manager, num_rollout_per_epoch = create_rollout_manager(
-        args,
-        pgs["rollout"],
-    )
-
-    if parallel_startup:
-        actor_model, critic_model = create_training_models(
-            args,
-            pgs,
-            None,
-        )
-        router_addr = ray.get(rollout_manager.get_metrics_router_addr.remote())
-        prepare_rollout_manager(args, rollout_manager)
-        attach_rollout_manager(args, actor_model, critic_model, rollout_manager)
-    else:
-        prepare_rollout_manager(args, rollout_manager)
-        router_addr = ray.get(rollout_manager.get_metrics_router_addr.remote())
-        actor_model, critic_model = create_training_models(args, pgs, rollout_manager)
-
-    return rollout_manager, num_rollout_per_epoch, actor_model, critic_model, router_addr
-
-
-def create_rollout_manager(args, pg):
+def _attach_rollout_manager(startup):
     from .rollout import RolloutManager
+    from .serving import ServingCluster
+    from .training_recovery import RECOVERY_NAMESPACE, training_session_name
 
     device_name = accelerator.resource_name()
-    rollout_manager_options = {
+    options = {
         "num_cpus": 1,
         "num_gpus": 0,
         "resources": {device_name: 0},
         "runtime_env": {"env_vars": add_default_ray_env_vars()},
     }
-    if getattr(args, "rollout_data_transport", "object-store") == "nixl":
-        rollout_manager_options["enable_tensor_transport"] = True
-    rollout_manager = RolloutManager.options(**rollout_manager_options).remote(args, pg)
-
-    # calculate num_rollout from num_epoch
+    args, restore_plan = startup.args, startup.restore_plan
+    if args.colocate:
+        serial_reason = "colocate"
+    elif args.rollout_external:
+        serial_reason = "rollout_external"
+    elif args.debug_train_only:
+        serial_reason = "debug_train_only"
+    elif args.debug_rollout_only:
+        serial_reason = "debug_rollout_only"
+    elif args.num_rollout is None:
+        serial_reason = "num_rollout is unset; inferring it waits for rollout initialization"
+    else:
+        serial_reason = None
+    logger.info(
+        "Starting rollout and training initialization in %s mode%s.",
+        "parallel" if serial_reason is None else "serial",
+        "" if serial_reason is None else f" ({serial_reason})",
+    )
+    serving = None
+    deployment = None
+    if args.rollout_external:
+        # External serving retains its existing startup and ownership contract.
+        placements = startup.placements = create_placement_groups(args)
+    else:
+        # Ray resolves these stable names in one namespace. Reuse the detached
+        # owner first, then recreate/attach the manager against its deployment;
+        # manager death never requires discovering individual router processes.
+        name = training_session_name(args)
+        serving = startup.serving = ServingCluster.options(
+            **options,
+            name=name + ":serving",
+            namespace=RECOVERY_NAMESPACE,
+            lifetime="detached",
+            get_if_exists=True,
+        ).remote(args, restore_plan)
+        # get_if_exists may return an old actor without running its constructor.
+        # Attachment checks ownership and applies the new training configuration.
+        deployment = ray.get(serving.attach_training.remote(args, ray.get_runtime_context().get_job_id()))
+        placements, restore_plan = deployment.placements, deployment.restore_plan
+        startup.placements = placements
+        for key, value in deployment.routers.items():
+            setattr(args, key, value)
+        options.update(name=name, namespace=RECOVERY_NAMESPACE, lifetime="detached", get_if_exists=True)
+    if args.rollout_data_transport == "nixl":
+        options["enable_tensor_transport"] = True
+    manager = startup.manager = RolloutManager.options(**options).remote(
+        args,
+        placements["rollout"],
+        restore_plan=restore_plan,
+        serving=serving,
+        deployment=deployment,
+    )
+    reused = False
+    if serving is not None:
+        # Serving attachment fences the previous driver and resets its NCCL
+        # connections. Manager attachment restores the data/checkpoint boundary.
+        resume = ray.get(manager.attach_training.remote(args, deployment))
+        restore_plan, reused = resume.restore_plan, resume.reused
+        args = startup.args = resume.apply(args)
+        logger.info("%s serving session %s", "Reusing" if reused else "Created", name)
     num_rollout_per_epoch = None
     if args.num_rollout is None:
-        num_rollout_per_epoch = ray.get(rollout_manager.get_num_rollout_per_epoch.remote())
+        num_rollout_per_epoch = ray.get(manager.get_num_rollout_per_epoch.remote())
         args.num_rollout = num_rollout_per_epoch * args.num_epoch
         assert args.num_rollout > 0
-
-    return rollout_manager, num_rollout_per_epoch
-
-
-def prepare_rollout_manager(args, rollout_manager) -> None:
-    """Run rollout setup that must happen after the manager is initialized."""
-    if args.check_weight_update_equal:
-        ray.get(rollout_manager.check_weights.remote(action="snapshot"))
-        ray.get(rollout_manager.check_weights.remote(action="reset_tensors"))
-
-    if args.offload_rollout:
-        ray.get(rollout_manager.offload.remote())
+    if serial_reason is not None:
+        ray.get(manager.prepare_training.remote())
+    startup.num_rollout_per_epoch = num_rollout_per_epoch
+    startup.restore_plan = restore_plan

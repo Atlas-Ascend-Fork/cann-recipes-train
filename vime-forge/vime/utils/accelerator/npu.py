@@ -21,7 +21,7 @@ class NPUAccelerator(TorchAccelerator):
         module = self._module()
         checker = getattr(module, "is_available", None)
         try:
-            return bool(module is not None and checker is not None and checker())
+            return bool(module is not None and checker is not None and checker() and module.device_count() > 0)
         except (ImportError, RuntimeError):
             return False
 

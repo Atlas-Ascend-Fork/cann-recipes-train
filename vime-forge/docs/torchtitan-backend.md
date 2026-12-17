@@ -136,7 +136,7 @@ actor 对 torchtitan 的访问全部经由 engine。actor 需要的并行信息�
 `init` 在基类建立进程组（2.2 节）之后，依次构造训练 actor 的三个组成对象，并返回起始轮次：
 
 1. **训练引擎**：`TitanEngine.initialize` 构造 torchtitan 组件并加载权重（第 4 章），返回加载到的 rollout id，加 1 即为 `start_rollout_id`。开启 `offload_train` 时，这一步在 torch_memory_saver 的 `training` 区域内执行，权重、梯度与优化器状态都分配在区域内，之后 `sleep` 可整体释放（3.4 节）。
-2. **模型标签**：以引擎的 `model_parts` 构造 `TitanWeightsBackuper`，之后一次完成 ref 模型加载（按需）和 old_actor 的权重复制（按需，复制 actor 权重）。
+2. **模型标签**：以引擎的 `model_parts` 构造 `TitanWeightsBackuper`，开启参考策略时保存 actor 快照，再加载并保存 ref 权重。
 3. **权重传输**：共卡部署选用 `UpdateWeightFromTensor`，分离部署选用 `UpdateWeightFromDistributed`，二者都通过公共权重转换迭代器获取 HF 格式的完整权重（第 5 章）。
 
 ### 3.2 训练步
@@ -155,7 +155,7 @@ def train(rollout_id, data_ref):
         _switch_model("ref")
         data |= forward_only(it, prefix="ref_")      #    得到 ref_log_probs
     if need_old_log_prob_forward():                  # ⑤ old 前向（无梯度，遍历全部 micro-batch）
-        _switch_model("old_actor" if keep_old_actor else "actor")
+        _switch_model("actor")
         data |= forward_only(it)
     _switch_model("actor")
 
@@ -179,7 +179,7 @@ def train(rollout_id, data_ref):
 
 **③ 路由重放填充**。开启 `--use-rollout-routing-replay` 时，把 rollout 阶段记录的专家路由按 micro-batch 顺序写入各 MoE 层的回放缓冲，使训练前向与重计算沿用 rollout 的专家选择。
 
-**④⑤ log_prob 前向**。无梯度前向按样本原顺序收集 log_prob，ref 前向的结果带 `ref_` 前缀。`_switch_model` 仅在目标标签与当前加载的不同时从 CPU 快照加载权重（3.3 节）。old 前向在两种情况下省略：开启 `use_rollout_logprobs` 且未开启 `get_mismatch_metrics` 时，以 rollout 记录的 log_prob 作为 old；只有一个 mini-batch，且未开启 KL、`get_mismatch_metrics`、`keep_old_actor`、critic、OPD、路由重放与 GSPO 时，训练前向开始时的权重即 old 策略，直接复用训练前向的 log_prob（detach 后），重要性比率恒为 1。判定封装为 `need_old_log_prob_forward()`。
+**④⑤ log_prob 前向**。无梯度前向按样本原顺序收集 log_prob，ref 前向的结果带 `ref_` 前缀。`_switch_model` 仅在目标标签与当前加载的不同时从 CPU 快照加载权重（3.3 节）。old 前向在两种情况下省略：开启 `use_rollout_logprobs` 且未开启 `get_mismatch_metrics` 时，以 rollout 记录的 log_prob 作为 old；只有一个 mini-batch，且未开启 KL、`get_mismatch_metrics`、critic、OPD、路由重放与 GSPO 时，训练前向开始时的权重即 old 策略，直接复用训练前向的 log_prob（detach 后），重要性比率恒为 1。判定封装为 `need_old_log_prob_forward()`。
 
 **⑥～⑨**。开启 `normalize_advantages` 时优势在 DP 组内归一化；指标在 DP 组内 all-reduce 后由 rank 0 记录。
 
@@ -189,14 +189,10 @@ def train(rollout_id, data_ref):
 
 | 标签 | 含义 | 存在条件 | 写入时机 |
 |---|---|---|---|
-| `actor` | 当前训练中的策略 | 其他任一标签存在 | 初始化；每轮训练结束 |
+| `actor` | 当前训练中的策略 | 开启参考策略时保留 CPU 快照 | 初始化及每轮训练结束 |
 | `ref` | KL 的参考策略 | `with_ref`，即 `kl_coef != 0` 或 `use_kl_loss` | 初始化时加载 `--ref-load`；之后每 `ref_update_interval` 步用当前 actor 覆盖 |
-| `old_actor` | PPO 重要性比率的分母策略 | `keep_old_actor` | 初始化时等于 actor；每次 `update_weights` 后轮换 |
-| `rollout_actor` | rollout 正在使用的策略 | `keep_old_actor` 且 `update_weights_interval == 1` | 同上 |
 
-`update_weights_interval` 为 1 时，`update_weights` 之后先 `rollout_actor → old_actor`、再 `actor → rollout_actor`，使 old 策略始终是生成当前训练数据的那一版权重；`update_weights_interval` 大于 1 时令 `old_actor ← actor`。图 4 中实线 ①～④ 为上述写入，虚线 ⑤ 为 log_prob 前向期间的加载。
-
-![图 4 模型标签](./image/torchtitan-backend/fig4-model-tag-flow.svg)
+采样策略的 log prob 可以直接使用 rollout 已记录的值。需要重算时，训练侧使用当前训练步更新前的 actor 权重。
 
 1. 进入优化器更新、权重推送与 ckpt 保存时，需切换到 `actor` 权重。
 2. 权重切换由 `TitanWeightsBackuper` 实现，只处理本 rank 权重的本地分片。
@@ -426,7 +422,7 @@ TP 大于 1 时，log_prob 与熵在各 TP rank 的词表分片上计算后归�
 - `--save`、`--save-interval`、`--checkpoint.keep_latest_k`：ckpt 目录、保存周期与保留份数（下限 2）。见 4.5 节。
 - `--load`、`--load-step`、`--load-mode {full,weights}`：指定读取其他目录、其他步号，或只读权重。见 4.5 节。
 - `--save-hf`：额外导出 HF 格式的路径模板。见 4.5 节。
-- `--ref-load`、`--keep-old-actor`、`--update-weights-interval`：决定模型标签的集合与轮换方式。见 3.3 节。
+- `--ref-load`：指定参考策略的权重来源。见 3.3 节。
 - `--use-rollout-routing-replay`：MoE 路由重放。见 3.2 节。
 - `--debug.seed`、`--debug.deterministic`：训练侧确定性。启动脚本现在**始终**开启确定性（`--rl-batch-invariant`、`--vllm-enable-deterministic-inference` 以及 `HCCL_DETERMINISTIC=strict` / `LCCL_DETERMINISTIC=1`），旧的 `DET` 开关已移除。
 - `VIME_TORCHTITAN_WEIGHT_SYNC_LEADER_RELAY=1`（环境变量）：分离部署时，训练 rank 0 与每个引擎分别建立一个 2 成员的通信域，只发给引擎的首个 rank，再由引擎内部转发。

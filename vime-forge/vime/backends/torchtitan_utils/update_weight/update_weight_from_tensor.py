@@ -23,7 +23,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Sequence
+from functools import partial
+from typing import TYPE_CHECKING
 
 import ray
 import torch
@@ -31,8 +34,49 @@ import torch.distributed as dist
 
 from vime.utils import accelerator
 from vime.utils.distributed_utils import get_gloo_group
+from vime.utils.weight_sync import should_flush_cache
+
+if TYPE_CHECKING:
+    from vllm_ascend.distributed.weight_transfer.vmm_ipc import VmmWeightExporter
 
 logger = logging.getLogger(__name__)
+
+
+_LAYER_PREFIX = re.compile(r"^(?:.*\.)?(?:layers|mtp)\.\d+(?=\.|$)")
+
+
+def _weight_layer(name):
+    match = _LAYER_PREFIX.match(name)
+    return match.group() if match else name.rsplit(".", 1)[0]
+
+
+def _iter_weight_buckets(weights, limit, *, by_layer):
+    """Split packed buckets at layer boundaries and preserve legacy IPC chunking."""
+    bucket = []
+    bucket_bytes = 0
+    layer = None
+    for name, weight in weights:
+        weight_bytes = weight.nbytes
+        if by_layer:
+            next_layer = _weight_layer(name)
+            if bucket and (layer != next_layer or bucket_bytes + weight_bytes > limit):
+                yield bucket
+                bucket, bucket_bytes = [], 0
+            layer = next_layer
+        if not weight.is_contiguous():
+            from .weight_quantization import view_as_uint8
+
+            # NPU copy kernels do not support every packed MX dtype.
+            weight = view_as_uint8(weight).contiguous().view(weight.dtype)
+        bucket.append((name, weight))
+        bucket_bytes += weight_bytes
+        # An oversized tensor is its own bucket in packed mode. Legacy IPC
+        # sends after reaching the budget and can exceed it by one tensor.
+        if bucket_bytes >= limit:
+            yield bucket
+            bucket, bucket_bytes = [], 0
+    if bucket:
+        yield bucket
 
 
 class UpdateWeightFromTensor:
@@ -48,13 +92,13 @@ class UpdateWeightFromTensor:
         if not accelerator.device_type() == "npu":
             raise RuntimeError("TorchTitan colocated weight sync is currently supported on NPU only.")
         self.args = args
+        self._packed = args.offload_train
         self._weights_iter_factory = weights_iter_factory
-        self.weight_version = 0
+        self.weight_version = getattr(args, "update_weight_start_version", 0)
         self.rollout_engines = []
         self._ipc_gather_group = None
         self._ipc_gather_src = None
         self._ipc_engine = None
-        self._ipc_initialized = False
         os.environ.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
     def connect_rollout_engines(
@@ -66,9 +110,9 @@ class UpdateWeightFromTensor:
         engine_parallel_configs=None,
     ) -> None:
         del rollout_engine_lock, engine_parallel_configs
-        self.rollout_engines = list(rollout_engines)
+        rollout_engines = list(rollout_engines)
         if engine_gpu_counts is None:
-            engine_gpu_counts = [self.args.rollout_num_gpus_per_engine] * len(self.rollout_engines)
+            engine_gpu_counts = [self.args.rollout_num_gpus_per_engine] * len(rollout_engines)
         if engine_gpu_offsets is None:
             engine_gpu_offsets = []
             offset = 0
@@ -98,7 +142,7 @@ class UpdateWeightFromTensor:
 
         self._ipc_engine = None
         for engine, start, count in zip(
-            self.rollout_engines, engine_gpu_offsets, engine_gpu_counts, strict=True
+            rollout_engines, engine_gpu_offsets, engine_gpu_counts, strict=True
         ):
             if start <= rank < start + count:
                 self._ipc_engine = engine
@@ -106,9 +150,14 @@ class UpdateWeightFromTensor:
         if self._ipc_engine is None:
             raise RuntimeError(f"Training rank {rank} is not assigned to a colocated rollout engine.")
 
-        if rank == 0 and self.rollout_engines and not self._ipc_initialized:
-            ray.get([engine.init_weight_transfer_engine.remote({"init_info": {}}) for engine in self.rollout_engines])
-            self._ipc_initialized = True
+        if rank == 0:
+            init_info = {"packed": True} if self._packed else {}
+            ray.get([
+                engine.init_weight_transfer_engine.remote({"init_info": init_info})
+                for engine in rollout_engines
+                if engine not in self.rollout_engines
+            ])
+        self.rollout_engines = rollout_engines
 
     @torch.no_grad()
     def update_weights(self) -> None:
@@ -120,8 +169,17 @@ class UpdateWeightFromTensor:
         if rank == 0 and not self.args.offload_rollout:
             # sleep() already paused and cleared the offloaded engines. A DP
             # pause here would execute dummy forwards before KV restoration.
-            ray.get([engine.pause_generation.remote() for engine in self.rollout_engines])
-            ray.get([engine.flush_cache.remote() for engine in self.rollout_engines])
+            flush_cache = should_flush_cache(
+                self.args.flush_cache_interval,
+                self.weight_version,
+                getattr(self.args, "update_weight_start_version", 0),
+            )
+            mode = "abort" if flush_cache else "in_place"
+            ray.get([engine.pause_generation.remote(mode=mode) for engine in self.rollout_engines])
+            if flush_cache:
+                ray.get([engine.flush_cache.remote() for engine in self.rollout_engines])
+            else:
+                ray.get([engine.invalidate_unsalted_prefix_cache.remote() for engine in self.rollout_engines])
         dist.barrier(group=get_gloo_group())
 
         if rank == self._ipc_gather_src:
@@ -130,28 +188,34 @@ class UpdateWeightFromTensor:
             ray.get(self._ipc_engine.start_weight_update.remote())
         dist.barrier(group=get_gloo_group())
 
-        bucket: list[tuple[str, torch.Tensor]] = []
-        bucket_bytes = 0
-        limit = int(getattr(self.args, "update_weight_buffer_size", 512 * 1024 * 1024))
-        # Buckets are transport chunks and can split a layer. Keep one reload
-        # session until all weights arrive: an intermediate finish/start can
-        # materialize incomplete layers and overwrite already updated weights.
-        for name, tensor in self._weights_iter_factory():
-            tensor_bytes = tensor.numel() * tensor.element_size()
-            bucket.append((name, tensor.contiguous()))
-            bucket_bytes += tensor_bytes
-            if bucket_bytes >= limit:
-                self._send_bucket(bucket)
-                bucket, bucket_bytes = [], 0
+        send_bucket = self._send_bucket
+        vmm_exporter = None
+        if self._packed or getattr(self.args, "offload_train", False):
+            from vllm_ascend.distributed.weight_transfer.vmm_ipc import VmmWeightExporter
 
-        if bucket:
-            self._send_bucket(bucket)
-        dist.barrier(group=get_gloo_group())
-        torch.npu.synchronize()
+            # Packed buffers need VMM even while the training model is asleep:
+            # exporting an ordinary buffer requires a torch_npu IPC event.
+            # Unpacked reload retains its exported storage through FINISH.
+            vmm_exporter = VmmWeightExporter()
+            send_bucket = partial(send_bucket, vmm_exporter=vmm_exporter)
 
-        if rank == self._ipc_gather_src:
-            ray.get(self._ipc_engine.finish_weight_update.remote(weight_version=str(self.weight_version)))
-        dist.barrier(group=get_gloo_group())
+        try:
+            limit = int(getattr(self.args, "update_weight_buffer_size", 512 * 1024 * 1024))
+            # Buckets are transport chunks. Keep the reload session open until
+            # all layers have arrived so FINISH never sees an incomplete layer.
+            for bucket in _iter_weight_buckets(self._weights_iter_factory(), limit, by_layer=self._packed):
+                send_bucket(bucket)
+            dist.barrier(group=get_gloo_group())
+            torch.npu.synchronize()
+
+            if rank == self._ipc_gather_src:
+                ray.get(self._ipc_engine.finish_weight_update.remote(weight_version=str(self.weight_version)))
+                if vmm_exporter is not None and not self._packed:
+                    logger.info("Weight sync exported %d mapped NPU allocations", vmm_exporter.allocation_count)
+            dist.barrier(group=get_gloo_group())
+        finally:
+            if vmm_exporter is not None:
+                vmm_exporter.close()
 
         # Split wake restores weights before this update and KV cache afterwards.
         # Keep scheduling paused until rollout_manager.onload_kv() completes.
@@ -163,17 +227,13 @@ class UpdateWeightFromTensor:
         """IPC transfer does not currently emit weight-consistency manifests."""
         del rollout_id
 
-    def _send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
-        """Send one bucket of tensors via vLLM's trainer-side NPU IPC engine.
+    def _send_bucket(
+        self, bucket: list[tuple[str, torch.Tensor]], *, vmm_exporter: VmmWeightExporter | None = None
+    ) -> None:
+        """Send one bucket using the slot-local trainer ranks.
 
-        ``NPUIPCWeightTransferEngine.trainer_send_weights`` and
-        ``NPUIPCTrainerSendWeightsArgs`` were removed in vLLM 0.30 in favour of
-        ``NPUIPCTrainerWeightTransferEngine``. VIME still owns the start/finish
-        handshake and the bucketing that bounds memory, so here we only build a
-        throwaway engine for this bucket and drive its non-packed send directly.
-        IPC handles are all-gathered within this slot's group
-        (``_ipc_gather_group``); packed mode is intentionally not used because it
-        caps each tensor at the buffer size.
+        Vime owns the reload session. Packed mode exports one buffer for this
+        bucket and waits for the receiver to synchronize its owned copies.
         """
         from vllm.distributed.weight_transfer.base import WeightSource
         from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
@@ -184,7 +244,8 @@ class UpdateWeightFromTensor:
             raise RuntimeError("NPU IPC colocate requires a vLLM engine HTTP URL")
 
         process_group = self._ipc_gather_group
-        is_sender = dist.get_rank() == self._ipc_gather_src
+        gather_src = self._ipc_gather_src
+        is_sender = dist.get_rank() == gather_src
 
         class _BucketSource(WeightSource):
             def __iter__(self):
@@ -207,6 +268,7 @@ class UpdateWeightFromTensor:
             def __init__(self, *, process_group=None, **kwargs):
                 super().__init__(**kwargs)
                 self._process_group = process_group
+                self._packed_send_error = None
 
             @staticmethod
             def _merge_gathered_handles(handles, gathered):
@@ -231,37 +293,62 @@ class UpdateWeightFromTensor:
                     return handles
                 world_size = torch.distributed.get_world_size(group=pg)
                 gathered = [None] * world_size
-                torch.distributed.all_gather_object(gathered, handles, group=pg)
+                if self.packed:
+                    metadata = tuple((name, weight.shape, weight.dtype) for name, weight in bucket)
+                    torch.distributed.all_gather_object(gathered, (metadata, handles), group=pg)
+                    if any(other != metadata for other, _ in gathered):
+                        raise RuntimeError("Packed TorchTitan IPC ranks disagree on bucket metadata.")
+                    gathered = [rank_handles for _, rank_handles in gathered]
+                else:
+                    torch.distributed.all_gather_object(gathered, handles, group=pg)
                 torch.distributed.barrier(group=pg)
                 torch.npu.synchronize()
                 if self.is_sender:
                     return self._merge_gathered_handles(handles, gathered)
                 return [{} for _ in handles]
 
+            def _do_send(self, **kwargs):
+                if not self.packed:
+                    return super()._do_send(**kwargs)
+                try:
+                    super()._do_send(**kwargs)
+                except Exception as error:
+                    # Peers are waiting for this bucket's status and cannot
+                    # continue if the engine rejected the transfer.
+                    self._packed_send_error = str(error) or type(error).__name__
+                return None
+
             def _post_send_sync(self) -> None:
                 pg = self._process_group
-                if torch.distributed.is_initialized() and torch.distributed.get_world_size(group=pg) > 1:
-                    torch.distributed.barrier(group=pg)
+                multi_rank = dist.is_initialized() and dist.get_world_size(group=pg) > 1
+                if self.packed:
+                    status = [self._packed_send_error]
+                    if multi_rank:
+                        dist.broadcast_object_list(status, src=gather_src, group=pg)
+                    if status[0] is not None:
+                        raise RuntimeError(f"Packed TorchTitan IPC update failed: {status[0]}")
+                elif multi_rank:
+                    dist.barrier(group=pg)
                 torch.npu.synchronize()
 
         engine = _SlotScopedNPUIPCTrainerEngine(
             client=HTTPVLLMWeightSyncClient(url),
             source=_BucketSource(),
             is_sender=is_sender,
-            packed=False,
+            packed=self._packed,
+            packed_buffer_size_bytes=sum(weight.nbytes for _, weight in bucket),
+            vmm_exporter=vmm_exporter,
             process_group=process_group,
         )
         logger.debug("Sending %d TorchTitan tensors to colocated vLLM engine", len(bucket))
         weight_refs = None
         try:
             weight_refs = engine.send(engine.source)
-            engine.post_send_sync()
+            if not self._packed:
+                engine.post_send_sync()
         finally:
             # IPC rebuild handles do not own the sender storage. Keep the
-            # contiguous tensors alive through the slot barrier, then break
-            # every source/closure reference before the next bucket/update.
+            # contiguous tensors alive through the slot barrier, then release
+            # the bucket before the iterator materializes the next one.
             del weight_refs
-            engine.source = None
-            engine.client = None
             bucket.clear()
-            del engine

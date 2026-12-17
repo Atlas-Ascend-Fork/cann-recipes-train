@@ -42,29 +42,16 @@ if [[ "${RUN_CONFIGURED:-0}" != 1 ]]; then
     MODE=${MODE:-async}
     configure_run "$@"
 fi
-if [[ "$MODEL" == qwen35-9b ]]; then
-    export MODEL_PATH="${MODEL_PATH:-${VIME_MODEL_ROOT}/Qwen3.5-9B}"
 
-    # TP=2/DP=2 shards the full-vocab logits over two ranks on four training
-    # devices. TP=1/DP=4 keeps the logits unsharded (~20GB per card at the 32768
-    # packing budget) and is not validated at 9B; if training OOMs, prefer the
-    # 16-die layout over lowering the packing budget.
-    TRAIN_TP=${TRAIN_TP:-2}
-    TRAIN_DP=${TRAIN_DP:-2}
+if [[ "$MODEL" == qwen35-9b ]]; then
+    MODEL_PATH="${MODEL_PATH:-${VIME_MODEL_ROOT}/Qwen3.5-9B}"
     QWEN35_TITAN_BASE=${QWEN35_TITAN_BASE:-vime_qwen35_9b}
-    # Each TP=1 engine resident-holds the full ~18GB bf16 weights, so the 9B rollout
-    # memory fraction stays at 0.7; Qwen3.5 gated-delta layers keep KV cache cheap,
-    # which keeps TP=1 viable. On engine OOM switch to VLLM_RANKS_PER_ENGINE=2, or
-    # go to the 16-die layout: TRAIN_DP=4 ROLLOUT_GPUS=8.
-    VLLM_RANKS_PER_ENGINE=${VLLM_RANKS_PER_ENGINE:-1}
-    ROLLOUT_MEMORY_FRACTION=${ROLLOUT_MEMORY_FRACTION:-0.7}
-    # The 16x16 defaults keep the TMax parity group size (16 attempts per prompt) on a
-    # 256-trajectory global batch; single-turn runs override them after --.
     ROLLOUT_BATCH=${ROLLOUT_BATCH:-16}
     N_SAMPLES=${N_SAMPLES:-16}
     # Recipe value; the clip stays inert while the KL-Cov guard owns the ratio.
     EPS_CLIP_HIGH=${EPS_CLIP_HIGH:-0.32}
 fi
+
 ENABLE_OPD=${ENABLE_OPD:-0}
 TEACHER_MODEL=${TEACHER_MODEL:-}
 export MODEL_PATH="${MODEL_PATH:-${VIME_MODEL_ROOT}/Qwen3.5-4B}"
@@ -142,9 +129,8 @@ ROLLOUT_ARGS=(
     --input-key prompt
     --label-key label
     --rollout-shuffle
-    --num-rollout "${NUM_ROLLOUT:-2}"
+    --num-rollout "${NUM_ROLLOUT:-200}"
     --rollout-batch-size "${ROLLOUT_BATCH:-16}"
-    --update-weights-interval 1
     --n-samples-per-prompt "${N_SAMPLES:-8}"
     --num-steps-per-rollout 1
     --rollout-max-response-len "$MAX_RESPONSE_LEN"
@@ -171,19 +157,20 @@ fi
 
 VLLM_ARGS=(
     --rollout-num-gpus-per-engine "$VLLM_RANKS_PER_ENGINE"
-    --vllm-server-concurrency "${SERVER_CONCURRENCY:-8}"
-    --vllm-gpu-memory-utilization "${ROLLOUT_MEMORY_FRACTION:-0.85}"
+    --vllm-server-concurrency "${SERVER_CONCURRENCY:-256}"  # max number of samples per engine send from vime
+    --vllm-max-num-seqs "${MAX_NUM_SEQS_PER_DP:-256}"  # max number of seqs per dp rank that vllm schedules
+    --vllm-gpu-memory-utilization "${ROLLOUT_MEMORY_FRACTION:-0.7}"
     --vllm-max-model-len "$SEQ_LEN"
-    --no-vllm-weight-sync-packed
     --vllm-compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-    --no-vllm-async-scheduling
+    # --no-vllm-async-scheduling
+    --vllm-data-parallel-size ${VLLM_RANKS_PER_ENGINE}
 )
 
 PERF_ARGS=(
     --micro-batch-size 1
     --use-dynamic-batch-size
     --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-$SEQ_LEN}"
-    --log-probs-chunk-size 64
+    --log-probs-chunk-size 32
 )
 # Each contiguous CP shard must satisfy the Ascend Gated DeltaNet alignment.
 if (( TRAIN_CP > 1 )); then

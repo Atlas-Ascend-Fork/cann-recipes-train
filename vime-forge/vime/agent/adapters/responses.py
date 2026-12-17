@@ -21,17 +21,17 @@ and response/SSE framing.
 
 The Codex CLI currently sends a mixture of ordinary ``function`` tools,
 freeform ``custom`` tools and provider-native tools (for example ``namespace``
-and ``web_search``).  ``apply_patch`` is translated between Codex's freeform
-custom-tool protocol and the served model's JSON function-tool protocol.  Other
-provider-native tools are deliberately omitted rather than exposed as tools the
-model cannot actually invoke through this adapter.
+and ``web_search``).  Every ``custom`` tool, ``apply_patch`` included, is exposed
+to the served model as a JSON function tool with a single ``input`` string, the
+same contract as upstream vime; Codex's instructions are passed through
+unchanged.  Other provider-native tools are deliberately omitted rather than
+exposed as tools the model cannot actually invoke through this adapter.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import re
 import secrets
 import time
 from typing import Any
@@ -58,49 +58,6 @@ from vime.agent.turn_disposition import (
 )
 
 logger = logging.getLogger(__name__)
-
-_APPLY_PATCH_TOOL_NAME = "apply_patch"
-_JSON_APPLY_PATCH_DESCRIPTION = (
-    "Edit files using a complete patch. Supply the tool arguments as a JSON object "
-    "with a required string field `patch`. The string must contain the complete "
-    "patch text, including `*** Begin Patch` and `*** End Patch`. Do not include "
-    "Markdown fences or an additional JSON wrapper inside the patch string. "
-    "The adapter forwards the string as the input to Codex's freeform apply_patch tool."
-)
-_APPLY_PATCH_INSTRUCTION_PREFIX = (
-    "Use the `apply_patch` tool to edit files "
-    "(NEVER try `applypatch` or `apply-patch`, only `apply_patch`). "
-)
-_FREEFORM_APPLY_PATCH_INSTRUCTION = (
-    _APPLY_PATCH_INSTRUCTION_PREFIX + "This is a FREEFORM tool, so do not wrap the patch in JSON."
-)
-_JSON_APPLY_PATCH_INSTRUCTION = (
-    _APPLY_PATCH_INSTRUCTION_PREFIX
-    + "For `apply_patch`, supply the tool arguments as a JSON object with a required "
-    "string field `patch`. The string must contain the complete patch text, "
-    "including `*** Begin Patch` and `*** End Patch`, without Markdown fences "
-    "or an additional JSON wrapper inside the string. The adapter forwards the "
-    "string as Codex's freeform tool input."
-)
-_APPLY_PATCH_GUIDE_ANCHOR = (
-    "## apply_patch\n\n"
-    "Use the `apply_patch` tool to edit files. Your patch language is a "
-    "stripped‑down, file‑oriented diff format designed to be easy to parse and "
-    "safe to apply. You can think of it as a high‑level envelope:\n\n"
-)
-_APPLY_PATCH_HUNK_CLARIFICATION = (
-    "Inside the JSON `patch` string, use Codex's apply_patch format. For an update "
-    "hunk, use a bare `@@` or `@@ ` followed by an exact source-code context line. "
-    "Do not use unified-diff line-number headers such as `@@ -15,7 +15,7 @@`. "
-    "Text after `@@ ` is interpreted as source context to find, not line numbers. "
-    "Copy context from the actual file; do not invent it. Prefix unchanged lines "
-    "with a space, removed lines with `-`, and added lines with `+`.\n\n"
-    "Incorrect: `@@ -15,7 +15,7 @@ def add_parser(subparsers):`\n\n"
-    "Correct: `@@ def add_parser(subparsers):`"
-)
-_CLARIFIED_APPLY_PATCH_GUIDE_ANCHOR = _APPLY_PATCH_GUIDE_ANCHOR.replace(
-    "## apply_patch\n\n", "## apply_patch\n\n" + _APPLY_PATCH_HUNK_CLARIFICATION + "\n\n", 1
-)
 
 
 class ResponsesAdapter(BaseAdapter):
@@ -166,17 +123,12 @@ class ResponsesAdapter(BaseAdapter):
                 )
 
     def _translate(self, body: dict) -> tuple[list[dict], list[dict] | None]:
-        instructions = body.get("instructions")
-        if self.model_profile.normalize_apply_patch_description:
-            instructions = _normalize_apply_patch_instructions(instructions)
-        translated = _translate_input(body.get("input"), instructions)
+        if body.get("previous_response_id") or body.get("store") is True:
+            raise web.HTTPBadRequest(text="Send full input history with store=false; stored responses are unsupported")
+        translated = _translate_input(body.get("input"), body.get("instructions"))
         if self.model_profile.coalesce_system_messages:
             translated = _coalesce_system_messages(translated)
-        tools_schema = _responses_tools_to_chat_tools(
-            body.get("tools"),
-            normalize_apply_patch_description=self.model_profile.normalize_apply_patch_description,
-        )
-        return translated, tools_schema
+        return translated, _responses_tools_to_chat_tools(body.get("tools"))
 
     def _build_reply(self, parsed, raw_finish, translated, tools_schema, body) -> Reply:
         visible_text = _trim_terminal_special_token(parsed.text, self.tokenizer)
@@ -232,99 +184,56 @@ class ResponsesAdapter(BaseAdapter):
 # --- Translation (Responses input -> chat-template messages) ----------------
 
 
-def _normalize_apply_patch_instructions(instructions: str | None) -> str | None:
-    """Normalize known apply-patch instructions in a model-facing copy.
-
-    The name warning anchors the replacement to apply_patch, leaving other
-    freeform tools untouched. Clarify only the known patch guide, preserving
-    its original text and examples. This
-    also applies to repeated instructions on requests without tools (compaction).
-    """
-    if not isinstance(instructions, str) or not instructions:
-        return instructions
-    if _FREEFORM_APPLY_PATCH_INSTRUCTION in instructions:
-        instructions = instructions.replace(_FREEFORM_APPLY_PATCH_INSTRUCTION, _JSON_APPLY_PATCH_INSTRUCTION)
-    elif _JSON_APPLY_PATCH_INSTRUCTION not in instructions:
-        logger.warning(
-            "[responses_adapter] expected apply_patch instruction paragraph not found; "
-            "that paragraph left unchanged"
-        )
-    instructions, guide_count = re.subn(
-        r"(?m)^" + re.escape(_APPLY_PATCH_GUIDE_ANCHOR),
-        lambda _: _CLARIFIED_APPLY_PATCH_GUIDE_ANCHOR,
-        instructions,
-    )
-    if not guide_count and not re.search(r"(?m)^" + re.escape(_CLARIFIED_APPLY_PATCH_GUIDE_ANCHOR), instructions):
-        logger.warning(
-            "[responses_adapter] expected apply_patch guide not found; hunk clarification not inserted"
-        )
-    return instructions
+def _iter_response_tools(tools, namespace=None):
+    for tool in tools or ():
+        if not isinstance(tool, dict):
+            continue
+        kind = tool.get("type", "function")
+        if kind == "namespace":
+            name = tool.get("name")
+            if name:
+                prefix = f"{namespace}.{name}" if namespace else name
+                yield from _iter_response_tools(tool.get("tools"), prefix)
+        elif kind in {"function", "custom"}:
+            name = tool.get("name")
+            if name:
+                yield (f"{namespace}.{name}" if namespace else name), tool
 
 
-def _responses_tools_to_chat_tools(
-    tools: list[dict] | None,
-    *,
-    normalize_apply_patch_description: bool = False,
-) -> list[dict] | None:
+def _responses_tools_to_chat_tools(tools: list[dict] | None) -> list[dict] | None:
     """Translate Responses tools to the served model's function-tool schema.
 
-    Codex 0.153 exposes ``apply_patch`` as a grammar-constrained freeform
-    custom tool. Qwen's chat template and vLLM parser consume JSON function
-    tools, so the adapter presents an internal ``patch`` string parameter and
-    converts it back to freeform text on the Responses wire.
+    Freeform ``custom`` tools (Codex's ``apply_patch`` when the model family
+    exposes it) become JSON function tools with a single ``input`` string, the
+    same contract as upstream vime; the text is converted back on the Responses wire.
     """
     if not tools:
         return None
     normalized: list[dict[str, Any]] = []
-    for tool in tools:
-        if not isinstance(tool, dict):
-            continue
-        if tool.get("type") == "custom" and tool.get("name") == _APPLY_PATCH_TOOL_NAME:
-            normalized.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": _APPLY_PATCH_TOOL_NAME,
-                        "description": (
-                            _JSON_APPLY_PATCH_DESCRIPTION
-                            if normalize_apply_patch_description
-                            else (
-                                f"{tool.get('description', '')}\n"
-                                "Return the complete patch, including *** Begin Patch and "
-                                "*** End Patch markers, in the patch field."
-                            ).strip()
-                        ),
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "patch": {
-                                    "type": "string",
-                                    "description": "Complete apply_patch freeform payload.",
-                                }
-                            },
-                            "required": ["patch"],
-                            "additionalProperties": False,
-                        },
+    for name, tool in _iter_response_tools(tools):
+        if tool.get("type") == "custom":
+            description = tool.get("description", "") + "\nPass raw text in the input string."
+            if tool.get("format"):
+                description += "\nInput format: " + json.dumps(tool["format"], ensure_ascii=False)
+            normalized.append({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"input": {"type": "string"}},
+                        "required": ["input"],
                     },
-                }
-            )
-            continue
-        ordinary = _tools_to_chat_tools([tool])
-        if ordinary:
-            normalized.extend(ordinary)
+                },
+            })
+        else:
+            normalized.extend(_tools_to_chat_tools([{**tool, "name": name}]) or [])
     return normalized or None
 
 
 def _responses_custom_tool_names(tools: list[dict] | None) -> set[str]:
-    if not tools:
-        return set()
-    return {
-        str(tool["name"])
-        for tool in tools
-        if isinstance(tool, dict)
-        and tool.get("type") == "custom"
-        and tool.get("name") == _APPLY_PATCH_TOOL_NAME
-    }
+    return {name for name, tool in _iter_response_tools(tools) if tool.get("type") == "custom"}
 
 
 def _response_content_text(content: Any) -> str:
@@ -435,10 +344,11 @@ def _translate_input(input_value: Any, instructions: Any = None) -> list[dict]:
         if item_type in {"function_call", "custom_tool_call"}:
             assistant = assistant_message()
             name = item.get("name") or "tool"
+            if namespace := item.get("namespace"):
+                name = f"{namespace}.{name}"
             arguments = item.get("arguments")
             if item_type == "custom_tool_call":
-                argument_name = "patch" if name == _APPLY_PATCH_TOOL_NAME else "_raw_arguments"
-                arguments = {argument_name: item.get("input") or ""}
+                arguments = {"input": item.get("input") or ""}
             assistant.setdefault("tool_calls", []).append(
                 tool_call_dict(
                     name,
@@ -542,8 +452,10 @@ def _build_reply_parts(
         if not isinstance(arguments, dict):
             arguments = {"_raw_arguments": str(arguments)}
         call_id = f"call_{secrets.token_hex(12)}"
+        namespace, _, basename = name.rpartition(".")
+        wire_name = {"name": basename, "namespace": namespace} if namespace else {"name": name}
         if name in custom_tool_names:
-            patch = arguments.get("patch")
+            patch = arguments.get("input")
             if not isinstance(patch, str):
                 patch = arguments.get("_raw_arguments")
             if not isinstance(patch, str):
@@ -554,7 +466,7 @@ def _build_reply_parts(
                     "type": "custom_tool_call",
                     "status": "completed",
                     "call_id": call_id,
-                    "name": name,
+                    **wire_name,
                     "input": patch,
                 }
             )
@@ -565,7 +477,7 @@ def _build_reply_parts(
                     "type": "function_call",
                     "status": "completed",
                     "call_id": call_id,
-                    "name": name,
+                    **wire_name,
                     "arguments": json.dumps(arguments, ensure_ascii=False, sort_keys=True),
                 }
             )

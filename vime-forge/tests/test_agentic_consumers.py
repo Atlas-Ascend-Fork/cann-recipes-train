@@ -14,6 +14,7 @@
 
 """Shared launch settings reach real task and sandbox consumers without services."""
 
+from contextlib import nullcontext
 import importlib
 import json
 import os
@@ -24,6 +25,7 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from vime.agent.config import resolve_launch_config, worker_env
 from vime.agent.harbor_sandbox import HarborConfig
 from vime.agent.sandbox import E2BSandbox
 
@@ -51,6 +53,7 @@ def _task_modules(env):
         ),
         "vime.agent.adapters.common": _module(
             "vime.agent.adapters.common", flatten_content=lambda value: value,
+            close_session_on_cancel=lambda *a, **k: nullcontext(),
         ),
         "vime.agent.aiohttp_threaded": _module(
             "vime.agent.aiohttp_threaded", FilteredAccessLogger=object,
@@ -59,7 +62,9 @@ def _task_modules(env):
         "vime.agent.harness": _module(
             "vime.agent.harness", ClaudeCodeHarness=ClaudeHarness, CodexHarness=CodexHarness,
         ),
-        "vime.utils.misc": _module("vime.utils.misc", SingletonMeta=SingletonMeta),
+        "vime.utils.misc": _module(
+            "vime.utils.misc", SingletonMeta=SingletonMeta, get_current_node_ip=lambda: "127.0.0.1",
+        ),
         "vime.utils.processing_utils": _module(
             "vime.utils.processing_utils", load_tokenizer=lambda *args, **kwargs: None,
         ),
@@ -94,6 +99,28 @@ def _task_modules(env):
 
 
 class TaskConsumerTests(unittest.TestCase):
+    def test_adapter_ports_follow_callback_mode(self):
+        cases = (
+            ({}, ("18001", "18080")),
+            ({"ADAPTER_PUBLIC_HOST": "auto"}, ("0", "")),
+            ({"ADAPTER_PUBLIC_HOST": "auto", "ADAPTER_PORT": "18196"}, ("18196", "")),
+            ({"ADAPTER_PUBLIC_HOST": "192.0.2.2", "ADAPTER_PORT": "0"}, ("0", "")),
+            (
+                {
+                    "ADAPTER_PUBLIC_HOST": "gateway.example",
+                    "ADAPTER_PORT": "18196",
+                    "ADAPTER_PUBLIC_PORT": "18500",
+                },
+                ("18196", "18500"),
+            ),
+        )
+        for env, expected in cases:
+            with self.subTest(env=env):
+                for task in ("swegym", "terminalbench"):
+                    resolved = resolve_launch_config(task, "/repo", env)
+                    workers = worker_env(resolved)
+                    self.assertEqual((workers["ADAPTER_PORT"], workers["ADAPTER_PUBLIC_PORT"]), expected)
+
     def test_both_tasks_use_canonical_agent_prompt_and_budgets(self):
         env = dict(
             VIME_RL_AGENT="codex", VIME_RL_PROMPT="shared instruction",
@@ -134,6 +161,7 @@ class TaskConsumerTests(unittest.TestCase):
         for gen in (swe_gen, terminal_gen):
             self.assertEqual(gen.AGENT_NAME, "claude_code")
             self.assertEqual(gen.CONFIG.agent_time_budget_sec, 1800)
+        self.assertEqual(swe_gen.CONFIG.boot_concurrency, 0)
         self.assertEqual(swe_gen.CONFIG.eval_timeout_sec, 600)
         self.assertEqual(terminal_gen.CONFIG.eval_timeout_sec, 900)
         self.assertEqual(swe_gen.CONFIG.rollout_guard_sec, 2580)

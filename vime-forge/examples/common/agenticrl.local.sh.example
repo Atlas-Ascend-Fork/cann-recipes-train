@@ -66,6 +66,8 @@ export VIME_AGENT_SANDBOX_CONFIG="$HOME/.config/vime/sandboxes.json"
 # host directly. PUBLIC_HOST must be an address the sandbox containers can reach; with a
 # tunnel, use the forwarded address and port instead. Both the control and the callback
 # connection must already be configured, as the launcher does not create tunnels.
+# If sandboxes can reach dynamically allocated ports on each worker node, set
+# ADAPTER_PUBLIC_HOST=auto and leave ADAPTER_PORT and ADAPTER_PUBLIC_PORT unset.
 export ADAPTER_PUBLIC_HOST=model-callback.example
 export ADAPTER_PORT=18001
 export ADAPTER_PUBLIC_PORT=18001

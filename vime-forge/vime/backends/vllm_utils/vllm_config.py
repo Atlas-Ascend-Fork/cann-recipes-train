@@ -8,6 +8,53 @@ import yaml
 logger = logging.getLogger(__name__)
 
 
+def _uses_ascend_store(transfer_config: dict | None) -> bool:
+    if not transfer_config:
+        return False
+    connector = transfer_config.get("kv_connector")
+    if connector == "MultiConnector":
+        connectors = transfer_config.get("kv_connector_extra_config", {}).get("connectors", [])
+        return any(_uses_ascend_store(config) for config in connectors)
+    return connector in ("AscendStoreConnector", "MooncakeConnectorStoreV1")
+
+
+def validate_ascend_kv_preserving_sleep(args, overrides: dict, *, worker_type: str) -> None:
+    overrides = {key.replace("-", "_"): value for key, value in overrides.items()}
+    default_transfer = {"kv_connector": "MooncakeConnector"} if worker_type in ("prefill", "decode") else None
+    transfer = overrides.get(
+        "kv_transfer_config", getattr(args, "vllm_kv_transfer_config", None) or default_transfer
+    )
+    if not transfer:
+        return
+    salted = overrides.get(
+        "enable_weight_version_cache_salt", getattr(args, "vllm_enable_weight_version_cache_salt", False)
+    )
+    if not salted:
+        raise ValueError("Ascend KV-preserving sleep requires --vllm-enable-weight-version-cache-salt.")
+
+    def check_connector(config):
+        name = config.get("kv_connector")
+        extra = config.get("kv_connector_extra_config") or {}
+        if name == "MultiConnector":
+            for child in extra.get("connectors", []):
+                check_connector(child)
+        store_cannot_sleep = name in ("AscendStoreConnector", "MooncakeConnectorStoreV1") and (
+            extra.get("backend", "mooncake").lower() != "mooncake"
+            or extra.get("use_layerwise")
+            or extra.get("load_async")
+        )
+        if name in {
+            "MooncakeConnector",
+            "MooncakeConnectorV2",
+            "MooncakeD2RHConnectorV1",
+            "MooncakeLayerwiseConnector",
+            "MooncakePullConnector",
+        } or store_cannot_sleep:
+            raise ValueError(f"{name} cannot preserve KV during sleep with this configuration.")
+
+    check_connector(transfer)
+
+
 @dataclasses.dataclass
 class ServerGroupConfig:
     """Configuration for a single server group.
@@ -18,20 +65,15 @@ class ServerGroupConfig:
                      "placeholder" reserves GPU slots without creating engines.
                      "encoder" creates encoder-only engines for EPD
                      (Encoder-Prefill-Decode) disaggregation; encoder engines
-                     are started first and their URLs are automatically
-                     injected into prefill groups as ``encoder_urls``.
+                     are started first and their URLs are collected in
+                     ``args.vllm_model_encoder_endpoints`` for rollout-side
+                     ``prime_encoder``.
         num_gpus: Total number of GPUs for this group.
         num_gpus_per_engine: GPUs per engine for this group.  Overrides the
                              model-level or global ``--rollout-num-gpus-per-engine``.
-        overrides: Optional dict of vLLM engine-arg field overrides, applied
-                   on top of the base CLI ``--vllm-*`` arguments in
-                   ``_compute_server_args`` (highest priority). Keys are vLLM
-                   ``AsyncEngineArgs`` / ``FrontendArgs`` field names in
-                   underscore style (e.g. ``gpu_memory_utilization``); the
-                   exact accepted set is ``_vllm_server_field_names()`` in
-                   ``vllm_engine``. The accepted set combines engine config
-                   (``AsyncEngineArgs``) and OpenAI-frontend config
-                   (``FrontendArgs``).
+        overrides: Optional dict of vLLM ``AsyncEngineArgs`` / ``FrontendArgs`` field overrides.
+                   These are applied on top of the base CLI ``--vllm-*``
+                   arguments in ``_compute_server_args``.
     """
 
     worker_type: str
@@ -105,6 +147,9 @@ class ModelConfig:
             else:
                 self.update_weights = True
 
+        if self.update_weights:
+            self._validate_store_weight_updates(args)
+
     @property
     def has_pd_disaggregation(self) -> bool:
         return any(g.worker_type in ("prefill", "decode") for g in self.server_groups)
@@ -116,6 +161,24 @@ class ModelConfig:
     @property
     def total_num_gpus(self) -> int:
         return sum(g.num_gpus for g in self.server_groups)
+
+    def _validate_store_weight_updates(self, args) -> None:
+        if args.flush_cache_interval == 1:
+            return
+
+        for group in self.server_groups:
+            if group.worker_type in ("placeholder", "encoder"):
+                continue
+            overrides = {key.replace("-", "_"): value for key, value in group.overrides.items()}
+            transfer_config = overrides.get("kv_transfer_config", getattr(args, "vllm_kv_transfer_config", None))
+            salt_enabled = overrides.get(
+                "enable_weight_version_cache_salt", getattr(args, "vllm_enable_weight_version_cache_salt", False)
+            )
+            if _uses_ascend_store(transfer_config) and not salt_enabled:
+                raise ValueError(
+                    f"Model '{self.name}' {group.worker_type} group can retain Ascend Store KV across weight updates. "
+                    "Enable --vllm-enable-weight-version-cache-salt or set --flush-cache-interval 1."
+                )
 
 
 @dataclasses.dataclass

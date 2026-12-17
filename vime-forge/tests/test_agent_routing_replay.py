@@ -14,21 +14,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import logging
+import runpy
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
-from vime.agent.adapters.common import _routed_experts_from_choice, _turn_record_from_choice
+from vime.agent.adapters import common as adapter_common
 from vime.agent.trajectory import TrajectoryManager, TurnRecord
 from vime.observability.rollout_data_utils import (
     collect_rollout_routed_experts,
     load_debug_rollout_data,
     save_debug_rollout_data,
 )
+from vime.rollout.vllm_rollout import _routed_experts_from_choice
+from vime.utils import accelerator
 from vime.utils.routing_replay import _routing_replay_forward_hook
 from vime.utils.types import Sample
 
@@ -52,17 +58,67 @@ def _args(*, replay: bool, num_experts: int = 8) -> SimpleNamespace:
     )
 
 
+@pytest.mark.parametrize(("replay", "topk"), [(True, 1), (True, 2), (False, 1)])
+def test_torchtitan_rejects_top1_only_when_using_rollout_routing_replay(monkeypatch, replay, topk):
+    source = Path(__file__).resolve().parents[1] / "vime/backends/torchtitan_utils/arguments.py"
+    validate_args = runpy.run_path(str(source))["torchtitan_validate_args"]
+    monkeypatch.setattr(accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(accelerator, "device_type", lambda: "npu")
+    args = SimpleNamespace(
+        use_routing_replay=replay,
+        use_rollout_routing_replay=replay,
+        moe_router_topk=topk,
+        packed_seq_alignment=1,
+        balance_data=True,
+        rollout_max_context_len=1024,
+        colocate=False,
+        offload_train=False,
+        use_opd=False,
+    )
+    if replay and topk == 1:
+        with pytest.raises(ValueError, match="top-k=1.*expert 0"):
+            validate_args(args)
+    else:
+        validate_args(args)
+
+
 def test_choice_parser_decodes_routed_experts() -> None:
     expected = _route(3, 7)
     actual = _routed_experts_from_choice({"routed_experts": _encode(expected)})
     assert actual is not None
     np.testing.assert_array_equal(actual, expected)
 
-    turn = _turn_record_from_choice(
-        [1, 2],
-        {"token_ids": [3, 4], "finish_reason": "stop", "routed_experts": _encode(expected)},
+
+def test_agent_turn_resumes_with_existing_routes_and_cache_salt(monkeypatch):
+    args = _args(replay=True)
+    args.partial_rollout = True
+    adapter = SimpleNamespace(
+        rollout_args=args, logger=logging.getLogger(__name__), log_prefix="test",
+        max_token_keys=(), stop_keys=(), vllm_url="http://unused",
     )
-    np.testing.assert_array_equal(turn.rollout_routed_experts, expected)
+    session = SimpleNamespace(sampling_defaults={"max_new_tokens": 3}, max_context_tokens=0)
+    requests = []
+
+    async def generate(_adapter, payload, _headers, _session_id, _span, _client):
+        requests.append((list(payload["token_ids"]), payload["sampling_params"]["routed_experts_prompt_start"],
+                         payload.get("cache_salt")))
+        initial = len(requests) == 1
+        token = 3 if initial else 4
+        return {"choices": [{
+            "token_ids": [token],
+            "logprobs": {"content": [{"token_id": token, "logprob": -1.0}]},
+            "finish_reason": "abort" if initial else "stop",
+            "routed_experts": _encode(_route(2, 1) if initial else _route(1, 2)),
+            "cache_salt": "weight-version:3",
+        }]}
+
+    monkeypatch.setattr(adapter_common, "_request_vllm_generation", generate)
+    turn = asyncio.run(adapter_common.call_vllm_generate([1, 2], session, {}, adapter=adapter))
+
+    assert requests == [([1, 2], 0, None), ([1, 2, 3], 2, "weight-version:3")]
+    assert turn.output_ids == [3, 4]
+    assert turn.cache_salt == "weight-version:3"
+    np.testing.assert_array_equal(turn.rollout_routed_experts, np.concatenate((_route(2, 1), _route(1, 2))))
 
 
 def test_choice_parser_rejects_invalid_route() -> None:
@@ -82,7 +138,7 @@ def test_choice_parser_rejects_expert_ids_that_cannot_be_converted(route, error)
         _routed_experts_from_choice({"routed_experts": _encode(route)})
 
 
-def test_multiturn_sample_keeps_latest_complete_route() -> None:
+def test_multiturn_samples_keep_the_routes_from_each_generation() -> None:
     manager = TrajectoryManager(require_routed_experts=True)
     manager.record_turn(
         "sid",
@@ -102,9 +158,12 @@ def test_multiturn_sample_keeps_latest_complete_route() -> None:
     )
 
     samples = manager.get_trajectory("sid", base_sample=Sample(index=0))
-    assert len(samples) == 1
-    assert samples[0].tokens == [1, 2, 3, 4, 5, 6]
-    np.testing.assert_array_equal(samples[0].rollout_routed_experts, _route(5, 2))
+    assert len(samples) == 2
+    assert samples[0].tokens == [1, 2, 3, 4]
+    assert samples[1].tokens == [1, 2, 3, 4, 5, 6]
+    assert samples[1].loss_mask == [1]
+    np.testing.assert_array_equal(samples[0].rollout_routed_experts, _route(3, 1))
+    np.testing.assert_array_equal(samples[1].rollout_routed_experts, _route(5, 2))
 
 
 def test_empty_context_exhaustion_turn_does_not_replace_route() -> None:
@@ -156,7 +215,7 @@ def test_route_is_truncated_with_sample() -> None:
 
 def test_rollout_route_collection_requires_a_complete_batch() -> None:
     samples = [
-        Sample(index=0, tokens=[1, 2], response_length=1, rollout_routed_experts=_route(1, 1)),
+        Sample(index=0, tokens=[1, 2], response_length=1, rollout_routed_experts=torch.tensor([[[0, 1], [0, 1]]])),
         Sample(index=1, tokens=[3, 4], response_length=1, loss_mask=[1]),
     ]
     with pytest.raises(ValueError, match="missing routed experts"):
@@ -164,7 +223,7 @@ def test_rollout_route_collection_requires_a_complete_batch() -> None:
 
 
 def test_rollout_route_collection_rejects_row_mismatch() -> None:
-    with pytest.raises(ValueError, match=r"expected 2 from len\(tokens\)-1"):
+    with pytest.raises(ValueError, match=r"expected=2 from len\(tokens\)-1"):
         collect_rollout_routed_experts(
             [Sample(index=0, tokens=[1, 2, 3], response_length=2, rollout_routed_experts=_route(1, 1))],
             _args(replay=True),
@@ -185,7 +244,7 @@ def test_rollout_route_collection_allows_uint_expert_ids(dtype) -> None:
 
 @pytest.mark.parametrize(
     "expert_ids, error",
-    [([0, 0], "all zero for MoE layers"), ([3, 3], "duplicate expert ids")],
+    [([0, 0], "all zero for token/layer pairs"), ([3, 3], "duplicate expert ids")],
 )
 def test_rollout_route_collection_rejects_invalid_captures(expert_ids, error) -> None:
     route = torch.tensor([[expert_ids, [0, 3]]])
@@ -206,7 +265,7 @@ def test_rollout_route_collection_fills_only_missing_masked_route() -> None:
     routes = collect_rollout_routed_experts(samples, _args(replay=True))
     torch.testing.assert_close(routes[0], torch.zeros_like(captured))
     assert samples[0].rollout_routed_experts is None
-    assert routes[1] is captured
+    torch.testing.assert_close(routes[1], captured)
 
 
 def test_rollout_route_collection_validates_existing_masked_capture() -> None:
@@ -298,9 +357,31 @@ def test_replay_masks_placeholder_scores_and_gradients(monkeypatch, stage, keep_
 
 
 def test_rollout_route_collection_rejects_out_of_range_expert() -> None:
-    with pytest.raises(ValueError, match="ids out of range"):
+    with pytest.raises(ValueError, match="ids outside"):
         collect_rollout_routed_experts(
             [Sample(index=0, tokens=[1, 2], response_length=1,
                     rollout_routed_experts=torch.tensor([[[0, 1], [2, 8]]]))],
             _args(replay=True),
         )
+
+
+@pytest.mark.parametrize(("prompt", "old_versions"), [([1, 2, 8, 4], []), ([1, 2, 3, 8], ["1"])])
+def test_realign_reports_only_retained_weight_versions(prompt, old_versions):
+    from vime.agent.trajectory import DriftKind, _SampleBuilder
+
+    builder = _SampleBuilder(fork_threshold=8)
+    first = TurnRecord(
+        [1, 2], [3, 4], "stop", weight_versions=["1"],
+        weight_version_spans=[{"start": 0, "end": 2, "version": "1"}], cache_salt="s1",
+    )
+    builder.append_turn(first, DriftKind.CLEAN)
+    second = TurnRecord(
+        prompt, [5], "stop", weight_versions=["2"],
+        weight_version_spans=[{"start": 0, "end": 1, "version": "2"}], cache_salt="s1",
+    )
+    assert builder.classify_token_drift(second) is DriftKind.REALIGN
+    builder.append_turn(second, DriftKind.REALIGN)
+    sample = builder.to_sample(Sample(), None)
+    assert sample.weight_versions == [*old_versions, "2"]
+    assert [span["version"] for span in sample.weight_version_spans] == sample.weight_versions
+    assert builder.classify_token_drift(TurnRecord([*sample.tokens, 6], [7], "stop", cache_salt="s2")) is DriftKind.FORK

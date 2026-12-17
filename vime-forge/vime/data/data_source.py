@@ -1,11 +1,15 @@
+# Copyright 2026 Zhipu AI
+# Copyright 2026 Huawei Technologies Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
 import abc
 import copy
 import logging
-import os
 from pathlib import Path
 
 import torch
 
+from vime.rollout.base_types import iter_samples
 from vime.utils.data import Dataset
 from vime.utils.misc import load_function
 from vime.utils.processing_utils import load_processor, load_tokenizer
@@ -15,6 +19,18 @@ logger = logging.getLogger(__name__)
 
 
 class DataSource(abc.ABC):
+    def register_consumer(self, name, consumer):
+        if name in self.consumers:
+            raise ValueError(f"Consumer {name!r} already registered")
+        restored = getattr(self, "_restored_consumers", {})
+        if name in restored:
+            consumer.load_state_dict(restored.pop(name))
+        self.consumers[name] = consumer
+
+    def close(self):
+        for consumer in getattr(self, "consumers", {}).values():
+            consumer.close()
+
     @abc.abstractmethod
     def get_samples(self, num_samples: int) -> list[list[Sample]]:
         """
@@ -50,6 +66,8 @@ class DataSource(abc.ABC):
 class RolloutDataSource(DataSource):
     def __init__(self, args):
         self.args = args
+        self.consumers = {}
+        self._restored_consumers = {}
 
         self.epoch_id = 0
         self.sample_group_index = 0
@@ -58,7 +76,7 @@ class RolloutDataSource(DataSource):
         # TODO remove this
         self.metadata = {}
 
-        if args.rollout_global_dataset and args.prompt_data is not None:
+        if args.prompt_data is not None:
             tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
             processor = load_processor(args.hf_checkpoint, trust_remote_code=True)
 
@@ -115,44 +133,53 @@ class RolloutDataSource(DataSource):
     def add_samples(self, samples: list[list[Sample]]):
         raise RuntimeError(f"Cannot add samples to {self.__class__.__name__}. This is a read-only data source.")
 
-    def save(self, rollout_id):
-        if not self.args.rollout_global_dataset:
-            return
+    def state_dict(self):
+        # The cursor includes prompts already borrowed by background workers.
+        # Drain admission and snapshot their ready queues with that cursor so a
+        # checkpoint cannot skip prefetched samples when the source is restored.
+        paused = []
+        try:
+            for consumer in self.consumers.values():
+                paused.append((consumer, consumer.pause()))
+            state = {
+                name: copy.deepcopy(getattr(self, name))
+                for name in ("sample_offset", "epoch_id", "sample_group_index", "sample_index", "metadata")
+            }
+            if hasattr(self, "buffer"):
+                state["buffer"] = copy.deepcopy(self.buffer)
+            state["consumers"] = {
+                **self._restored_consumers,
+                **{name: consumer.state_dict() for name, consumer in self.consumers.items()},
+            }
+            return state
+        finally:
+            for consumer, was_paused in paused:
+                if not was_paused:
+                    consumer.resume()
 
-        state_dict = {
-            "sample_offset": self.sample_offset,
-            "epoch_id": self.epoch_id,
-            "sample_group_index": self.sample_group_index,
-            "sample_index": self.sample_index,
-            "metadata": self.metadata,
-        }
-        path = os.path.join(self.args.save, f"rollout/global_dataset_state_dict_{rollout_id}.pt")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        torch.save(state_dict, path)
+    def load_state_dict(self, state):
+        for name, value in state.items():
+            if name == "consumers":
+                self._restored_consumers = value
+            else:
+                setattr(self, name, value)
+        if self.args.rollout_shuffle and self.dataset is not None:
+            # Rebuild the saved epoch's ordering before reading from its cursor.
+            self.dataset.shuffle(self.epoch_id)
+
+    def save(self, rollout_id):
+        path = Path(self.args.save) / "rollout" / f"global_dataset_state_dict_{rollout_id}.pt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(self.state_dict(), path, pickle_protocol=5)
 
     def load(self, rollout_id=None):
-        if not self.args.rollout_global_dataset:
-            return
-
         if self.args.load is None:
             return
-
-        path = os.path.join(self.args.load, f"rollout/global_dataset_state_dict_{rollout_id}.pt")
-        if not os.path.exists(path):
-            logger.info(f"Checkpoint {path} does not exist.")
+        path = Path(self.args.load) / "rollout" / f"global_dataset_state_dict_{rollout_id}.pt"
+        if not path.exists():
+            logger.info("Checkpoint %s does not exist.", path)
             return
-
-        logger.info(f"load metadata from {path}")
-        logger.info(f"load metadata: {self.metadata}")
-        state_dict = torch.load(path)
-        self.sample_offset = state_dict.get("sample_offset", 0)
-        self.epoch_id = state_dict.get("epoch_id", 0)
-        self.sample_group_index = state_dict.get("sample_group_index", 0)
-        self.sample_index = state_dict.get("sample_index", 0)
-        self.metadata = state_dict.get("metadata", {})
-
-        if self.args.rollout_global_dataset and self.args.rollout_shuffle and self.dataset is not None:
-            self.dataset.shuffle(self.epoch_id)
+        self.load_state_dict(torch.load(path, weights_only=False))
 
     def _next_prompt_samples(self, num_samples):
         prompt_samples = []
@@ -178,7 +205,7 @@ class RolloutDataSourceWithBuffer(RolloutDataSource):
         super().__init__(args)
         self.buffer = []
         if self.args.buffer_filter_path is None:
-            self.buffer_filter = pop_first
+            self.buffer_filter = pop_oldest if getattr(args, "buffer_sort_by_staleness", False) else pop_first
         else:
             self.buffer_filter = load_function(self.args.buffer_filter_path)
 
@@ -214,20 +241,35 @@ class RolloutDataSourceWithBuffer(RolloutDataSource):
         for i in range(0, len(samples)):
             assert (
                 len(samples[i]) == self.args.n_samples_per_prompt
-            ), f"the length of the elements of samples must be equal to n_samples_per_prompt, got {len(samples[i])} != {self.args.n_samples_per_prompt}"
+            ), (
+                "the length of the elements of samples must be equal to n_samples_per_prompt, "
+                f"got {len(samples[i])} != {self.args.n_samples_per_prompt}"
+            )
             group = samples[i]  # type: ignore
             self.buffer.append(group)
 
-    # TODO remove
     def update_metadata(self, metadata: dict):
         self.metadata.update(metadata)
 
-    # TODO remove
     def get_metadata(self):
         return self.metadata
 
     def get_buffer_length(self):
         return len(self.buffer)
+
+
+def pop_oldest(args, rollout_id, buffer: list[list[Sample]], num_samples: int) -> list[list[Sample]]:
+    """Resume groups with the oldest generated tokens first; preserve ties."""
+
+    def oldest_version(group):
+        versions = (str(v) for sample in iter_samples(group) for v in (sample.weight_versions or []))
+        return min(
+            (int(v) for v in versions if v.isascii() and v.removeprefix("-").isdigit()),
+            default=float("inf"),
+        )
+
+    buffer.sort(key=oldest_version)
+    return pop_first(args, rollout_id, buffer, num_samples)
 
 
 def pop_first(args, rollout_id, buffer: list[list[Sample]], num_samples: int) -> list[list[Sample]]:

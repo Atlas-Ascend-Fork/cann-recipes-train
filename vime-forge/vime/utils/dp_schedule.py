@@ -61,8 +61,11 @@ PER_SAMPLE_TRAIN_DATA_KEYS = (
     "rollout_ids",
     "rollout_mask_sums",
     "rollout_log_probs",
+    "rollout_topk_token_ids",
+    "rollout_topk_log_probs",
     "rollout_top_p_token_ids",
     "rollout_top_p_token_offsets",
+    "rollout_top_p_log_probs",
     "rollout_routed_experts",
     "source_names",
     "prompt",
@@ -272,6 +275,19 @@ def pad_train_data_for_dp_alignment(
     :data:`_PARTITION_INDEXED_WHOLE_KEYS` are extended;
     ``data["num_ghost_samples"]`` records the total for ``log_passrate``.
     """
+    for required in ("rollout_ids", "response_lengths", "loss_masks"):
+        assert required in data, f"train data is missing {required!r}; cannot pad ghost samples"
+
+    pad_keys = [key for key in (*PER_SAMPLE_TRAIN_DATA_KEYS, *_PARTITION_INDEXED_WHOLE_KEYS) if key in data]
+    ghost_sources = get_dp_alignment_ghost_sources(args, train_parallel_config, data["rollout_ids"])
+    for ghost_index, source in enumerate(ghost_sources, start=1):
+        _append_ghost_entries(data, pad_keys, source, data["response_lengths"][source], -ghost_index)
+    data["num_ghost_samples"] = len(ghost_sources)
+    return len(ghost_sources)
+
+
+def get_dp_alignment_ghost_sources(args: Any, train_parallel_config: dict, rollout_indices) -> list[int]:
+    """Return the source sample index of each ghost in append order."""
     dp_size = train_parallel_config["dp_size"]
     vpp_size = train_parallel_config["vpp_size"]
     mb_group = train_parallel_config["microbatch_group_size_per_vp_stage"]
@@ -281,32 +297,20 @@ def pad_train_data_for_dp_alignment(
         assert micro_batch_size is not None, "static path needs args.micro_batch_size"
         multiple *= micro_batch_size
 
-    for required in ("rollout_ids", "response_lengths", "loss_masks"):
-        assert required in data, f"train data is missing {required!r}; cannot pad ghost samples"
-
-    pad_keys = [key for key in (*PER_SAMPLE_TRAIN_DATA_KEYS, *_PARTITION_INDEXED_WHOLE_KEYS) if key in data]
-
     # Same step grouping as build_dp_schedule: rollouts by first occurrence,
     # global_batch_size rollouts per step, trailing rollouts dropped (their
     # samples are never scheduled, so they are never padded either).
     rollout_id_to_samples: dict[int, list[int]] = {}
-    for sample_pos, rid in enumerate(data["rollout_ids"]):
+    for sample_pos, rid in enumerate(rollout_indices):
         rollout_id_to_samples.setdefault(rid, []).append(sample_pos)
     rollout_ids = list(rollout_id_to_samples.keys())
 
     num_steps = len(rollout_ids) // args.global_batch_size
-    num_ghosts = 0
+    ghost_sources = []
     for step_i in range(num_steps):
         step_rollouts = rollout_ids[step_i * args.global_batch_size:(step_i + 1) * args.global_batch_size]
         step_positions = [pos for rid in step_rollouts for pos in rollout_id_to_samples[rid]]
         n = len(step_positions)
         target = ((n + multiple - 1) // multiple) * multiple
-        if target <= n:
-            continue
-        host = step_positions[0]
-        host_response_length = data["response_lengths"][host]
-        for _ in range(target - n):
-            _append_ghost_entries(data, pad_keys, host, host_response_length, -(num_ghosts + 1))
-            num_ghosts += 1
-    data["num_ghost_samples"] = num_ghosts
-    return num_ghosts
+        ghost_sources.extend([step_positions[0]] * (target - n))
+    return ghost_sources

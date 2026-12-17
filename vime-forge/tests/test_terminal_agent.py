@@ -151,7 +151,7 @@ class OrchestrationTests(unittest.IsolatedAsyncioTestCase):
         import importlib
         import sys
         from types import ModuleType
-        from contextlib import contextmanager
+        from contextlib import nullcontext
 
         def mod(name, **attrs):
             m = ModuleType(name)
@@ -169,11 +169,16 @@ class OrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
         replacements = {
             "vime.agent.adapters": mod("vime.agent.adapters", AnthropicAdapter=object, ResponsesAdapter=object),
+            "vime.agent.adapters.common": mod(
+                "vime.agent.adapters.common", close_session_on_cancel=lambda *a, **k: nullcontext(),
+            ),
             "vime.agent.aiohttp_threaded": mod(
                 "vime.agent.aiohttp_threaded", FilteredAccessLogger=object, run_app_in_thread=lambda *a, **k: None
             ),
             "vime.agent.harness": mod("vime.agent.harness", ClaudeCodeHarness=object, CodexHarness=object),
-            "vime.utils.misc": mod("vime.utils.misc", SingletonMeta=SingletonMeta),
+            "vime.utils.misc": mod(
+                "vime.utils.misc", SingletonMeta=SingletonMeta, get_current_node_ip=lambda: "127.0.0.1",
+            ),
             "vime.utils.processing_utils": mod("vime.utils.processing_utils", load_tokenizer=lambda *a, **k: None),
             "vime.utils.types": mod("vime.utils.types", Sample=Sample),
         }
@@ -279,3 +284,4 @@ class OrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order, ["boot", "agent", "grade", "close"])
         self.assertEqual(adapter.finish_session.call_args.kwargs["reward"], 1.0)
         adapter.drop_session.assert_awaited_once()
+        self.assertEqual(gen.generate.abort_mode, "request")

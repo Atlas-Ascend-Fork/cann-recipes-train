@@ -103,7 +103,7 @@ GRPO_ARGS=(
 add_when TIS_ON 1 GRPO_ARGS -- --use-tis --tis-clip 2.0 --tis-clip-low 0.0
 
 TRAIN_ARGS=(
-   "${PLACEMENT_ARGS[@]}" "${ASYNC_ARGS[@]}" "${CKPT_ARGS[@]}" "${ROLLOUT_ARGS[@]}"
+   "${PLACEMENT_ARGS[@]}" "${CKPT_ARGS[@]}" "${ROLLOUT_ARGS[@]}"
    "${VLLM_ARGS[@]}"      "${EVAL_ARGS[@]}"  "${PERF_ARGS[@]}" "${GRPO_ARGS[@]}"
    "${RECIPE_ARGS[@]}"    "${TB_ARGS[@]}"    "${MISC_ARGS[@]}"
 )
@@ -130,7 +130,7 @@ TRAIN_ARGS=(
 | 根 | 派生出 |
 |---|---|
 | `VIME_WORKSPACE` | `VIME_DATA_ROOT`、`VIME_CKPT_ROOT`、`VIME_TB_ROOT`、`TRITON_CACHE_DIR`、`HF_HOME`、`ASCEND_CACHE_PATH`；公共 Ray 临时目录也以此为根 |
-| `VIME_SLOT` | 五个端口与 `VIME_RAY_TEMP_DIR` |
+| `VIME_SLOT` | Ray、vLLM engine、HCCL 的派生端口与 `VIME_RAY_TEMP_DIR` |
 | `VIME_TRAIN_ENV` / `VIME_VLLM_ENV` | 公共 launcher 使用的训练与推理环境 |
 
 文件末尾的 `RT_ENV` 是交给 ray worker 的环境变量：NPU 与 vLLM 的各项规避设置，每项都注明了存在的原因。launcher 另外追加解析后的四项（`TENSORBOARD_DIR`、`PYTHONPATH`、`VIME_VLLM_EXECUTABLE`、`VIME_VLLM_PYTHON`）与确定性相关项，其中 vLLM 入口保留用户的显式覆盖。
@@ -173,6 +173,8 @@ TRAIN_ARGS=(
 | `VIME_RAY_PORT` | `6379 + VIME_SLOT` | |
 | `VIME_RAY_DASHBOARD_PORT` | `8265 + VIME_SLOT` | |
 | `VIME_RAY_DASHBOARD_AGENT_PORT` | `52365 + VIME_SLOT` | ray 的默认值在同机多集群时必撞 |
+| `RAY_MIN_WORKER_PORT` / `RAY_MAX_WORKER_PORT` | `30000 + 1000 * VIME_SLOT` 到 `30999 + 1000 * VIME_SLOT` | Ray head 和 worker 使用同一范围，派生范围无效时需手工指定 |
+| `VIME_VLLM_ENGINE_PORT_BASE` | `15000 + 500 * VIME_SLOT` | 每组实验从该端口起为 vLLM engine 保留 500 个端口 |
 | `HCCL_HOST_SOCKET_PORT_RANGE` | `60000+100·SLOT` 起 50 个 | |
 | `HCCL_NPU_SOCKET_PORT_RANGE` | `61000+100·SLOT` 起 50 个 | |
 | `VIME_RAY_TEMP_DIR` | `$VIME_WORKSPACE/ray-s$VIME_SLOT` | 刻意取短：AF_UNIX 路径上限 107 字节 |
@@ -201,17 +203,57 @@ OVERRIDE_ARGS=(--num-rollout 3000 --max-tokens-per-gpu 4096)
 
 ### 模式
 
-公共启动器根据 `MODE` 选择训练入口。下表以第 2.1 节的脚本为例，列出各模式下由模型脚本追加的参数。
+`MODE` 决定训练入口、采样方式和评测配置。
 
 | | `sync` | `async` | `fully-async` |
 |---|---|---|---|
-| 入口脚本 | `train.py` | `train_async.py` | `train_async.py` |
-| `--update-weights-interval 1` | — | 有 | 有 |
+| 入口脚本 | `train.py` | `train_async.py` | `train.py` |
+| 轮次权重推送 | 每轮 | 每轮，先收完已预取的下一批 | 每轮，暂停采样准入后推送 |
 | TIS 参数 | — | 有 | 有 |
 | `--rollout-function-path` | — | — | 全异步 rollout |
-| eval 参数 | 有 | 有 | 丢弃 |
+| `--partial-rollout` | — | — | 默认开启，`PARTIAL_ROLLOUT=0` 关闭 |
+| `--flush-cache-interval` | — | — | 默认 0（keep 策略，权重推送只暂停准入、不刷 KV），`FLUSH_CACHE_INTERVAL` 覆盖 |
+| rollout 数据传输 | `object-store` | `object-store` | 自动使用 `straw`（见下） |
+| eval | 由 `EVAL_ON` 控制 | 由 `EVAL_ON` 控制 | 由 `EVAL_ON` 控制 |
 
-`fully-async` 丢弃 eval，因为 `generate_rollout_fully_async` 在 eval 模式直接 raise。此时若显式设 `EVAL_ON=on`，启动前即报错。
+`fully-async` 通过独立的 `--eval-function-path` 调用常规 vLLM rollout 进行评测。
+
+### 全异步 worker 和健康检查
+
+分布式采样 worker 各占一个 Ray CPU，通过 HTTP 请求 Router。vLLM 和 NPU 由独立的 serving actor 管理。采样 worker 数量最多等于并发能承载的 prompt 组数。多节点启动会探测 Ray CPU 可用性和 Router 连通性，从通过探测的节点中分配 worker。straw 模式还会验证共享存储。
+
+| 参数 | 默认值 | 作用 |
+|---|---:|---|
+| `--rollout-cleanup-timeout` | 60 秒 | 退出清理预算，覆盖收集线程停止和 worker 关闭 |
+| `--rollout-health-check-first-wait` | 600 秒 | 给 DeepGEMM 和其他首次编译留出时间。等待结束时若引擎仍暂停，恢复后重新等待；首次等待在引擎启用状态下结束后，后续暂停和恢复不会重置这段等待 |
+| `--rollout-health-check-interval` | 30 秒 | 运行期间的探测间隔 |
+| `--rollout-health-check-timeout` | 30 秒 | 单次探测的超时 |
+
+多节点探测、worker 启动和控制 RPC 各有 120 秒等待上限，等待采样结果的内部上限为 3600 秒。分布式 worker 超时后会退出采样并释放对应执行槽。使用 straw 时会从队列恢复尚未交付的已持久化结果。其余 worker 继续采样，全部不可用时当前训练尝试报错。引擎健康探测与采样 worker 的超时独立。vLLM 启动会单独等待 `/health_generate`，探测期间服务进程提前退出会报错。轮次结束仍会执行一次强制探测。
+
+### 全异步的并发与预取
+
+后台 rollout 池的在飞量由两个参数共同决定（`vime/rollout/fully_async_rollout.py`）：
+
+```text
+生成信号量       = --vllm-server-concurrency × 推理引擎数
+在飞 prompt 组数 = 生成信号量 ÷ n_samples_per_prompt × --fully-async-group-prefetch-factor
+```
+
+| | `--vllm-server-concurrency` | `--fully-async-group-prefetch-factor` |
+|---|---|---|
+| 作用对象 | 信号量：同时运行的样本生成数 | 只放大在飞组池，不改变信号量 |
+| 并发负载 | 增加：更多样本同时生成（Agent 任务即更多沙箱和在飞模型请求） | 不变：多出的组在 `rollout_admission_wait` 处等待槽位，尚未创建沙箱 |
+| 解决的问题 | 吞吐上限，前提是 vLLM 与沙箱服务有余量 | 尾部空闲：组内慢样本拖尾时，释放的槽位立即被下一组样本接走 |
+| 默认值 | 由任务脚本决定（AgenticRL 由 `VIME_RL_TRIAL_CONCURRENCY` 按引擎数折算） | 1 |
+
+信号量包裹整条样本生成；对 Agent 任务就是一个完整会话（创建沙箱、安装 CLI、全部模型轮次、评测），因此 `--vllm-server-concurrency × 引擎数` 同时是 Agent 会话（沙箱）并发上限，AgenticRL 下应与 `VIME_RL_BOOT_CONCURRENCY` 保持一致。在飞组数为 1 时，下一组必须等当前组全部结束才会被 admit，拖尾期间槽位空转；要让全异步做到"训练不等最慢样本"，在飞组数至少为 2，再用 prefetch 因子抹平尾部。
+
+### Rollout 数据传输
+
+`sync`/`async` 经 Ray 对象存储传递 rollout 负载。`fully-async` 自动改用 `straw`：负载持久化在队列目录里、Ray 只传引用，在飞任务记录在 journal 中。launcher 为其追加 `--rollout-data-transport straw --rollout-data-dir <目录>`。用户显式传参仍可覆盖传输方式；但全异步若被改回 `object-store` 且开启了轨迹 dump（训练恢复的每步快照会等待所有在飞轨迹），launcher 直接报错。
+
+队列目录默认 `${VIME_WORKSPACE}/rollout_data/<RUN_NAME>/<RUN_STAMP>`（与 tensorboard 根目录同级），每次尝试新建一个子目录，无需手动清理；显式设置 `ROLLOUT_DATA_DIR` 时直接使用该目录。要求多节点挂载为相同的绝对路径；一个目录同时只允许一个作业（`vime.lock`）。从 checkpoint 续跑时 vime 要求 `--rollout-data-dir` 与 checkpoint 记录的原目录一致，因此续跑需把 `ROLLOUT_DATA_DIR` 指向上次尝试的目录。
 
 ### 确定性
 

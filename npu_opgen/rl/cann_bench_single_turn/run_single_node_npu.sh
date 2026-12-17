@@ -161,7 +161,7 @@ TRAIN_CMD=("${PYTHON:-python3}" -u -m npu_opgen.rl.cann_bench_single_turn.run
     --vllm-server-concurrency "${CONCURRENCY:-32}" --vllm-gpu-memory-utilization 0.7
     --vllm-weight-sync-mode native --no-vllm-weight-sync-packed
     --vllm-compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' --no-vllm-async-scheduling
-    --update-weights-interval 1 --use-tensorboard
+    --use-tensorboard
     --custom-config-path "$RECIPE_DIR/config.yaml"
     --custom-generate-function-path npu_opgen.rl.cann_bench_single_turn.generate.generate
     --rollout-sample-hook-path npu_opgen.rl.cann_bench_single_turn.hooks.prepare_sample

@@ -33,6 +33,7 @@ import torch
 import torch.distributed as dist
 from safetensors.torch import save_file
 from torch.distributed.tensor import DTensor
+from torch_memory_saver import TorchMemorySaver, torch_memory_saver
 from torchtitan.config import apply_overrides, ConfigManager, TORCH_DTYPE_MAP
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
@@ -161,15 +162,18 @@ class TitanEngine:
     """
 
     @classmethod
-    def initialize(cls, args, hf_config):
+    def initialize(cls, args, hf_config, *, initialization_region=None, snapshot_model=False):
         """Assemble the components and restore from a training checkpoint.
 
         ``hf_config`` is the checkpoint's parsed config.json, loaded once by the actor.
         Returns (engine, loaded_rollout_id); -1 on a fresh start, so start_rollout_id is +1 of it.
         """
         assert not getattr(args, "moe_use_upcycling", False)  # todo: moe upcycling not supported
-        engine = cls(build_titan_config(args), args=args, hf_config=hf_config)
-        loaded_rollout_id = ckpt.load(engine.checkpointer, args)
+        engine = cls(
+            build_titan_config(args), args=args, hf_config=hf_config,
+            model_snapshot_region=initialization_region if snapshot_model else None,
+        )
+        loaded_rollout_id = ckpt.load(engine.checkpointer, args, initialization_region=initialization_region)
         for model in engine.model_parts:
             validate_quantized_model(model, engine.config)
         engine.fsdp_param_dtypes = _collect_fsdp_param_dtypes(engine.model_parts)
@@ -177,7 +181,7 @@ class TitanEngine:
         clear_memory()
         return engine, loaded_rollout_id
 
-    def __init__(self, config, *, args, hf_config):
+    def __init__(self, config, *, args, hf_config, model_snapshot_region=None):
         self.args = args
         self.config = config
         self.hf_config = hf_config
@@ -284,7 +288,18 @@ class TitanEngine:
 
         # Upstream's cpu-offload variant of this is unreachable, _validate rejects
         # enable_cpu_offload.
-        model.to_empty(device=tt_utils.device_type)
+        if model_snapshot_region is None:
+            model.to_empty(device=tt_utils.device_type)
+        else:
+            # TMS regions cannot nest. Separate pools also prevent optimizer
+            # allocations from sharing a segment whose CPU backup is disabled.
+            model_snapshot_region.close()
+            self._model_memory_saver = TorchMemorySaver()
+            with self._model_memory_saver.region(tag="model", enable_cpu_backup=False):
+                model.to_empty(device=tt_utils.device_type)
+            model_snapshot_region.enter_context(
+                torch_memory_saver.region(tag="training", enable_cpu_backup=True)
+            )
         with torch.no_grad():
             model.init_weights(buffer_device=None)
         model.train()

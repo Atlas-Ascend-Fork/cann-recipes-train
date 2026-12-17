@@ -88,7 +88,7 @@ class NPUVarlenAttention(VarlenAttention):
         )
         assert out_transform is None, (
             "NPU varlen attention has no out_transform hook; a model that rescales attention "
-            "outputs (gpt_oss sinks) would silently lose it."
+            "outputs would silently lose it."
         )
         assert q_BLNH.dim() in (3, 4), f"expected [B,L,N,H] or [T,N,H], got {tuple(q_BLNH.shape)}"
 

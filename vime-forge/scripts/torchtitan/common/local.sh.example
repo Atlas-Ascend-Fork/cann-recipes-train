@@ -16,6 +16,7 @@
 export VIME_WORKSPACE=/path/to/workspace   # data / ckpt / tb / tmp / caches hang off this
 export VIME_MODEL_ROOT=/path/to/models     # model store, holds Qwen3-4B
 export VIME_DATA_ROOT=/path/to/dataset     # train/eval dataset
+export ROLLOUT_DATA_DIR=/path/to/rollout_data_checkpoint  # reload rollout runtime data
 export VIME_SLOT=0                         # which concurrent instance on this host;
                                            # shifts the whole port set so runs never collide
 
@@ -29,7 +30,7 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7   # host physical IDs accepted 
 
 # Derived from VIME_WORKSPACE: VIME_DATA_ROOT, VIME_CKPT_ROOT, VIME_TB_ROOT,
 # TMPDIR, TRITON_CACHE_DIR, HF_HOME, ASCEND_CACHE_PATH.
-# Derived from VIME_SLOT: the five ports and VIME_RAY_TEMP_DIR.
+# Derived from VIME_SLOT: Ray, vLLM engine and HCCL ports, plus VIME_RAY_TEMP_DIR.
 # Export any of them here to override that one on its own, e.g.
 #   export VIME_CKPT_ROOT=/somewhere/else
 

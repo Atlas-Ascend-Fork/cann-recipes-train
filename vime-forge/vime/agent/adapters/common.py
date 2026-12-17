@@ -13,22 +13,22 @@ protocols handle identically.
 from __future__ import annotations
 
 import asyncio
-import base64
+import copy
 import dataclasses
-import io
 import logging
+import math
 import time
+import uuid
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 
 import aiohttp
-import numpy as np
 from aiohttp import web
 
 from vime.agent.model_profile import ModelProfile
 from vime.agent.parsing import parse_model_output
-from vime.agent.trajectory import TrajectoryManager, TurnRecord
+from vime.agent.trajectory import REPLAY_FIELDS, TrajectoryManager, TurnRecord
 from vime.observability.trace_utils import (
     TraceHandle,
     bind_trace_carrier,
@@ -36,9 +36,28 @@ from vime.observability.trace_utils import (
     trace_event,
     trace_span,
 )
-
+from vime.rollout.vllm_rollout import _inference_generate_meta_info, _inference_generate_tokens_and_logprobs
+from vime.utils.score_centering import _score_centering_metadata, score_centering_request
+from vime.utils.types import Sample
 
 __all__ = ["ProvidedTurn", "TurnRecord"]
+
+
+@asynccontextmanager
+async def close_session_on_cancel(adapter: BaseAdapter, sid: str):
+    """Stop admitting turns and cancel active requests before sandbox teardown."""
+    try:
+        yield
+    except asyncio.CancelledError:
+        await adapter.shutdown_session(sid, wait_timeout=0)
+        raise
+
+
+@dataclasses.dataclass
+class PromptPrefix:
+    messages: list[dict]
+    tools: list[dict] | None
+    turn: TurnRecord
 
 
 @dataclasses.dataclass
@@ -54,6 +73,8 @@ class Session:
     # report any final trajectory tokens clipped during Sample construction.
     max_context_tokens: int = 0
     main_agent_identity: str | None = None
+    apply_chat_template_kwargs: dict = dataclasses.field(default_factory=dict)
+    prompt_prefixes: list[PromptPrefix] = dataclasses.field(default_factory=list)
     trace: TraceHandle | None = None
 
 
@@ -86,9 +107,10 @@ def _render_token_ids(
     tools: list[dict] | None,
     add_generation_prompt: bool = True,
     chat_template_kwargs: dict[str, Any] | None = None,
+    apply_chat_template_kwargs: dict | None = None,
 ) -> list[int]:
     """Render a chat-message list to token ids with the served chat template."""
-    kwargs = dict(chat_template_kwargs or {})
+    kwargs = {**(chat_template_kwargs or {}), **(apply_chat_template_kwargs or {})}
     reserved = {"tools", "tokenize", "add_generation_prompt"}.intersection(kwargs)
     if reserved:
         raise ValueError(f"chat_template_kwargs cannot override adapter-controlled arguments: {sorted(reserved)}")
@@ -101,6 +123,52 @@ def _render_token_ids(
     )
     ids = enc["input_ids"] if hasattr(enc, "__getitem__") and "input_ids" in enc else enc
     return list(ids)
+
+
+def _session_prompt_ids(messages, tokenizer, *, tools, session: Session) -> list[int]:
+    """Extend a replayed assistant message using its original model tokens.
+
+    Wire clients can omit reasoning and reformat tool arguments. Match the
+    complete message history and tool schema first, then use the template only
+    for the new suffix. A changed/compacted history remains a separate branch.
+    The end-of-message special token is the splice boundary; if the template
+    cannot prove that boundary, leave its normal rendering intact.
+    """
+    kwargs = session.apply_chat_template_kwargs
+    rendered = _render_token_ids(messages, tokenizer, tools=tools, apply_chat_template_kwargs=kwargs)
+    special_ids = set(getattr(tokenizer, "all_special_ids", ()))
+    for prefix in sorted(session.prompt_prefixes, key=lambda p: len(p.messages), reverse=True):
+        turn = prefix.turn
+        depth = len(prefix.messages)
+        if (
+            prefix.tools != tools
+            or depth >= len(messages)
+            or prefix.messages != messages[:depth]
+            or turn.finish_reason != "stop"
+            or not turn.output_ids
+            or turn.output_ids[-1] not in special_ids
+        ):
+            continue
+        # Two branches may have identical visible replies but different hidden
+        # reasoning. Without a unique token history, do not guess which one the
+        # client echoed.
+        if any(
+            other.messages == prefix.messages
+            and other.tools == tools
+            and (other.turn.prompt_ids != turn.prompt_ids or other.turn.output_ids != turn.output_ids)
+            for other in session.prompt_prefixes
+        ):
+            continue
+        anchor = _render_token_ids(
+            messages[:depth], tokenizer, tools=tools, add_generation_prompt=False, apply_chat_template_kwargs=kwargs
+        )
+        if rendered[: len(anchor)] != anchor:
+            continue
+        end = next((i for i in range(len(anchor) - 1, -1, -1) if anchor[i] == turn.output_ids[-1]), None)
+        if end is None or tokenizer.decode(anchor[end + 1:], skip_special_tokens=False).strip():
+            continue
+        return turn.prompt_ids + turn.output_ids + rendered[end + 1:]
+    return rendered
 
 
 def flatten_content(c: Any) -> str:
@@ -179,11 +247,12 @@ class BaseAdapter:
         model_profile: ModelProfile | None = None,
         max_turns_per_sid: int | None = None,
         fork_threshold_tokens: int | None = None,
-        require_routed_experts: bool = False,
         debug_callback: Callable[..., None] | None = None,
         turn_provider: Callable[..., Any] | None = None,
+        rollout_args: Any = None,
     ) -> None:
         self.tokenizer = tokenizer
+        self.rollout_args = rollout_args
         self.vllm_url = vllm_url.rstrip("/") if isinstance(vllm_url, str) else vllm_url
         self.model_profile = model_profile or ModelProfile.from_runtime(
             tool_parser=tool_parser,
@@ -202,7 +271,7 @@ class BaseAdapter:
         mgr_kwargs: dict[str, Any] = {}
         if fork_threshold_tokens is not None:
             mgr_kwargs["fork_threshold_tokens"] = fork_threshold_tokens
-        mgr_kwargs["require_routed_experts"] = require_routed_experts
+        mgr_kwargs["require_routed_experts"] = bool(getattr(rollout_args, "use_rollout_routing_replay", False))
         self.manager = TrajectoryManager(**mgr_kwargs)
 
         self.debug_callback: Callable[..., None] | None = debug_callback
@@ -358,6 +427,7 @@ class BaseAdapter:
         *,
         sampling_defaults: dict | None = None,
         max_context_tokens: int = 0,
+        apply_chat_template_kwargs: dict | None = None,
         trace: TraceHandle | None = None,
     ) -> None:
         """Register a fresh per-sid Session; sids must be unique."""
@@ -366,6 +436,7 @@ class BaseAdapter:
         self.store[sid] = Session(
             sampling_defaults=dict(sampling_defaults or {}),
             max_context_tokens=int(max_context_tokens or 0),
+            apply_chat_template_kwargs=dict(apply_chat_template_kwargs or {}),
             trace=trace,
         )
 
@@ -384,10 +455,21 @@ class BaseAdapter:
                 await asyncio.gather(*pending, return_exceptions=True)
 
         loop = tasks[0].get_loop()
+        cancellation = None
         try:
-            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_drain(), loop))
+            drain = asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_drain(), loop))
+            # Rollout abort waits for this caller before tearing down the sandbox.
+            # Keep the drain alive until it has joined the handlers on their loop.
+            while not drain.done():
+                try:
+                    await asyncio.shield(drain)
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+            drain.result()
         except Exception:
             self.logger.exception("[%s] sid=%s shutdown drain failed", self.log_prefix, sid)
+        if cancellation is not None:
+            raise cancellation
 
     async def finish_session(
         self,
@@ -495,6 +577,7 @@ class BaseAdapter:
 
         tok = self.tokenizer
         s = self.store.setdefault(sid, Session())
+        s.apply_chat_template_kwargs = {**self.model_profile.chat_template_kwargs, **s.apply_chat_template_kwargs}
         agent_identity = self._agent_identity(body)
         agent_role = None
         if agent_identity:
@@ -511,13 +594,13 @@ class BaseAdapter:
             target = bind_trace_carrier(s.trace.carrier) if s.trace else None
             with trace_span(target, "agent_tokenize", record_error=False) if target else nullcontext():
                 translated, tools_schema = self._translate(body)
-                prompt_ids = _render_token_ids(
+                prompt_ids = _session_prompt_ids(
                     translated,
                     tok,
                     tools=tools_schema,
-                    add_generation_prompt=True,
-                    chat_template_kwargs=self.model_profile.chat_template_kwargs,
+                    session=s,
                 )
+
             context_limit = int(s.max_context_tokens or 0)
             # vLLM handles exhausted context with an empty length-limited turn.
             if self.turn_provider is not None and context_limit > 0 and len(prompt_ids) >= context_limit:
@@ -639,6 +722,9 @@ class BaseAdapter:
             turn_index = self.manager.turn_count(sid)
             if turn_index > prior_turn_count:
                 self._on_turn_recorded(sid, turn_index, body, turn, request_metadata)
+            s.prompt_prefixes.append(
+                PromptPrefix(copy.deepcopy(translated + [reply.manager_message]), copy.deepcopy(tools_schema), turn)
+            )
             return response
         except Exception as exc:
             if prepared_stream is None:
@@ -679,7 +765,14 @@ def sid_from_body(body: dict | None) -> str | None:
     return None
 
 
-def _sampling_params(session: Any, body: dict, *, max_token_keys: tuple[str, ...], stop_keys: tuple[str, ...]) -> dict:
+def _sampling_params(
+    session: Any,
+    body: dict,
+    *,
+    max_token_keys: tuple[str, ...],
+    stop_keys: tuple[str, ...],
+    rollout_args: Any,
+) -> dict:
     sp: dict[str, Any] = {
         "skip_special_tokens": False,
         "spaces_between_special_tokens": False,
@@ -693,9 +786,13 @@ def _sampling_params(session: Any, body: dict, *, max_token_keys: tuple[str, ...
             sp["max_new_tokens"] = min(int(sp.get("max_new_tokens", body[key])), int(body[key]))
             break
 
-    for src_k, dst_k in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k")):
-        if src_k in body:
-            sp[dst_k] = body[src_k]
+    if getattr(rollout_args, "use_kl_cov", False) and rollout_args.train_backend == "torchtitan":
+        # Training and evaluation each supply their own session sampling configuration.
+        sp.setdefault("temperature", rollout_args.rollout_temperature)
+    else:
+        for key in ("temperature", "top_p", "top_k"):
+            if key in body:
+                sp[key] = body[key]
 
     for key in stop_keys:
         if body.get(key):
@@ -746,64 +843,6 @@ def _vllm_sampling_body(sp: dict) -> dict:
     return body
 
 
-def _tokens_and_logprobs_from_choice(choice: dict) -> tuple[list[int], list[float]]:
-    """Parse ``token_ids`` + ``logprobs.content[i].logprob`` from a vLLM
-    ``/inference/v1/generate`` choice. Mirrors vime ``_inference_generate_tokens_and_logprobs``."""
-    tids_raw = choice.get("token_ids")
-    if not (isinstance(tids_raw, list) and tids_raw and all(isinstance(x, int) for x in tids_raw)):
-        return [], []
-    tids = [int(x) for x in tids_raw]
-    lp = choice.get("logprobs")
-    if not isinstance(lp, dict):
-        return tids, [0.0] * len(tids)
-    content = lp.get("content")
-    if isinstance(content, list) and content:
-        lps: list[float] = []
-        for i in range(len(tids)):
-            if i < len(content) and isinstance(content[i], dict):
-                lps.append(float(content[i].get("logprob", 0.0)))
-            else:
-                lps.append(0.0)
-        return tids, lps
-    return tids, [0.0] * len(tids)
-
-
-def _routed_experts_from_choice(choice: dict) -> np.ndarray | None:
-    """Decode the optional base64 ``.npy`` routing snapshot returned by vLLM."""
-    encoded = choice.get("routed_experts")
-    if encoded is None:
-        return None
-    if not isinstance(encoded, str):
-        raise ValueError("vLLM routed_experts must be a base64 string or null")
-    try:
-        raw = base64.b64decode(encoded.encode("ascii"), validate=True)
-        routed = np.load(io.BytesIO(raw), allow_pickle=False)
-    except (ValueError, OSError) as exc:
-        raise ValueError("Invalid vLLM routed_experts payload") from exc
-    if routed.ndim != 3:
-        raise ValueError(f"vLLM routed_experts must be rank-3, got shape={routed.shape}")
-    if routed.dtype.kind not in "iu":
-        raise ValueError(f"vLLM routed_experts requires integer expert ids, got {routed.dtype}")
-    bounds = np.iinfo(np.int32)
-    if routed.size and (int(routed.min()) < bounds.min or int(routed.max()) > bounds.max):
-        raise ValueError("vLLM routed_experts expert ids exceed the int32 range")
-    return np.ascontiguousarray(routed.astype(np.int32, copy=False))
-
-
-def _turn_record_from_choice(prompt_ids: list[int], choice: dict) -> TurnRecord:
-    """Convert one vLLM choice into the adapter's turn-level record."""
-    output_ids, output_log_probs = _tokens_and_logprobs_from_choice(choice)
-    finish_reason = choice.get("finish_reason")
-    finish = finish_reason if isinstance(finish_reason, str) and finish_reason else "stop"
-    return TurnRecord(
-        prompt_ids=list(prompt_ids),
-        output_ids=output_ids,
-        finish_reason=finish,
-        output_log_probs=output_log_probs,
-        rollout_routed_experts=_routed_experts_from_choice(choice),
-    )
-
-
 async def call_vllm_generate(
     prompt_ids: list[int],
     session: Any,
@@ -812,77 +851,175 @@ async def call_vllm_generate(
     adapter: BaseAdapter,
     session_id: str | None = None,
 ) -> TurnRecord:
-    """POST one turn to vllm ``/inference/v1/generate`` and pack the reply into a TurnRecord.
+    """Generate a complete turn, continuing interrupted requests in partial rollout.
 
     Module-level (not a method) so tests can monkeypatch it.
     """
     logger = adapter.logger
-    sp = _sampling_params(session, body, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
+    sp = _sampling_params(
+        session,
+        body,
+        max_token_keys=adapter.max_token_keys,
+        stop_keys=adapter.stop_keys,
+        rollout_args=adapter.rollout_args,
+    )
+    score_centering_request(adapter.rollout_args, sp)
+    score_centering = getattr(adapter.rollout_args, "use_score_centering", False)
+    routing_replay = getattr(adapter.rollout_args, "use_rollout_routing_replay", False)
 
-    if session.max_context_tokens > 0:
-        remaining_context = session.max_context_tokens - len(prompt_ids)
+    context_limit = session.max_context_tokens
+    server_context = int(getattr(adapter.rollout_args, "vllm_max_model_len", 0) or context_limit)
+    bounded_context = context_limit > 0 or server_context > 0
+    if server_context > 0:
+        context_limit = min(context_limit, server_context) if context_limit > 0 else server_context
+    if bounded_context:
+        remaining_context = context_limit - len(prompt_ids)
         if remaining_context <= 0:
             logger.warning(
                 "[%s] sid=%s prompt exceeds max_context_tokens (%d >= %d)",
                 adapter.log_prefix,
                 session_id,
                 len(prompt_ids),
-                session.max_context_tokens,
+                context_limit,
             )
             return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length")
         sp["max_new_tokens"] = min(int(sp.get("max_new_tokens", remaining_context)), remaining_context)
 
-    payload: dict[str, Any] = {
-        "token_ids": list(prompt_ids),
-        "sampling_params": _vllm_sampling_body(sp),
-    }
-    # session_id routes via vllm-router's consistent_hash policy (x-session-id header);
-    # see vime ``vllm_rollout.py`` headers handling.
+    vllm_url = adapter.vllm_url
+    rid = None
     headers = {"x-session-id": session_id} if session_id and session_id != "default" else None
     timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
-    task = asyncio.current_task()
-    started = time.monotonic()
-    target = bind_trace_carrier(session.trace.carrier) if session.trace else None
-    request_trace = (
-        trace_span(
-            target,
-            "vllm_generate",
-            attrs={
-                "input_tokens": len(prompt_ids),
-                "max_new_tokens": int(sp.get("max_new_tokens", 0)),
-            },
-            record_error=False,
-        )
-        if target
-        else nullcontext()
-    )
+    cache_salt = None
+    # Token-exact replay proves which sampled history this turn extends. A new
+    # or compacted history with no sampled prefix receives a fresh binding.
+    for prefix in sorted(
+        getattr(session, "prompt_prefixes", []),
+        key=lambda p: len(p.turn.prompt_ids) + len(p.turn.output_ids),
+        reverse=True,
+    ):
+        turn = prefix.turn
+        history = turn.prompt_ids + turn.output_ids
+        if turn.output_ids and prompt_ids[:len(history)] == history:
+            cache_salt = turn.cache_salt
+            break
+    captured = Sample(tokens=list(prompt_ids), cache_salt=cache_salt)
+    max_new_tokens = int(sp.get("max_new_tokens", 16))
+    partial_rollout = getattr(adapter.rollout_args, "partial_rollout", False)
+    finish = "length"
     try:
-        with request_trace as span:
-            data = await _request_vllm_generation(adapter, payload, headers, timeout, session_id, span)
-        choice = (data.get("choices") or [{}])[0]
-        turn = _turn_record_from_choice(prompt_ids, choice)
-    except (asyncio.CancelledError, aiohttp.ClientError, asyncio.TimeoutError) as e:
-        # vLLM ``/inference/v1/generate`` has no per-request HTTP abort endpoint.
-        # Cancelling the in-flight task tears down the aiohttp request, which drops
-        # the streaming connection so vLLM stops generating.
-        logger.warning(
-            "[%s] sid=%s vllm turn aborted after %.1fs: %s " "(prompt_tokens=%d max_new_tokens=%s)",
-            adapter.log_prefix,
-            session_id,
-            time.monotonic() - started,
-            type(e).__name__,
-            len(prompt_ids),
-            sp.get("max_new_tokens"),
-        )
-        if task is not None:
-            task.cancel()
+        async with aiohttp.ClientSession(timeout=timeout) as sess:
+            while captured.response_length < max_new_tokens:
+                rid = uuid.uuid4().hex
+                remaining = max_new_tokens - captured.response_length
+                payload = {
+                    "request_id": rid,
+                    "token_ids": captured.tokens,
+                    "sampling_params": _vllm_sampling_body({**sp, "max_new_tokens": remaining}),
+                }
+                if captured.cache_salt is not None:
+                    payload["cache_salt"] = captured.cache_salt
+                if score_centering and sp.get("top_p", 1.0) == 1:
+                    payload["sampling_params"]["logprobs"] = adapter.rollout_args.score_centering_top_k + 1
+                if routing_replay:
+                    start = captured.get_rollout_routed_experts_length() if captured.response_length else 0
+                    if captured.response_length and start != len(captured.tokens) - 1:
+                        raise ValueError("R3 continuation must preserve every historical routing row")
+                    payload["sampling_params"]["routed_experts_prompt_start"] = start
+                target = bind_trace_carrier(session.trace.carrier) if getattr(session, "trace", None) else None
+                request_trace = (
+                    trace_span(
+                        target,
+                        "vllm_generate",
+                        attrs={
+                            "input_tokens": len(captured.tokens),
+                            "max_new_tokens": remaining,
+                            "continuation_tokens": captured.response_length,
+                        },
+                        record_error=False,
+                    )
+                    if target
+                    else nullcontext()
+                )
+                with request_trace as span:
+                    data = await _request_vllm_generation(adapter, payload, headers, session_id, span, sess)
+                choice = (data.get("choices") or [{}])[0]
+                if choice.get("logprobs") is None:
+                    raise ValueError("vLLM must return sampled token logprobs for token-exact training")
+                output_ids, output_log_probs = _inference_generate_tokens_and_logprobs(choice)
+                meta = _inference_generate_meta_info(data)
+                if "completion_tokens" in meta and int(meta["completion_tokens"]) != len(output_ids):
+                    raise ValueError("vLLM completion_tokens does not match the captured output token count")
+                if choice.get("token_ids") != output_ids:
+                    raise ValueError("vLLM token_ids do not match the token IDs paired with logprobs")
+                content_token_ids = [entry.get("token_id") for entry in choice["logprobs"].get("content", [])]
+                # TODO: Score centering uses the token IDs attached to logprobs.
+                if any(token_id is not None for token_id in content_token_ids) and content_token_ids != output_ids:
+                    raise ValueError("vLLM logprob token IDs do not match token_ids")
+                if any(not isinstance(token, int) or token < 0 for token in output_ids) or not all(
+                    math.isfinite(logprob) for logprob in output_log_probs
+                ):
+                    raise ValueError("vLLM returned invalid output token IDs or non-finite logprobs")
+                if len(output_ids) > remaining:
+                    raise ValueError("vLLM output exceeds the remaining turn budget")
+                if routing_replay:
+                    meta["routed_experts_start_len"] = payload["sampling_params"]["routed_experts_prompt_start"]
+                finish = meta["finish_reason"]["type"]
+                if output_ids and sp.get("top_p", 1.0) < 1 and "top_p_token_ids" not in meta:
+                    raise ValueError("vLLM must return nucleus token IDs and offsets for top-p replay")
+                if output_ids and routing_replay and "routed_experts" not in meta:
+                    raise ValueError("vLLM must return routed experts for R3")
+                if score_centering and output_ids:
+                    score_meta, normalized = _score_centering_metadata(
+                        choice,
+                        output_ids,
+                        top_p=sp.get("top_p", 1.0),
+                        top_k=adapter.rollout_args.score_centering_top_k,
+                    )
+                    meta.update(score_meta)
+                    if normalized is not None:
+                        output_log_probs = normalized
+                captured.append_response_tokens(
+                    adapter.rollout_args, tokens=output_ids, log_probs=output_log_probs, meta_info=meta
+                )
+                if finish != "abort" or not partial_rollout:
+                    break
+                if captured.response_length >= max_new_tokens:
+                    finish = "length"
+                    break
+                logger.info(
+                    "[%s] sid=%s continuing interrupted turn after %d tokens",
+                    adapter.log_prefix,
+                    session_id,
+                    captured.response_length,
+                )
+                if not output_ids:
+                    with (
+                        trace_span(target, "partial_rollout_backoff", record_error=False) if target else nullcontext()
+                    ):
+                        await asyncio.sleep(0.1)
+    except (asyncio.CancelledError, aiohttp.ClientError, asyncio.TimeoutError) as error:
+        logger.debug("[%s] sid=%s rid=%s turn aborted: %s", adapter.log_prefix, session_id, rid, type(error).__name__)
         raise
 
-    return turn
+    routed_experts = captured.materialize_rollout_routed_experts(replace=False)
+    replay = {key: getattr(captured, key) for key in REPLAY_FIELDS if getattr(captured, key) is not None}
+    return TurnRecord(
+        prompt_ids=list(prompt_ids),
+        output_ids=captured.tokens[len(prompt_ids):],
+        finish_reason=finish,
+        output_log_probs=captured.rollout_log_probs or [],
+        replay=replay or None,
+        rollout_routed_experts=routed_experts,
+        weight_versions=captured.weight_versions,
+        weight_version_spans=captured.weight_version_spans,
+        cache_salt=captured.cache_salt,
+        spec_info=captured.spec_info,
+        prefix_cache_info=captured.prefix_cache_info,
+    )
 
 
-async def _request_vllm_generation(adapter, payload, headers, timeout, session_id, span):
-    async with aiohttp.ClientSession(timeout=timeout) as sess, sess.post(
+async def _request_vllm_generation(adapter, payload, headers, session_id, span, sess):
+    async with sess.post(
         f"{adapter.vllm_url}/inference/v1/generate",
         json=payload,
         headers=headers,

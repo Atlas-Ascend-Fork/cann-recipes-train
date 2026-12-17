@@ -118,7 +118,13 @@ SWE-Gym 和 Terminal／TMax 的训练示例均使用 CP=1。模型支持的 CP �
 
 默认启用 prefix caching。需要关闭其默认配置时可设置 `VIME_RL_ENABLE_PREFIX_CACHING=0`。`TITAN_CONFIG` 可显式覆盖 recipe，所选配置需与模型及并行度匹配。
 
-KL-Cov 默认关闭；需要时通过原生参数启用，例如 `--use-kl-cov --keep-old-actor --kl-cov-ratio 2e-3 --kl-cov-coef 1.0`。当前实现要求 CP=1。
+KL-Cov 默认关闭；需要时通过原生参数启用，例如 `--use-kl-cov --kl-cov-ratio 2e-3 --kl-cov-coef 1.0`。
+两种后端均要求 CP=1；TorchTitan 还要求 `--rollout-top-p 1`、关闭 top-k（`--rollout-top-k -1`）和有限的采样温度（`--rollout-temperature` 至少为 `0.01`）。
+开启 TorchTitan KL-Cov 时，AgenticRL adapter 以会话配置的温度、top-p 和 top-k 为准。训练使用启动时校验过的采样配置，评测使用评测集配置。
+
+TorchTitan 的 KL-Cov 使用原始采样记录的逐 token logprob。在每个训练 DP 分片内按 rollout logprob 和 advantage 选择 token。
+策略梯度只用一次截断重要性权重 `exp(logp_train - logp_rollout)`；在选中的 token 上另加
+`kl_cov_coef × abs(logp_train - logp_rollout)`，该惩罚不乘重要性权重。不需要保留旧 actor 快照。
 
 轨迹并发按以下关系计算：
 
@@ -127,6 +133,22 @@ KL-Cov 默认关闭；需要时通过原生参数启用，例如 `--use-kl-cov -
 ```
 
 四个 TP=1 引擎配置 `--vllm-server-concurrency 8` 时，总轨迹并发上限为 32。该值控制整体请求容量；每个引擎的实际负载由路由策略与请求分布决定。沙箱启动并发、每台主机容量和准备并发由 JSON 另行限制。
+
+### 4.3 训练模式：同步、单步异步与全异步
+
+在外部 `.local.sh` 中通过 `MODE` 选择（默认 `async`）。三种模式都要求训推分卡（`COLOCATE=off`）。
+
+| | `sync` | `async`（默认） | `fully-async` |
+| --- | --- | --- | --- |
+| 训练入口 | `train.py` | `train_async.py` | `train.py` |
+| 采样 | 当轮生成当轮训练 | 预取下一轮，策略滞后一步 | 后台 rollout 池跨轮次保持在飞轨迹 |
+| 权重推送 | 每轮 | 每轮 | 每轮，暂停采样准入后推送，未完成的序列原地保留 |
+| TIS | 关 | 开 | 开 |
+| 轨迹 dump | 默认保存 | 默认保存 | 默认保存 |
+
+`fully-async` 由公共 launcher 统一追加 keep 策略参数：`--partial-rollout`（Agent 适配器在权重推送暂停后继续被打断的模型轮次，复用原沙箱与 CLI）和 `--flush-cache-interval 0`（训练期间不刷 KV cache）。可用 `FLUSH_CACHE_INTERVAL` 改为每 N 次权重推送刷一次，`PARTIAL_ROLLOUT=0` 关闭续跑。并发请求数（`VIME_RL_TRIAL_CONCURRENCY`，同时决定沙箱并发）与 `--fully-async-group-prefetch-factor` 的区别见 [TorchTitan launcher](../../torchtitan-launcher.md#全异步的并发与预取)。
+
+`fully-async` 自动使用 straw 传输并开启训练恢复，队列目录默认在 `VIME_TB_ROOT` 同级的 `rollout_data/<RUN_NAME>/<RUN_STAMP>`，每次尝试一个新目录；显式设置 `ROLLOUT_DATA_DIR` 时直接使用该目录，续跑需指向上次尝试的目录，详见 [TorchTitan launcher](../../torchtitan-launcher.md#rollout-数据传输)。launcher 会检查最终参数：若全异步被显式改回 object-store 传输又开启了轨迹 dump（训练恢复的每步快照会等待所有在飞轨迹，退化为同步），直接报错。
 
 ## 5. Agent 环境变量
 
@@ -152,7 +174,7 @@ Conda 两项指向的是**沙箱内部路径**，与 NPU 服务器上的 Python 
 | 变量 | 默认值 | 含义 |
 | --- | --- | --- |
 | `VIME_AGENT_NODE_TARBALL` | `/mnt/workspace/agentenv-artifacts/node-v22.20.0-linux-x64.tar.xz` | NPU 服务器上的 Node 安装包路径；架构应与沙箱 CPU 一致 |
-| `VIME_AGENT_CODEX_TARBALL` | `/mnt/workspace/agentenv-artifacts/vime-codex-offline-0.153.0.tgz` | Codex 安装包路径；按实际安装包位置填写 |
+| `VIME_AGENT_CODEX_NATIVE_TARBALL` | 空 | Codex 官方平台包路径（如 `@openai/codex@0.162.1-linux-arm64` 的 tgz），必填；沙箱内解到 `/opt/codex`，无需 Node |
 | `VIME_AGENT_CC_TARBALL` | 无 | Claude Code 安装包路径；选择该 Agent 且镜像未预装时需要提供 |
 | `VIME_AGENT_CODEX_VERSION` | 从安装包文件名的 `-版本号.tgz` 后缀推导，无法推导时不固定版本 | 预装 Codex 复用和安装后检查所要求的版本；自定义包名建议显式填写 |
 | `VIME_AGENT_ARTIFACT_BASE_URL` | 空 | 沙箱可访问的安装包 HTTP 服务地址；按 NPU 服务器配置的安装包文件名拼接下载地址。未配置时由 NPU 服务器上传到沙箱 |
@@ -170,7 +192,6 @@ Conda 两项指向的是**沙箱内部路径**，与 NPU 服务器上的 Python 
 
 | 变量 | 默认值 | 含义 |
 | --- | --- | --- |
-| `VIME_AGENT_CODEX_MODEL_PROFILE` | 由任务入口指定 | 写入 Codex 配置的模型标识；不负责下载或选择训练权重 |
 | `VIME_AGENT_CODEX_CONTEXT_RESERVE_TOKENS` | `min(1024, max(1, 上下文长度 // 10))` | 从实际上下文中预留的 token 数；Codex 可见窗口为上下文长度减去该值 |
 | `VIME_AGENT_CODEX_AUTO_COMPACT_TOKENS` | Codex 可见窗口的 80%，向下取整且至少为 1 | Codex 自动压缩上下文的阈值，必须小于其可见窗口 |
 | `VIME_AGENT_CODEX_EXTRA_ARGS` | 空 | 追加给 `codex exec` 的命令行参数字符串 |
@@ -234,6 +255,8 @@ export ADAPTER_PUBLIC_HOST=model-callback.example  # 替换为沙箱可达的 NP
 export ADAPTER_PUBLIC_PORT=18001
 ```
 
+SWE 在多个节点采样时，如果沙箱可以直连各节点，设置 `ADAPTER_PUBLIC_HOST=auto`，并将回调端口与适配器监听端口对齐。固定回调地址必须把请求转发给创建该会话的适配器进程。
+
 沙箱控制连接、模型回调和安装包下载是三条不同的路径。分别检查 NPU 到 Harbor CPU 服务器的 SSH 连接、容器到模型适配器的访问，以及安装包下载地址 `VIME_AGENT_ARTIFACT_BASE_URL`。启动器不会自动建立隧道或启动制品服务。
 
 ## 8. 输出、端口与可选机器配置
@@ -245,7 +268,7 @@ export ADAPTER_PUBLIC_PORT=18001
 | `RUN_NAME` | `<入口前缀>-<任务名>-<时间戳>` | 任务名为 `swegym` 或 `terminalbench`，TMax 使用后者 |
 | `OUTPUT_DIR` | `<vime-forge>/outputs/$RUN_NAME` | 本次运行输出目录；正式启动时创建，已存在则拒绝复用 |
 | `VIME_RL_SAVE_INTERVAL` | `6` | checkpoint 保存间隔，单位为 rollout；`off` 关闭入口默认添加的保存参数 |
-| `VIME_RL_DUMP_MODE` | `rollout` | 默认保存轨迹；`off` 不添加默认轨迹保存参数 |
+| `VIME_RL_DUMP_MODE` | `rollout` | `rollout` 保存轨迹，`off` 不保存 |
 
 checkpoint 默认位于 `$OUTPUT_DIR/checkpoints`，启用保存时保留最近 2 份；最后一批也会触发保存。日志、命令归档和 TensorBoard 位于 `$OUTPUT_DIR/tensorboard/$RUN_NAME/<时间戳>`。轨迹默认位于 `$OUTPUT_DIR/rollout_dumps`，可以通过入口选项 `--dump-dir` 改变位置；`--replay-dir` 用于读取已保存轨迹，与 `--dump-dir` 互斥。
 

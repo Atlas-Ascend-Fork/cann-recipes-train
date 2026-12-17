@@ -173,6 +173,23 @@ def torchtitan_validate_args(args):
     (pp/cp degrees, context length, spmd backend) run in TitanEngine._validate against the
     resolved config.
     """
+    if getattr(args, "use_score_centering", False):
+        raise ValueError(
+            "TorchTitan score centering is not implemented; keep the existing GRPO/PPO objective. "
+            "Adapting it must also ship vime's vLLM patches in the rollout image: "
+            "docker/patch/latest/vllm-score-centering.patch and "
+            "docker/patch/latest/vllm-tito-columnar-logprobs-render.patch. The latter is the "
+            "object-free, cooperative (event-loop yielding) rendering of the large-k "
+            "/inference/v1/generate logprobs that score centering relies on (top_k+1 entries per "
+            "token); it also emits logprobs.content[].token_id, which "
+            "vime/agent/adapters/common.py cross-checks against token_ids. Without it the top-k "
+            "response falls back to per-entry pydantic rendering and carries no token_id."
+        )
+    from vime.utils.ppo_utils import get_pg_loss_type
+
+    if get_pg_loss_type(args) != "ppo":
+        raise ValueError("TorchTitan supports --pg-loss-type ppo only")
+
     assert accelerator.is_available() and accelerator.device_type() == "npu", (
         "torchtitan backend runs on Ascend NPU only; use --train-backend megatron elsewhere."
     )
@@ -223,6 +240,12 @@ def torchtitan_validate_args(args):
         from .opd import teacher_checkpoint_path
 
         teacher_checkpoint_path(args)
+
+    if getattr(args, "use_rollout_routing_replay", False) and getattr(args, "moe_router_topk", None) == 1:
+        raise ValueError(
+            "TorchTitan rollout routing replay requires MoE top-k > 1. "
+            "With top-k=1, a valid expert 0 route is indistinguishable from a zero-filled placeholder."
+        )
 
     # use_rollout_routing_replay is implemented and implies use_routing_replay, so only the reverse
     # (train-time routing with no rollout source) is rejected.

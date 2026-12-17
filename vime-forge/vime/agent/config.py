@@ -37,9 +37,9 @@ SNAPSHOT_KEY = "VIME_INTERNAL_SANDBOX_CONFIG"
 RL_DEFAULTS = {
     "AGENT": "codex",
     "ROUTER_POLICY": "cache_aware", "ENABLE_PREFIX_CACHING": "1",
-    "TRIAL_CONCURRENCY": "8", "BOOT_CONCURRENCY": "8", "BOOT_RETRIES": "3",
+    "TRIAL_CONCURRENCY": "512", "BOOT_CONCURRENCY": "128", "BOOT_RETRIES": "3",
     "AGENT_TIME_BUDGET_SEC": "3600", "EVAL_TIMEOUT_SEC": "3600",
-    "ROLLOUT_GUARD_SEC": "8400", "VLLM_MAX_NUM_SEQS": "64",
+    "ROLLOUT_GUARD_SEC": "8400",
     "SAVE_INTERVAL": "6", "DUMP_MODE": "rollout",
     "KL_COV": "off", "KL_COV_RATIO": "2e-3", "KL_COV_COEF": "1.0",
 }
@@ -100,7 +100,7 @@ AGENT_FIELDS = (
     "VIME_AGENT_MAX_CONTEXT_TOKENS", "VIME_AGENT_MAX_TURNS_PER_SESSION",
     "VIME_AGENT_TASK_CONDA_SH", "VIME_AGENT_TASK_CONDA_PREFIX",
     "VIME_AGENT_NODE_TARBALL", "VIME_AGENT_CODEX_TARBALL", "VIME_AGENT_CODEX_VERSION",
-    "VIME_AGENT_CODEX_MODEL_PROFILE", "VIME_AGENT_CODEX_EXTRA_ARGS", "VIME_AGENT_CODEX_EXTRA_ENVS",
+    "VIME_AGENT_CODEX_NATIVE_TARBALL", "VIME_AGENT_CODEX_EXTRA_ARGS", "VIME_AGENT_CODEX_EXTRA_ENVS",
     "VIME_AGENT_CODEX_CONTEXT_RESERVE_TOKENS", "VIME_AGENT_CODEX_AUTO_COMPACT_TOKENS",
     "VIME_AGENT_CC_TARBALL", "VIME_AGENT_CC_EXTRA_ARGS", "VIME_AGENT_CC_EXTRA_ENVS",
     "VIME_AGENT_CC_TOOLS", "VIME_AGENT_CC_MAX_OUTPUT_TOKENS",
@@ -316,16 +316,22 @@ def resolve_launch_config(
         result[f"VIME_RL_{suffix}"] = path
     result["PROMPT_DATA"] = result["VIME_RL_PROMPT_DATA"]
 
+    public_host = source.get("ADAPTER_PUBLIC_HOST") or "192.0.2.1"
+    public_port = source.get("ADAPTER_PUBLIC_PORT")
+    direct = public_host == "auto" and not public_port
+    adapter_port = source.get("ADAPTER_PORT") or ("0" if direct else "18001")
+    # Direct callbacks advertise the socket's bound port, including when
+    # separate training and evaluation processes both request port 0.
     defaults = {
         "VIME_AGENT_MAX_TURNS_PER_SESSION": "72", "VIME_AGENT_MAX_CONTEXT_TOKENS": "32768",
         "VIME_AGENT_NODE_TARBALL": "/mnt/workspace/agentenv-artifacts/node-v22.20.0-linux-x64.tar.xz",
-        "VIME_AGENT_CODEX_TARBALL": "/mnt/workspace/agentenv-artifacts/vime-codex-offline-0.153.0.tgz",
-        "VIME_AGENT_CODEX_MODEL_PROFILE": "Qwen3.5-4B",
-        "ADAPTER_BIND_HOST": "0.0.0.0", "ADAPTER_PORT": "18001",
-        "ADAPTER_PUBLIC_HOST": "192.0.2.1", "ADAPTER_PUBLIC_PORT": "18080",
+        "ADAPTER_BIND_HOST": "0.0.0.0",
     }
     for key, value in defaults.items():
         result[key] = source.get(key) or value
+    result["ADAPTER_PORT"] = adapter_port
+    result["ADAPTER_PUBLIC_HOST"] = public_host
+    result["ADAPTER_PUBLIC_PORT"] = public_port or ("" if direct or adapter_port == "0" else "18080")
     result["VIME_AGENT_TASK_CONDA_SH"] = source.get(
         "VIME_AGENT_TASK_CONDA_SH", "/opt/miniconda3/etc/profile.d/conda.sh" if task == "swegym" else "",
     )

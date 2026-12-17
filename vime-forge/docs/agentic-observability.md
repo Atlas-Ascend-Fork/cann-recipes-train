@@ -81,7 +81,6 @@ Agent 相关的补充信息以 event 写入同一条 Trace：
 | `agentic.assistant_rewrite` | 轨迹树合并了 assistant 重写 |
 | `agentic.token_alignment` | 相邻 turn 的 token 对齐结果 |
 | `agentic.trajectory_summary` | 轨迹整理完成后的统计摘要 |
-| `agentic.verifier_diagnostic_error` | Verifier 结果解析诊断失败 |
 | `agentic.grpo_group_reward_counts` | 一个 GRPO group 中 reward 为 1 和 0 的 rollout 数量 |
 
 这些 event 是点事件，没有单独的开始和结束时间。事件属性只保存标量值。
