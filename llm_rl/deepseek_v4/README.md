@@ -445,25 +445,29 @@ bash scripts/torchtitan/run-dsv4.sh
 
 ### 4.9 TorchTitan OPD
 
-TorchTitan 的 OPD 在训练侧加载一个本地教师模型，对同一批 rollout 计算教师 log-prob，并把采样 token 的 reverse-KL 信号加入 advantage。
+设置 `ENABLE_OPD=1` 启用 OPD，并用 `TEACHER_MODEL` 指定训练侧的教师 checkpoint。教师与学生应使用相同的模型架构和 tokenizer，且所有训练节点都能访问该路径。
 
-在设置 `ENABLE_OPD=1` 的时候，启动脚本会自动加入 `--use-opd`、`--opd-type torchtitan`、`--opd-teacher-load`、`--opd-kl-coef 1.0`、`--loss-type policy_loss` 和 `--calculate-per-token-loss`。同时设置 `TEACHER_MODEL` 指定教师 checkpoint：
+`TEACHER_MODEL` 支持包含 `*.safetensors` 的 Hugging Face 模型目录和 TorchTitan DCP 的 `step-N` 目录。若 `TEACHER_MODEL` 指向多个 DCP step 的父目录，在启动命令的 `--` 后附加 `--opd-teacher-ckpt-step N`。
+
+在 `vime-forge` 目录下启动。以下示例使用全词表蒸馏，将 `-1` 改为 `64` 即可使用学生 Top-64。
 
 ```bash
 ENABLE_OPD=1 \
 TEACHER_MODEL=/shared/models/DeepSeek-V4-teacher \
-bash scripts/torchtitan/run-dsv4.sh
+bash scripts/torchtitan/run-dsv4.sh -- --loss-type full_opd_loss --opd-log-prob-top-k -1
 ```
 
-`TEACHER_MODEL` 必须是所有训练 actor 节点都能访问的教师 checkpoint 路径。路径可以直接指向包含 HF `*.safetensors` 的目录，也可以直接指向 TorchTitan DCP 的 `step-N` 目录。
+| `--opd-log-prob-top-k` | 模式 | 蒸馏方式 |
+|---|---|---|
+| `0`（默认） | 采样 token | 用采样 token 的反向 KL 估计修正 advantage。 |
+| `-1` | 全词表 | 在有效词表上精确计算学生分布相对于教师分布的反向 KL。 |
+| `K`（至少为 2） | 学生 Top-K | 取学生概率最高的 `K` 个 token，在这组 token 上分别归一化学生和教师分布，再计算反向 KL。 |
 
-```bash
-ENABLE_OPD=1 \
-TEACHER_MODEL=/shared/ckpt/DeepSeek-V4-teacher/step-200 \
-bash scripts/torchtitan/run-dsv4.sh
-```
+全词表和 Top-K 使用独立的 `--loss-type full_opd_loss`，默认使用 `--opd-objective direct_kl`，日志指标为 `train/opd_kl_loss`。使用 `--opd-objective pg_surrogate` 可运行锚定 PG 对照，日志指标为 `train/opd_pg_surrogate_loss`。
 
-教师模型应与 actor 使用相同的模型架构和 tokenizer。需要从多 step checkpoint 父目录选择特定 step 时，在命令行附加 `--opd-teacher-ckpt-step`。未设置 `ENABLE_OPD=1` 时不会传入教师参数。
+训练目标为按有效响应 token 平均的蒸馏损失，权重由 `--opd-kl-coef` 控制，默认 `1.0`。任务 reward 仍可用于监控。`--log-probs-chunk-size` 控制每个分块的响应 token 数，全词表和 Top-K 的默认值为 `64`。使用 CP 时，每个 rank 计算其负责的响应 token 上的蒸馏损失。
+
+全词表和 Top-K 每轮 rollout 执行一次优化器更新。将 `--global-batch-size` 设为 `--rollout-batch-size` 与 `--n-samples-per-prompt` 的乘积，采样使用 `--rollout-temperature 1 --rollout-top-p 1 --rollout-top-k -1`。同步模式在更新权重后启动下一轮采样。异步预取的轨迹可能来自较早的学生权重。
 
 ## 5. 关键训练参数
 

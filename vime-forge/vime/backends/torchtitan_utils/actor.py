@@ -43,6 +43,7 @@ from vime.observability.train_data_utils import save_debug_train_data
 from vime.observability.timer import Timer, inverse_timer, timer, with_defer
 from vime.ray.train_actor import TrainRayActor
 from vime.utils import accelerator
+from vime.utils.arguments import validate_opd_vocab_size
 from vime.utils.data import process_rollout_data
 from vime.utils.distributed_utils import get_gloo_group, init_dp_gloo_group
 from vime.utils.hf_config import load_hf_config
@@ -119,6 +120,8 @@ class TorchTitanTrainRayActor(TrainRayActor):
 
         dist.barrier(group=get_gloo_group())
 
+        self._resolve_vocab_size()
+
         if args.offload_train and (margin := getattr(args, "train_memory_margin_bytes", 2147483648)) > 0:
             logger.info("Set torch_memory_saver.memory_margin_bytes to %d", margin)
             torch_memory_saver.memory_margin_bytes = margin
@@ -179,11 +182,6 @@ class TorchTitanTrainRayActor(TrainRayActor):
         if self._active_model_tag != "actor":
             self._switch_model("actor")
 
-        if getattr(args, "vocab_size", None) is None:
-            # Prefer HF config vocab_size (may include model-native padding); fall back to tokenizer.
-            hf_vocab = getattr(self.hf_config, "vocab_size", None)
-            args.vocab_size = hf_vocab if hf_vocab is not None else self.tokenizer.vocab_size
-
         device = self.engine.device
         if args.colocate:
             update_weight_cls = UpdateWeightFromTensor
@@ -229,6 +227,15 @@ class TorchTitanTrainRayActor(TrainRayActor):
         self.prof.on_init_end()
 
         return start_rollout_id
+
+    def _resolve_vocab_size(self):
+        args = self.args
+        if getattr(args, "vocab_size", None) is None:
+            # Prefer HF config vocab_size, which may include model-native padding.
+            hf_vocab = getattr(self.hf_config, "vocab_size", None)
+            args.vocab_size = hf_vocab if hf_vocab is not None else self.tokenizer.vocab_size
+        if args.loss_type == "full_opd_loss":
+            validate_opd_vocab_size(args.opd_log_prob_top_k, args.vocab_size)
 
     @timer
     def sleep(self) -> None:
@@ -413,7 +420,8 @@ class TorchTitanTrainRayActor(TrainRayActor):
         Order: get_data_iterator -> ref log_prob (via _switch_model) -> old/cur log_prob (short-circuit or recompute)
         -> compute_advantages_and_returns -> rollout_data_postprocess hook -> log_rollout_data
         -> engine.train -> _log_train_metrics -> backup("actor") -> periodic backup("ref") -> log_perf_data.
-        The local teacher scores the same rollout before the student's old-logprob pass.
+        Sampled-token OPD scores the teacher before the student's old-logprob pass.
+        Distribution OPD prepares targets per microbatch and skips advantage computation.
         """
         if self.args.use_kl_cov and self.engine.parallel_dims.cp != 1:
             raise ValueError("KL-Cov currently requires context parallel size 1")
@@ -424,6 +432,9 @@ class TorchTitanTrainRayActor(TrainRayActor):
         data_iterator = get_data_iterator(rollout_data)
         num_microbatches = rollout_data["num_microbatches"]
         global_batch_sizes = rollout_data["global_batch_sizes"]
+        distribution_opd = self.args.loss_type == "full_opd_loss"
+        if distribution_opd and len(num_microbatches) != 1:
+            raise ValueError("Full/top-k OPD expected one optimizer step in the packed rollout schedule")
 
         if self.args.use_rollout_routing_replay:
             self.fill_routing_replay(data_iterator, num_microbatches, rollout_data)
@@ -548,6 +559,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
                     num_microbatches,
                     global_batch_sizes,
                     role=self.role,
+                    opd_teacher_context=self.opd_teacher_context if distribution_opd else None,
                 )
 
             self.prof.step(rollout_id=rollout_id)
@@ -586,6 +598,11 @@ class TorchTitanTrainRayActor(TrainRayActor):
 
     def train_critic(self, rollout_id: int, rollout_data):
         raise NotImplementedError  # todo: critic not supported
+
+    def opd_teacher_context(self):
+        # Parameters stay fixed within a step, but MoE buffers accumulate across microbatches.
+        self.weights_backuper.backup_buffers("actor")
+        return teacher_forward_context(self.engine.model_parts, self._switch_model, RoutingReplay.all_routing_replays)
 
     @ptl.perf_timer("fill_routing_replay")
     def fill_routing_replay(self, data_iterator, num_microbatches, rollout_data):

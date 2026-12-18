@@ -1066,10 +1066,10 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--loss-type",
                 type=str,
-                choices=["policy_loss", "sft_loss", "custom_loss"],
+                choices=["policy_loss", "sft_loss", "custom_loss", "full_opd_loss"],
                 default="policy_loss",
                 help=(
-                    "Choose loss type, currently support ppo policy_loss or sft_loss, "
+                    "Choose policy_loss, sft_loss, or full_opd_loss (TorchTitan full-vocabulary / Top-K OPD). "
                     "if custom_loss is set, we will use the function path from `--custom-loss-function-path`."
                 ),
             )
@@ -1301,11 +1301,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             return parser
 
         def add_on_policy_distillation_arguments(parser):
-            """Add on-policy distillation (OPD) related arguments.
-
-            OPD is orthogonal to advantage estimators and can be applied on top of
-            any estimator (GRPO, PPO, etc.) by adding a KL penalty to advantages.
-            """
+            """Add shared OPD settings and the distribution-level objectives."""
             parser.add_argument(
                 "--use-opd",
                 action="store_true",
@@ -1329,6 +1325,18 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 type=float,
                 default=1.0,
                 help="On-policy distillation KL penalty coefficient. Default is 1.0.",
+            )
+            parser.add_argument(
+                "--opd-log-prob-top-k",
+                type=int,
+                default=0,
+                help="OPD supervision: 0 sampled token, -1 full vocabulary, or K >= 2 student top-k.",
+            )
+            parser.add_argument(
+                "--opd-objective",
+                choices=["direct_kl", "pg_surrogate"],
+                default="direct_kl",
+                help="Objective for TorchTitan full/top-k OPD.",
             )
             parser.add_argument(
                 "--opd-teacher-load",
@@ -2004,6 +2012,10 @@ def parse_args(add_custom_arguments=None, *, return_restore_plan=False):
     if args.enable_engram:
         args.vllm_engram_config = {"cpu_offload": True, "dp_shared_memory": True}
 
+    validate_kl_cov_args(args)
+    validate_opd_args(args)
+    if args.loss_type == "full_opd_loss":
+        configure_distribution_opd(args)
     args, restore_plan = vime_validate_args(args)
 
     if pre.train_backend == "megatron" and not args.debug_rollout_only:
@@ -2178,8 +2190,94 @@ def validate_kl_cov_args(args):
     args.use_tis = True
 
 
+def validate_opd_vocab_size(top_k, vocab_size):
+    """Check student Top-K once the effective vocabulary size is known."""
+    if vocab_size is not None and top_k > vocab_size:
+        raise ValueError("--opd-log-prob-top-k exceeds the model vocabulary")
+
+
+def configure_distribution_opd(args):
+    """Apply and log the runtime settings for the selected distribution objective."""
+    settings = {
+        "global_batch_size": args.rollout_batch_size * args.n_samples_per_prompt,
+        "calculate_per_token_loss": True,
+        "compute_advantages_and_returns": False,
+        "rewards_normalization": False,
+        "use_kl_loss": False,
+        "use_tis": False,
+        "log_probs_chunk_size": args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else 64,
+    }
+    changed = {key: value for key, value in settings.items() if getattr(args, key) != value}
+    if changed:
+        vars(args).update(changed)
+        logger.info("full_opd_loss adjusted training settings: %s", changed)
+
+
+def validate_opd_args(args):
+    k = args.opd_log_prob_top_k
+    if not args.use_opd:
+        if args.opd_teacher_load is not None:
+            raise ValueError("--opd-teacher-load requires --use-opd")
+        if k != 0 or args.opd_objective == "pg_surrogate" or args.loss_type == "full_opd_loss":
+            raise ValueError("Full/top-k OPD options require --use-opd")
+        return
+
+    if args.opd_type is None:
+        raise ValueError("--use-opd requires --opd-type (vllm, megatron, or torchtitan)")
+    if (args.opd_type == "torchtitan") != (args.train_backend == "torchtitan"):
+        raise ValueError("TorchTitan OPD requires --train-backend torchtitan and --opd-type torchtitan")
+    if k < -1 or k == 1:
+        raise ValueError("--opd-log-prob-top-k must be -1, 0, or K >= 2")
+    if k != 0:
+        if args.opd_type != "torchtitan" or args.loss_type != "full_opd_loss":
+            raise ValueError("Full/top-k OPD requires --opd-type torchtitan and --loss-type full_opd_loss")
+        validate_opd_vocab_size(k, getattr(args, "vocab_size", None))
+        if not math.isfinite(args.opd_kl_coef) or args.opd_kl_coef < 0:
+            raise ValueError("--opd-kl-coef must be finite and non-negative")
+        if (args.rollout_temperature, args.rollout_top_p, args.rollout_top_k) != (1.0, 1.0, -1):
+            raise ValueError("Full/top-k OPD requires --rollout-temperature 1 --rollout-top-p 1 --rollout-top-k -1")
+        rollout_size = args.rollout_batch_size * args.n_samples_per_prompt
+        if args.num_steps_per_rollout not in (None, 1) or args.global_batch_size not in (None, rollout_size):
+            raise ValueError(
+                "Full/top-k OPD requires one optimizer step per rollout; match rollout and global batch sizes"
+            )
+        if (
+            getattr(args, "custom_before_log_prob_hook_path", None)
+            or args.custom_megatron_before_train_step_hook_path
+        ):
+            raise ValueError("Full/top-k OPD does not support hooks that can replace the actor or teacher weights")
+        if args.kl_coef or args.kl_loss_coef or args.entropy_coef:
+            raise ValueError("full_opd_loss requires zero reward KL, reference KL and entropy coefficients")
+        return
+    if args.opd_objective == "pg_surrogate" or args.loss_type == "full_opd_loss":
+        raise ValueError("full_opd_loss and --opd-objective pg_surrogate require a full vocabulary or student Top-K")
+
+    if args.opd_type == "torchtitan":
+        if args.loss_type != "policy_loss" or not args.compute_advantages_and_returns:
+            raise ValueError("Sampled-token TorchTitan OPD requires policy_loss and advantage computation")
+    elif args.opd_type == "megatron":
+        if args.opd_teacher_load is None:
+            raise ValueError(
+                "--opd-teacher-load is required when --opd-type=megatron. "
+                "Please provide the path to the teacher model checkpoint."
+            )
+        if not os.path.exists(args.opd_teacher_load):
+            raise FileNotFoundError(
+                f"opd_teacher_load {args.opd_teacher_load} does not exist, please check the path."
+            )
+        if not os.path.exists(os.path.join(args.opd_teacher_load, "latest_checkpointed_iteration.txt")):
+            logger.info(
+                f"opd_teacher_load {args.opd_teacher_load} does not have latest_checkpointed_iteration.txt, "
+                "please make sure it is a valid megatron checkpoint directory."
+            )
+    elif args.opd_type == "vllm" and args.opd_teacher_load is not None:
+        raise ValueError(
+            "--opd-teacher-load should not be set when --opd-type=vllm. "
+            "In vllm mode, teacher log-probs are obtained from external server during rollout."
+        )
+
+
 def vime_validate_args(args):
-    validate_kl_cov_args(args)
     args = copy.deepcopy(args)
     if getattr(args, "rollout_cleanup_timeout", 60) <= 0:
         raise ValueError("--rollout-cleanup-timeout must be positive")
@@ -2206,46 +2304,6 @@ def vime_validate_args(args):
                 f"ref_load {args.ref_load} does not have latest_checkpointed_iteration.txt, "
                 "please make sure it is a valid megatron checkpoint directory."
             )
-
-    # Validate on-policy distillation (OPD) arguments
-    if args.use_opd:
-        if args.opd_type is None:
-            raise ValueError(
-                "--opd-type must be specified when --use-opd is enabled. "
-                "Choose 'vllm', 'megatron', or 'torchtitan'."
-            )
-
-        if args.opd_type == "torchtitan" and args.train_backend != "torchtitan":
-            raise ValueError("--opd-type torchtitan requires --train-backend torchtitan")
-        if args.train_backend == "torchtitan" and args.opd_type != "torchtitan":
-            raise ValueError("TorchTitan OPD requires --opd-type torchtitan")
-
-        if args.opd_type == "megatron":
-            if args.opd_teacher_load is None:
-                raise ValueError(
-                    "--opd-teacher-load is required when --opd-type=megatron. "
-                    "Please provide the path to the teacher model checkpoint."
-                )
-            if not os.path.exists(args.opd_teacher_load):
-                raise FileNotFoundError(
-                    f"opd_teacher_load {args.opd_teacher_load} does not exist, please check the path."
-                )
-            if not os.path.exists(os.path.join(args.opd_teacher_load, "latest_checkpointed_iteration.txt")):
-                logger.info(
-                    f"opd_teacher_load {args.opd_teacher_load} does not have latest_checkpointed_iteration.txt, "
-                    "please make sure it is a valid megatron checkpoint directory."
-                )
-
-        elif args.opd_type == "vllm":
-            if args.opd_teacher_load is not None:
-                raise ValueError(
-                    "--opd-teacher-load should not be set when --opd-type=vllm. "
-                    "In vllm mode, teacher log-probs are obtained from external server during rollout."
-                )
-    else:
-        # If OPD is not enabled, opd_teacher_load should not be set
-        if args.opd_teacher_load is not None:
-            raise ValueError("--opd-teacher-load is set but --use-opd is not enabled. Please add --use-opd flag.")
 
     # Resolve the logical checkpoint directory before the model loader's
     # HuggingFace/finetune fallback can replace --load or disable optimizer load.

@@ -46,6 +46,7 @@ from vime.utils.ppo_utils import (
 from vime.utils.precision_guard import collect_torchtitan as pg_titan  # precision-guard
 
 from .opd import apply_opd_to_advantages
+from .opd_loss import reverse_kl
 
 
 # ---------------------------------------------------------------------------
@@ -122,11 +123,18 @@ def _build_vocab_parallel_ce():
     return _VocabParallelCrossEntropy
 
 
-def _vocab_parallel_log_probs(local_logits, tokens, tp_group):
+def _vocab_parallel_log_probs(local_logits, tokens, tp_group, vocab_size=None):
     """Manual vocab-parallel log_prob (local_logits [N,V_shard] local + explicit all_reduce)."""
     global _VOCAB_PARALLEL_CE
     if _VOCAB_PARALLEL_CE is None:
         _VOCAB_PARALLEL_CE = _build_vocab_parallel_ce()
+    if vocab_size is not None:
+        width = local_logits.size(-1)
+        valid = vocab_size - tp_group.rank() * width
+        if valid < width:
+            # Keep equal shard widths so global token IDs still map to the same ranks.
+            padding = torch.arange(width, device=local_logits.device) >= valid
+            local_logits = local_logits.masked_fill(padding, -torch.inf)
     return -_VOCAB_PARALLEL_CE.apply(local_logits.contiguous(), tokens, tp_group)
 
 
@@ -252,6 +260,38 @@ def _extract_response_rows(
         yield rows, tok
 
 
+def iter_opd_logits(logits, batch):
+    """Yield the local vocab shard for each sample's trainable response positions."""
+    rows = _extract_response_rows(
+        _packed_logits_2d(_to_local_logits(logits)),
+        None,
+        batch["cu_seqlens"].tolist(),
+        batch["total_lengths"],
+        batch.get("local_response_lengths", batch["response_lengths"]),
+        batch.get("cp_response_index_spans"),
+    )
+    for (sample, _), mask in zip(rows, batch["loss_masks"], strict=True):
+        yield sample[mask.bool()]
+
+
+def get_distribution_opd_losses(args, logits, batch, tp_group):
+    """Reduce vocabulary candidates to one distribution-level loss per response row."""
+    students = iter_opd_logits(logits, batch)
+    losses = []
+    for student, teacher, mask in zip(students, batch["opd_teacher_logits"], batch["loss_masks"], strict=True):
+        values = reverse_kl(
+            student,
+            teacher,
+            top_k=args.opd_log_prob_top_k,
+            vocab_size=args.vocab_size,
+            tp_group=tp_group,
+            chunk_size=args.log_probs_chunk_size,
+            objective=args.opd_objective,
+        )
+        losses.append(values.new_zeros(mask.shape).masked_scatter(mask.bool(), values))
+    return losses
+
+
 def extract_packed_response_logprobs(
     logits,
     packed_ids,
@@ -263,13 +303,14 @@ def extract_packed_response_logprobs(
     tp_group=None,
     cp_response_index_spans=None,
     chunk_size=-1,
+    vocab_size=None,
 ):
     """Per-token log_prob of each sequence's response, from packed logits [T,V] or [1,T,V] and flat
     packed_ids [T]; returns list[Tensor[R_i]].
 
     Sequence i sits at packed positions [cu[i], cu[i+1]); its response tokens [L-R:L] are predicted
     by logits[L-R-1:L-1], since a causal LM's logit at p predicts token[p+1]. Temperature scaling
-    is on the logits, before the log_prob.
+    is on the logits, before the log_prob. If supplied, vocab_size excludes padding from normalization.
 
     vocab_parallel (tp>1): the [R, V_shard] slices go through the manual vocab-parallel log_prob
     (all_reduce over tp_group) on plain tensors, never full_tensor.
@@ -285,12 +326,14 @@ def extract_packed_response_logprobs(
             out.append(_chunked_log_probs(
                 rows, tokens, chunk_size,
                 lambda a, b: _vocab_parallel_log_probs(
-                    _scale_logits_by_temperature(a, temperature), b, tp_group
+                    _scale_logits_by_temperature(a, temperature), b, tp_group, vocab_size
                 ),
             ))
         return out
 
     logits = _packed_logits_2d(logits)
+    if vocab_size is not None:
+        logits = logits[..., :vocab_size]
     for rows, tokens in _extract_response_rows(
         logits, packed_ids, cu, total_lengths, response_lengths, cp_response_index_spans
     ):
@@ -700,7 +743,7 @@ def policy_loss_function(args, logits, batch, tp_group, *, vocab_parallel):
     # Guard against empty gradients: when sequence length is all-zero, logits has no grad_fn;
     # adding zero ensures backward does not break.
     if new.numel() == 0:
-        loss = loss + 0 * logits.sum()
+        loss = loss + 0 * _to_local_logits(logits).sum()
 
     metrics = {
         "loss": loss.detach(),
@@ -755,6 +798,35 @@ def sft_loss_function(args, logits, batch, tp_group, *, vocab_parallel):
 
 
 # ---------------------------------------------------------------------------
+# full_opd_loss_function
+# ---------------------------------------------------------------------------
+
+
+def full_opd_loss_function(args, logits, batch, tp_group, *, vocab_parallel):
+    """Distill the teacher over the full vocabulary or student Top-K."""
+    losses = get_distribution_opd_losses(args, logits, batch, tp_group)
+    local_lengths = batch.get("local_response_lengths", batch["response_lengths"])
+    opd_loss = _sum_of_token(torch.cat(losses), local_lengths, batch["loss_masks"])
+    loss = args.opd_kl_coef * opd_loss
+    metric = "opd_pg_surrogate_loss" if args.opd_objective == "pg_surrogate" else "opd_kl_loss"
+    metrics = {"loss": loss.detach(), metric: opd_loss.detach()}
+    if batch.get("rollout_log_probs"):
+        # A sampled token can be outside the student's Top-K. Compare before truncation.
+        with torch.no_grad():
+            log_probs = extract_packed_response_logprobs(
+                logits, batch["packed_ids"], batch["cu_seqlens"], batch["total_lengths"], local_lengths,
+                vocab_parallel=vocab_parallel, tp_group=tp_group,
+                cp_response_index_spans=batch.get("cp_response_index_spans"),
+                chunk_size=args.log_probs_chunk_size, vocab_size=args.vocab_size,
+            )
+            train_lp = torch.cat(log_probs)
+            rollout_lp = torch.cat(batch["rollout_log_probs"]).to(train_lp.device)
+            mask = torch.cat(batch["loss_masks"]).bool()
+            metrics["train_rollout_logprob_abs_diff"] = (train_lp - rollout_lp).abs().masked_fill(~mask, 0).sum()
+    return loss, metrics
+
+
+# ---------------------------------------------------------------------------
 # loss_function (dispatcher)
 # ---------------------------------------------------------------------------
 
@@ -768,6 +840,8 @@ def loss_function(args, logits, batch, tp_group, *, vocab_parallel, divisor, dp_
         func = policy_loss_function
     elif args.loss_type == "value_loss":
         raise NotImplementedError  # todo: critic/value_loss not yet supported
+    elif args.loss_type == "full_opd_loss":
+        func = full_opd_loss_function
     elif args.loss_type == "sft_loss":
         func = sft_loss_function
     else:

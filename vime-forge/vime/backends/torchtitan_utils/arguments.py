@@ -235,8 +235,6 @@ def torchtitan_validate_args(args):
     )
 
     if args.use_opd:
-        if args.loss_type != "policy_loss" or not args.compute_advantages_and_returns:
-            raise ValueError("TorchTitan OPD requires policy_loss and advantage computation")
         from .opd import teacher_checkpoint_path
 
         teacher_checkpoint_path(args)

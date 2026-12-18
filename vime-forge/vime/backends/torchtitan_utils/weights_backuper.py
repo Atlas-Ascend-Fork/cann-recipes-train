@@ -93,6 +93,13 @@ class TitanWeightsBackuper:
         ]
 
     @torch.no_grad()
+    def backup_buffers(self, tag: str) -> None:
+        """Refresh buffers in an existing snapshot whose parameters are still current."""
+        for model, snapshot in zip(self._model_parts, self._backups[tag], strict=True):
+            for name, buffer in model.named_buffers():
+                snapshot[name].copy_(_local(buffer))
+
+    @torch.no_grad()
     def restore(self, tag: str) -> None:
         """Write a snapshot back into the live model. Same call-site rule as backup."""
         for m, snapshot in zip(self._model_parts, self._backups[tag], strict=True):

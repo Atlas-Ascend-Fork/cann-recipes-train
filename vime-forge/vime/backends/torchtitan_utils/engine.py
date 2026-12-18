@@ -52,7 +52,7 @@ from vime.utils.routing_replay import apply_routing_replay_patch
 from . import checkpoint as ckpt
 from ._titan_compat import assert_model_matches_checkpoint, enable_fsdp_gradient_division
 from .data import get_batch, get_packed_lengths, packed_row_alignment, restore_global_response_fields
-from .loss import loss_function
+from .loss import iter_opd_logits, loss_function
 from .multimodal import assert_vision_parallelism, vision_input_builder
 from .quantization import apply_training_quantization, validate_quantized_model
 from .update_weight.common import _collect_fsdp_param_dtypes, get_hf_per_tensor
@@ -610,7 +610,7 @@ class TitanEngine:
     @ptl.perf_timer("optimizer_step")
     def train_one_step(
         self, rollout_id, step_id, role, data_iterator, num_microbatches, divisor,
-        microbatch_pbar=None, *, skip_update=False,
+        microbatch_pbar=None, *, skip_update=False, opd_teacher_context=None,
     ):
         """Single optimizer step over ``num_microbatches`` micro-batches.
 
@@ -644,6 +644,10 @@ class TitanEngine:
                 mm_build=self._mm_build,
             )
             pg_titan.stamp_coord(args, batch, role=role, rollout_id=rollout_id, step_id=step_id)  # precision-guard
+
+            if opd_teacher_context is not None:
+                with ptl.perf_span(args, name="opd_prepare_targets"), opd_teacher_context(), self.train_context():
+                    batch["opd_teacher_logits"] = list(iter_opd_logits(self._forward(batch), batch))
 
             # On entry to train_one_step, stage = replay_backward (set by actor.py).
             # The forward pass must use replay_forward (the hook calls pop_forward, advancing the
@@ -735,7 +739,10 @@ class TitanEngine:
 
         return grad_norm, metric_keys, metric_sums
 
-    def train(self, rollout_id, data_iterator, num_microbatches, global_batch_sizes, role="actor"):
+    def train(
+        self, rollout_id, data_iterator, num_microbatches, global_batch_sizes, role="actor",
+        *, opd_teacher_context=None,
+    ):
         """Training over a rollout of one or more optimizer steps.
 
         num_microbatches / global_batch_sizes are PER-STEP lists: one train_one_step per element,
@@ -832,6 +839,7 @@ class TitanEngine:
                 rollout_id, step_id, role, data_iterator, step_num_mb, divisor,
                 microbatch_pbar=microbatch_pbar,
                 skip_update=skip_update,
+                opd_teacher_context=opd_teacher_context,
             )
 
             # Periodic manual collection (aligned timing across ranks).
