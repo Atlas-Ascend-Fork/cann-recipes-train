@@ -23,11 +23,14 @@ Mooncake Store 主要包含以下组件：
 ```text
 scripts/mooncake_store/
 ├── mooncake.json
+├── mooncake_p.json
+├── mooncake_d.json
 ├── mooncake.env
 └── start_mooncake_master.sh
 ```
 
 - `mooncake.json`：Mooncake client 的 JSON 配置，由 vLLM 进程通过 `MOONCAKE_CONFIG_PATH` 环境变量读取。
+- PD 分离时，下文的 `mooncake.json` 分别对应 Prefill 的 `mooncake_p.json` 和 Decode 的 `mooncake_d.json`。两者共用 Master 和租户，同机部署时需配置不同的 `ssd_offload_path`。
 - `mooncake.env`：由 vime-forge launcher 解析并传给 Ray/vLLM worker 的环境变量文件。
 - `start_mooncake_master.sh`：启动 `mooncake_master` 的脚本。
 
@@ -39,7 +42,7 @@ scripts/mooncake_store/
 
 - `VLLM_CONFIG` 指向启用了 Mooncake connector 的 vLLM YAML 配置。配置中应包含 `AscendStoreConnector`，或包含它的 `MultiConnector`；其中 `AscendStoreConnector` 的 `kv_connector_extra_config.backend` 应设置为 `mooncake`。
 - `MOONCAKE_ENV` 指向需要传给 Ray/vLLM worker 的环境文件。未设置时，launcher 不读取 Mooncake 环境文件。
-- `MOONCAKE_CONFIG_PATH` 在 `mooncake.env` 中指向每个 vLLM worker 都可读取的 `mooncake.json`。如果实际部署路径不同，需要按实际路径修改。
+- VIME 根据 `worker_type` 将 `MOONCAKE_CONFIG_PATH_PREFILL` 或 `MOONCAKE_CONFIG_PATH_DECODE` 的值写入子进程的 `MOONCAKE_CONFIG_PATH`。
 - `mooncake.json` 中的 `master_server_address` 必须是 worker 可访问的 Mooncake Master 地址。
 - 多机部署时，可以使用 `MOONCAKE_MASTER` 覆盖 JSON 中的 Master 地址；如果设置，所有 worker 都应使用同一个可访问地址。单机且 Master 与 worker 共享网络命名空间时，可以使用 `127.0.0.1:50088`。
 
@@ -59,7 +62,7 @@ scripts/mooncake_store/
 
 在执行 vime-forge 启动命令的节点上准备。多机启动时，每个执行 `run_xx.sh` 的节点都需要准备同一份环境文件：
 
-- `mooncake.env`，其中的 `MOONCAKE_CONFIG_PATH` 指向 Mooncake client 配置；
+- `mooncake.env`，其中的 Prefill 和 Decode 配置路径需按实际部署位置填写。
 - 与实际 vLLM/vLLM-Ascend 版本匹配、并启用 Mooncake connector 的 YAML 配置。
 
 同时确保每台运行 vLLM worker 的机器都能读取该 JSON 文件，并能访问 JSON 中配置的本地 SSD offload 路径。
@@ -166,7 +169,8 @@ Master 参数主要决定“什么时候驱逐内存中的对象”和“是否�
 
 | 环境变量 | 当前值 | 说明 |
 | --- | --- | --- |
-| `MOONCAKE_CONFIG_PATH` | `/app/cann-recipes-train/vime-forge/scripts/mooncake_store/mooncake.json` | Mooncake embedded client 配置文件路径。每个 vLLM worker 都必须能够读取该文件。 |
+| `MOONCAKE_CONFIG_PATH_PREFILL` | `/app/cann-recipes-train/vime-forge/scripts/mooncake_store/mooncake_p.json` | Prefill 服务的客户端配置路径。 |
+| `MOONCAKE_CONFIG_PATH_DECODE` | `/app/cann-recipes-train/vime-forge/scripts/mooncake_store/mooncake_d.json` | Decode 服务的客户端配置路径。 |
 | `MOONCAKE_MASTER` | 未设置 | 多机部署时可用于覆盖 `mooncake.json` 中的 `master_server_address`。设置后所有 worker 都应使用同一个可访问地址。 |
 
 ### SSD Offload 环境变量
