@@ -203,6 +203,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
             yield_experts_on_all_ranks=args.colocate,
             use_block_mx_quant=args.use_block_mx_quant,
             cpu_snapshot=self._ipc_cpu_snapshot,
+            sync_exclude_patterns=getattr(args, "sync_exclude_params_name_list", None),
         )
         if args.colocate:
             self.weight_updater = UpdateWeightFromTensor(args, weights_iter_factory)

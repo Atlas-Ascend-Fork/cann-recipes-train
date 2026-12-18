@@ -316,6 +316,17 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                             --freeze-params-name-list linear_fc1
                         """,
             )
+            parser.add_argument(
+                "--sync-exclude-params-name-list",
+                type=str,
+                nargs="*",
+                default=None,
+                help=(
+                    "Regex patterns of FINAL HF weight names (post-adapter) to exclude from "
+                    "rollout sync, e.g. '(^|[.])layers[.][0-9]+[.]engram[.]embed[.]weight$'. "
+                    "Frozen is still synced, excluded is still trained - Engram table only."
+                ),
+            )
             reset_arg(
                 parser,
                 "--freeze-indexer",
@@ -2277,6 +2288,22 @@ def validate_opd_args(args):
         )
 
 
+def _check_sync_exclude_mode(args) -> None:
+    """Reject the flag where the rollout copy cannot survive a sleep cycle.
+
+    A colocated rollout engine that offloads sleeps at level 2: vLLM discards the device
+    weights without a host backup and restores only buffers on wake, so every weight has
+    to come back from the sync. An excluded one would never be restored.
+    """
+    if getattr(args, "colocate", False) and getattr(args, "offload_rollout", False):
+        raise ValueError(
+            "--sync-exclude-params-name-list cannot be combined with --colocate: the "
+            "colocated engine sleeps at level 2, which discards device weights without a "
+            "host backup, so an excluded weight is never restored after wake-up. Put "
+            "rollout on separate devices, or drop the flag."
+        )
+
+
 def vime_validate_args(args):
     args = copy.deepcopy(args)
     if getattr(args, "rollout_cleanup_timeout", 60) <= 0:
@@ -2607,6 +2634,24 @@ def vime_validate_args(args):
 
     if args.only_train_params_name_list and args.freeze_params_name_list:
         raise ValueError("You can only specify ONE of: --only-train-params-name-list, or --freeze-params-name-list.")
+
+    if getattr(args, "sync_exclude_params_name_list", None) is not None:
+        if not isinstance(args.sync_exclude_params_name_list, (list, type(None))):
+            raise ValueError("--sync-exclude-params-name-list must be a list of regex patterns.")
+        if getattr(args, "train_backend", "megatron") != "torchtitan":
+            raise ValueError(
+                "--sync-exclude-params-name-list is only implemented for --train-backend "
+                "torchtitan; the megatron sync path would silently send every weight."
+            )
+        _check_sync_exclude_mode(args)
+        import re as _re
+        for _pat in (args.sync_exclude_params_name_list or []):
+            try:
+                _re.compile(_pat)
+            except _re.error as exc:
+                raise ValueError(
+                    f"--sync-exclude-params-name-list pattern {_pat!r} is not valid regex: {exc}"
+                ) from exc
 
     # disk-backed sync (full or delta) writes on the trainer and reads on the engines: needs a shared dir
     if args.update_weight_transport == "disk" and not args.update_weight_disk_dir:

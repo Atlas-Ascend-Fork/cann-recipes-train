@@ -132,7 +132,8 @@ RECIPE_ARGS=(
    --extension.quantization.enable-mxfp4-qat --extension.quantization.li-quantization mxfp4
    --extension.quantization.enable-sparse-attention-quantization --extension.quantization.no-enable-fsdp-prequantize
 )
-add_when ENABLE_ENGRAM 1 RECIPE_ARGS -- --enable-engram --freeze-params-name-list '(^|\.)engram\.table\.weight$'
+# The two regexes differ because freeze matches training-side names, sync-exclude matches final HF names (post to_hf).
+add_when ENABLE_ENGRAM 1 RECIPE_ARGS -- --enable-engram --freeze-params-name-list '(^|\.)engram\.table\.weight$' --sync-exclude-params-name-list '(^|[.])layers[.][0-9]+[.]engram[.]embed[.]weight$'
 # Optional fixed EngramFetch capacity (row IDs per rank). The Engram recipe defaults to 98304.
 add_when ENGRAM_MAX_TOKENS_PER_RANK nonempty RT_ENV -- "ENGRAM_MAX_TOKENS_PER_RANK=${ENGRAM_MAX_TOKENS_PER_RANK:-}"
 

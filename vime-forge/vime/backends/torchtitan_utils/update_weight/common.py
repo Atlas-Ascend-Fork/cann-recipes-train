@@ -26,6 +26,7 @@ from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 
 from ..weights_backuper import TitanWeightsBackuper, _live_tensors
+from .weight_sync_filter import WeightSyncFilter
 from .weight_quantization import iter_block_mx_tensors, iter_named_tensors, quantize_and_gather_weight, view_as_uint8
 
 logger = logging.getLogger(__name__)
@@ -99,7 +100,7 @@ def _collect_fsdp_param_dtypes(model_parts):
     return dtypes
 
 
-def _hf_params_dict(model_parts, sd_adapter, raw_params=None, *, fsdp_param_dtypes=None):
+def _hf_params_dict(model_parts, sd_adapter, raw_params=None, *, fsdp_param_dtypes=None, tie_head=True):
     """Build the full HF state for EP export and precision guard.
 
     EP export needs every expert tensor in hand to pair with the names gathered from the
@@ -124,10 +125,22 @@ def _hf_params_dict(model_parts, sd_adapter, raw_params=None, *, fsdp_param_dtyp
     if sd_adapter is not None:
         params = sd_adapter.to_hf(params)
 
-    if "model.embed_tokens.weight" in params and "lm_head.weight" not in params:
+    if tie_head and "model.embed_tokens.weight" in params and "lm_head.weight" not in params:
         params["lm_head.weight"] = params["model.embed_tokens.weight"]
 
     return params
+
+
+TIED_EMBED = "model.embed_tokens.weight"
+TIED_HEAD = "lm_head.weight"
+
+
+def _tied_head_missing(saw_embedding, saw_head):
+    """True when the head must be synthesized from a tied embedding table.
+
+    Export asks about tensors, the pre-check about names: one rule, one answer.
+    """
+    return saw_embedding and not saw_head
 
 
 def _move_local_weight(weight, device):
@@ -242,6 +255,89 @@ def mtp_main_weight(name: str) -> bool:
     return not name.startswith("mtp.")
 
 
+def _hf_chunks(model_parts, sd_adapter, raw_params, *, param_dtypes, ep_enabled, tie_head):
+    """Yield HF chunks in export order; the only place chunks are built.
+
+    Export walks it with tensors, the filter pre-check with dtype conversion off.
+    """
+    if ep_enabled:
+        yield _hf_params_dict(model_parts, sd_adapter, raw_params,
+                              fsdp_param_dtypes=param_dtypes, tie_head=tie_head)
+        return
+    if raw_params is not None:
+        chunk = _FSDPExportStateDict(param_dtypes) if param_dtypes is not None else {}
+        chunk.update(raw_params)
+        # Gradients and optimizer state arrive keyed by model names; callers such as the
+        # precision guard expect HF names, so this branch converts like the one below.
+        yield sd_adapter.to_hf(chunk) if sd_adapter is not None else chunk
+        return
+    for model in model_parts:
+        for chunk in _state_dict_chunks(model, fsdp_param_dtypes=param_dtypes):
+            yield sd_adapter.to_hf(chunk) if sd_adapter is not None else chunk
+
+
+def _export_plan(model_parts, sd_adapter, raw_params, *, ep_enabled):
+    """Return ``(names, expert_names, tied)`` exactly as the export will see them.
+
+    Names only: a dtype cannot rename a weight, so no second converted state dict.
+    """
+    names, expert_names = [], []
+    for chunk in _hf_chunks(model_parts, sd_adapter, raw_params, param_dtypes=None,
+                            ep_enabled=ep_enabled, tie_head=False):
+        for name in chunk:
+            (expert_names if ep_enabled and ".experts." in name else names).append(name)
+    tied = _tied_head_missing(TIED_EMBED in names, TIED_HEAD in names)
+    if tied:
+        # Export synthesizes this name for a tied checkpoint; the check must see it too.
+        names.append(TIED_HEAD)
+    return names, expert_names, tied
+
+
+def _check_tied_pair(export_filter, tied):
+    """Reject a config that excludes one half of a tied embedding/head pair.
+
+    One tensor under two names: the EP branch would leak it, streaming would drop it.
+    """
+    if not tied:
+        return
+    excluded = {name: export_filter.is_excluded(name) for name in (TIED_EMBED, TIED_HEAD)}
+    if len(set(excluded.values())) > 1:
+        raise RuntimeError(
+            f"sync-exclude splits a tied embedding/head pair: {excluded}. "
+            "They share one tensor, so exclude both names or neither; excluding one "
+            "would either leak it to rollout (expert-parallel export) or drop it "
+            "(streaming export), depending on the parallel config."
+        )
+
+
+def _check_expert_patterns(export_filter, expert_names):
+    """Reject a pattern that also claims expert weights.
+
+    Under EP they are gathered index-aligned and never reach the filter.
+    """
+    if not expert_names:
+        return
+    hit = [p.pattern for p in export_filter.exclude_patterns
+           if any(p.search(name) for name in expert_names)]
+    if hit:
+        raise RuntimeError(
+            f"sync-exclude patterns match expert weights, which are synced by design and "
+            f"never pass the filter: {hit}. Narrow the pattern to dense names only."
+        )
+
+
+def _validate_export_filter(export_filter, model_parts, sd_adapter, raw_params, *, ep_enabled):
+    """Reject a bad pattern, a split tied pair, or an expert pattern before any session."""
+    names, expert_names, tied = _export_plan(
+        model_parts, sd_adapter, raw_params, ep_enabled=ep_enabled,
+    )
+    _check_tied_pair(export_filter, tied)
+    # Before validate_names: an expert-only pattern matches no dense name and would
+    # otherwise be reported as a typo.
+    _check_expert_patterns(export_filter, expert_names)
+    export_filter.validate_names(names)
+
+
 def get_hf_per_tensor(
     model_parts,
     sd_adapter,
@@ -254,45 +350,53 @@ def get_hf_per_tensor(
     yield_experts_on_all_ranks=False,
     use_block_mx_quant: bool = False,
     cpu_snapshot=None,
+    sync_exclude_patterns: list[str] | None = None,
 ) -> Callable[..., Iterator[tuple[str, torch.Tensor]]]:
     """Return a reusable HF weight factory; all ranks must consume each iterator.
 
     Use either a uniform ``param_dtype`` or collected per-parameter FSDP dtypes.
+
+    ``sync_exclude_patterns`` builds the filter here, applied to final HF names after
+    ``to_hf`` and before ``_get_export_tensors``; expert EP params are never filtered.
     """
     format_tensors = iter_block_mx_tensors if use_block_mx_quant else iter_named_tensors
+    export_filter = (
+        WeightSyncFilter(sync_exclude_patterns, strict=True) if sync_exclude_patterns else None
+    )
+    if export_filter is not None:
+        # A typo must fail here: the session below streams buckets on every rank, and the
+        # colocated path never reaches finish_weight_update() if the iterator raises.
+        # The same predicate the export uses, so check and export agree on the branch.
+        _validate_export_filter(
+            export_filter, model_parts, sd_adapter, raw_params,
+            ep_enabled=_get_ep_group(parallel_dims)[0] is not None,
+        )
 
     def _iter_weights(*, name_filter=None):
         ep_group, ep_size = _get_ep_group(parallel_dims)
         param_dtypes = param_dtype if param_dtype is not None else fsdp_param_dtypes
         if cpu_snapshot is not None:
+            # The snapshot already runs to_hf per section; names match _hf_chunks.
             chunks = cpu_snapshot.export_chunks(device)
-        elif ep_group is not None:
-            chunks = [_hf_params_dict(model_parts, sd_adapter, raw_params, fsdp_param_dtypes=param_dtypes)]
-        elif raw_params is not None:
-            chunk = _FSDPExportStateDict(param_dtypes) if param_dtypes is not None else {}
-            chunk.update(raw_params)
-            chunks = [chunk]
         else:
-            chunks = (
-                chunk
-                for model in model_parts
-                for chunk in _state_dict_chunks(model, fsdp_param_dtypes=param_dtypes)
-            )
-        expert_params = []
-        tied_embedding = None
-        saw_lm_head = False
+            chunks = _hf_chunks(model_parts, sd_adapter, raw_params, param_dtypes=param_dtypes,
+                                ep_enabled=ep_group is not None, tie_head=True)
+        expert_params, tied_embedding, saw_lm_head = [], None, False
+        round_log = export_filter.begin_round() if export_filter is not None else None
         for chunk in chunks:
-            if cpu_snapshot is None and ep_group is None and sd_adapter is not None:
-                chunk = sd_adapter.to_hf(chunk)
             for name, param in chunk.items():
                 if name_filter is not None and not name_filter(name):
                     continue
                 if ep_group is not None and ".experts." in name:
                     expert_params.append((name, param))
                     continue
+                saw_lm_head = saw_lm_head or name == TIED_HEAD
+                # Filter before materialization: an excluded weight costs no gather and
+                # derives no quantized scale, and every rank decides alike.
+                if round_log is not None and not round_log.should_export(name):
+                    continue
                 export_tensors = _get_export_tensors(param, device)
-                saw_lm_head = saw_lm_head or name == "lm_head.weight"
-                if name == "model.embed_tokens.weight":
+                if name == TIED_EMBED:
                     tied_embedding = param if cpu_snapshot is not None else export_tensors
                 yield from format_tensors(name, export_tensors)
 
@@ -303,17 +407,21 @@ def get_hf_per_tensor(
                 expert_params.clear()
             del chunk
 
+        # Tied lm_head is synthesized from the embedding; ask name_filter, then the filter.
         if (
-            tied_embedding is not None and not saw_lm_head
-            and (name_filter is None or name_filter("lm_head.weight"))
+            _tied_head_missing(tied_embedding is not None, saw_lm_head)
+            and (name_filter is None or name_filter(TIED_HEAD))
         ):
-            if cpu_snapshot is not None:
-                tied_embedding = _get_export_tensors(tied_embedding, device)
-            yield from format_tensors("lm_head.weight", tied_embedding)
+            if round_log is None or round_log.should_export(TIED_HEAD):
+                if cpu_snapshot is not None:
+                    tied_embedding = _get_export_tensors(tied_embedding, device)
+                yield from format_tensors(TIED_HEAD, tied_embedding)
         if ep_group is not None and cpu_snapshot is None:
             yield from _iter_ep_weights(
                 expert_params, ep_group, ep_size, device, yield_experts_on_all_ranks, format_tensors
             )
+        if round_log is not None:
+            logger.info("[sync-exclude] %s", round_log.summary())
 
     return _iter_weights
 
