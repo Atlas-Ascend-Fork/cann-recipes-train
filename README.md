@@ -26,6 +26,7 @@
 
 ## 🚀 最新动态
 
+- [2026/12] 新增 [openPangu-training-system 低精度监督微调实践样例](llm_sft/openPangu_2.1/README.md), 在Ascend 950 上完成 4K 系列低精度监督微调复现
 - [2026/12] 新增 [NPU 算子生成 Agent 全流程训练](npu_opgen/README.md)专区，以 Ascend C 算子生成为任务覆盖从数据生成、SFT / Agentic SFT 到 RL / Agentic RL 的完整后训练流程，当前已发布数据生成、Qwen3.6-27B SFT / LoRA-SFT 与 [Qwen3.8-27B Agentic SFT](npu_opgen/agentic_sft/README.md)
 - [2026/10] 新增 [speculators DSpark 草稿模型训练样例](llm_spec/speculators/README.md)，在 Atlas A2 上完成 Qwen3.8-27B（BF16）与 GLM5.2（W4A8C8）DSpark 草稿模型训练，接受长度在同一评测框架下与 DeepSeek 官方模型并列参考
 - [2026/09] 新增 [Qwen2.5 HiF8 低精度 RL 样例](llm_rl/qwen2_5/verl_npu_demo_a5_hif8/README.md)，在 Ascend 950 上支持多卡 HiF8 低精度 RL 后训练
