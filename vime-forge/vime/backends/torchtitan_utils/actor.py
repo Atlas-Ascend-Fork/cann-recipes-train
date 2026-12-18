@@ -161,7 +161,9 @@ class TorchTitanTrainRayActor(TrainRayActor):
 
         # Weight backuper: one CPU copy of this rank's shards per tag. It works on the tensors
         # rather than on state_dict because the hook-produced keys cannot be written back.
-        self.weights_backuper = TitanWeightsBackuper(self.engine.model_parts)
+        self.weights_backuper = TitanWeightsBackuper(
+            self.engine.model_parts, enable_mtp_training=self.engine.num_mtp_layers > 0
+        )
         self._active_model_tag: str | None = "actor"
         if with_ref or with_opd_teacher:
             self.weights_backuper.backup("actor")
@@ -182,12 +184,6 @@ class TorchTitanTrainRayActor(TrainRayActor):
         if self._active_model_tag != "actor":
             self._switch_model("actor")
 
-        device = self.engine.device
-        if args.colocate:
-            update_weight_cls = UpdateWeightFromTensor
-        else:
-            update_weight_cls = UpdateWeightFromDistributed
-
         self._ipc_cpu_snapshot = None
         if snapshot_model:
             self._ipc_cpu_snapshot = CpuWeightSnapshot(
@@ -198,19 +194,22 @@ class TorchTitanTrainRayActor(TrainRayActor):
             )
 
         # The updater calls the returned factory to read fresh weights on every synchronization.
-        self.weight_updater = update_weight_cls(
-            args,
-            get_hf_per_tensor(
-                self.engine.model_parts,
-                self.engine.sd_adapter,
-                device,
-                fsdp_param_dtypes=self.engine.fsdp_param_dtypes,
-                parallel_dims=self.engine.parallel_dims,
-                yield_experts_on_all_ranks=args.colocate,
-                use_block_mx_quant=args.use_block_mx_quant,
-                cpu_snapshot=self._ipc_cpu_snapshot,
-            ),
+        weights_iter_factory = get_hf_per_tensor(
+            self.engine.model_parts,
+            self.engine.sd_adapter,
+            self.engine.device,
+            fsdp_param_dtypes=self.engine.fsdp_param_dtypes,
+            parallel_dims=self.engine.parallel_dims,
+            yield_experts_on_all_ranks=args.colocate,
+            use_block_mx_quant=args.use_block_mx_quant,
+            cpu_snapshot=self._ipc_cpu_snapshot,
         )
+        if args.colocate:
+            self.weight_updater = UpdateWeightFromTensor(args, weights_iter_factory)
+        else:
+            self.weight_updater = UpdateWeightFromDistributed(
+                args, weights_iter_factory, num_mtp_layers=self.engine.num_mtp_layers,
+            )
 
         clear_memory()
 
@@ -289,6 +288,10 @@ class TorchTitanTrainRayActor(TrainRayActor):
             rollout_data["rollout_mask_sums"] = torch.tensor(
                 rollout_data["rollout_mask_sums"], dtype=torch.float32, device=device
             )
+        if "rollout_mtp_mask_sums" in rollout_data:
+            rollout_data["rollout_mtp_mask_sums"] = torch.as_tensor(
+                rollout_data["rollout_mtp_mask_sums"], dtype=torch.float32, device=device
+            )
 
         if "multimodal_train_inputs" in rollout_data:
             rollout_data["multimodal_train_inputs"] = [
@@ -351,6 +354,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
         return {
             "dp_size": self.engine.dp_size,
             "cp_size": self.engine.parallel_dims.cp,
+            "num_mtp_layers": self.engine.num_mtp_layers,
             "vpp_size": 1,
             "microbatch_group_size_per_vp_stage": 1,
         }
@@ -396,6 +400,16 @@ class TorchTitanTrainRayActor(TrainRayActor):
                 dtype=torch.float32,
                 device=self.engine.device,
             )
+        if self.engine.num_mtp_layers and "rollout_mtp_mask_sums" not in rollout_data:
+            # Match the RL loss fallback above: use the valid token count per sample.
+            counts = []
+            for length, response_length, mask in zip(
+                rollout_data["total_lengths"], rollout_data["response_lengths"], rollout_data["loss_masks"], strict=True,
+            ):
+                # D=1 needs two preceding tokens within this sample.
+                skip = max(0, 2 - (length - response_length))
+                counts.append(mask[skip:].sum(dtype=torch.float32))
+            rollout_data["rollout_mtp_mask_sums"] = torch.stack(counts)
 
         if self.role == "critic":
             result = self.train_critic(rollout_id, rollout_data)  # todo: critic not supported

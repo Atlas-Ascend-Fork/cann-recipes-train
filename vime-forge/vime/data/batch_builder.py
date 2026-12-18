@@ -35,6 +35,26 @@ from vime.utils.types import Sample
 logger = logging.getLogger(__name__)
 
 
+def _sum_mask_counts_by_rollout(rollout_ids, sample_counts):
+    """Return the whole-rollout mask count for each training sample."""
+    totals: dict[int, int] = {}
+    for rollout_id, count in zip(rollout_ids, sample_counts, strict=True):
+        totals[rollout_id] = totals.get(rollout_id, 0) + count
+    return [totals[rollout_id] for rollout_id in rollout_ids]
+
+
+def _mtp_mask_sums_by_rollout(train_data):
+    # D=1 targets need a source two positions earlier in the same sample.
+    counts = []
+    for tokens, response_length, mask in zip(
+        train_data["tokens"], train_data["response_lengths"], train_data["loss_masks"], strict=True,
+    ):
+        prompt_length = len(tokens) - response_length
+        skip = max(0, 2 - prompt_length)
+        counts.append(int(sum(mask[skip:])))
+    return _sum_mask_counts_by_rollout(train_data["rollout_ids"], counts)
+
+
 class BatchBuilder:
     def __init__(self, args, *, controller=None):
         self.args = args
@@ -321,12 +341,11 @@ class BatchBuilder:
         #   sample in sample i's rollout. Used as the reducer's denominator
         #   so summing partial contributions across mbs yields one
         #   token-weighted mean per rollout.
-        rollout_id_list = train_data["rollout_ids"]
-        mask_sums_per_sample = [sum(m) for m in loss_masks]
-        rollout_total_mask: dict[int, int] = {}
-        for rid, ms in zip(rollout_id_list, mask_sums_per_sample, strict=True):
-            rollout_total_mask[rid] = rollout_total_mask.get(rid, 0) + ms
-        train_data["rollout_mask_sums"] = [rollout_total_mask[rid] for rid in rollout_id_list]
+        train_data["rollout_mask_sums"] = _sum_mask_counts_by_rollout(
+            train_data["rollout_ids"], (sum(mask) for mask in loss_masks),
+        )
+        if self.train_parallel_config.get("num_mtp_layers", 0) > 0:
+            train_data["rollout_mtp_mask_sums"] = _mtp_mask_sums_by_rollout(train_data)
 
         # Overwrite raw_reward when available. Mixed-source batches may only
         # populate this field for a subset of samples (e.g. SWE but not code).

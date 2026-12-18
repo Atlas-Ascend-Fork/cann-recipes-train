@@ -48,7 +48,7 @@ _VIME_OVERRIDES = [
 ]
 
 
-def _vime_rl_config(model_spec, *, lr: float = 1e-6, fa_mxfp8: bool = False) -> TrainerEx.Config:
+def _vime_rl_config(model_spec, *, lr: float = 1e-6, fa_mxfp8: bool = False, **config_kwargs) -> TrainerEx.Config:
     quantization = QuantizationExtensionConfig()
     if fa_mxfp8:
         quantization = QuantizationExtensionConfig(
@@ -64,6 +64,7 @@ def _vime_rl_config(model_spec, *, lr: float = 1e-6, fa_mxfp8: bool = False) -> 
             ),
         )
     return TrainerEx.Config(
+        **config_kwargs,
         model_spec=model_spec,
         extension=ExtensionConfig(quantization=quantization),
         optimizer=replace(_dsv4_optimizer_config(model_spec, lr=lr), name="Muon"),
@@ -99,7 +100,7 @@ def _vime_rl_config(model_spec, *, lr: float = 1e-6, fa_mxfp8: bool = False) -> 
     )
 
 
-def _derived_spec(*, n_layers: int, num_experts: int, compress_ratios: tuple[int, ...]):
+def _derived_spec(*, n_layers: int, num_experts: int, compress_ratios: tuple[int, ...], num_mtp_layers: int = 0):
     """Derive a small RL model while preserving upstream ModelSpec hooks.
 
     The private upstream builder is used only as a config factory: it creates
@@ -108,8 +109,12 @@ def _derived_spec(*, n_layers: int, num_experts: int, compress_ratios: tuple[int
     """
     if len(compress_ratios) != n_layers:
         raise ValueError("compress_ratios must contain one entry per DSV4 layer")
-    spec = model_registry("deepseek_v4_flash", num_mtp_layers=0, moe_comm_backend="deepep")
-    model = _deepseek_v4_flash(num_experts=num_experts, num_mtp_layers=0, moe_comm_backend="deepep")
+    spec = model_registry("deepseek_v4_flash", num_mtp_layers=num_mtp_layers, moe_comm_backend="deepep")
+    model = _deepseek_v4_flash(
+        num_experts=num_experts,
+        num_mtp_layers=num_mtp_layers,
+        moe_comm_backend="deepep",
+    )
     model = replace(
         model,
         n_layers=n_layers,
@@ -118,7 +123,10 @@ def _derived_spec(*, n_layers: int, num_experts: int, compress_ratios: tuple[int
         layers=model.layers[:n_layers],
         compress_ratios=compress_ratios,
     )
-    return replace(spec, model=model, flavor=f"vime_dsv4_flash_{n_layers}layers_{num_experts}experts")
+    flavor = f"vime_dsv4_flash_{n_layers}layers_{num_experts}experts"
+    if num_mtp_layers:
+        flavor += "_mtp"
+    return replace(spec, model=model, flavor=flavor)
 
 
 def vime_dsv4_flash_4layers_256experts() -> TrainerEx.Config:
@@ -142,4 +150,37 @@ def vime_dsv4_flash_43layers_256experts_fa_mxfp8() -> TrainerEx.Config:
     return _vime_rl_config(
         _derived_spec(n_layers=43, num_experts=256, compress_ratios=(1, 1, 4) + 20 * (128, 4)),
         fa_mxfp8=True,
+    )
+
+
+# DSV4 reads gradient isolation from config.loss. VIME computes and weights the MTP loss.
+def vime_dsv4_flash_3layers_256experts_mtp_fa_mxfp8() -> TrainerEx.Config:
+    """Three-layer DSV4 flash recipe with one model-side MTP module. MXFP8 KV fake quantization and FP8 LI."""
+    from torchtitan_npu.models.deepseek_v4.mtp import MTPChunkedLossWrapper
+
+    return _vime_rl_config(
+        _derived_spec(
+            n_layers=3,
+            num_experts=256,
+            compress_ratios=(1, 1, 4),
+            num_mtp_layers=1,
+        ),
+        fa_mxfp8=True,
+        loss=MTPChunkedLossWrapper.Config(mtp_isolate_gradients=True),
+    )
+
+
+def vime_dsv4_flash_43layers_256experts_mtp_fa_mxfp8() -> TrainerEx.Config:
+    """43-layer DSV4 flash recipe with one model-side MTP module. MXFP8 KV fake quantization and FP8 LI."""
+    from torchtitan_npu.models.deepseek_v4.mtp import MTPChunkedLossWrapper
+
+    return _vime_rl_config(
+        _derived_spec(
+            n_layers=43,
+            num_experts=256,
+            compress_ratios=(1, 1, 4) + 20 * (128, 4),
+            num_mtp_layers=1,
+        ),
+        fa_mxfp8=True,
+        loss=MTPChunkedLossWrapper.Config(mtp_isolate_gradients=True),
     )

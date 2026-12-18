@@ -48,13 +48,13 @@ index 5fa85c099e886c4a5ce2e3cd532aae57a783c00e..e0feeb60201fdf310817b3a21b290318
      _to_dtype_if_needed,
  )
 +from torch.utils._python_dispatch import TorchDispatchMode
- 
+
  if TYPE_CHECKING:
      from collections.abc import Callable, Iterator, Mapping
 @@ -136,6 +137,46 @@ def _patched_init_dtype_attrs(self, mp_policy: MixedPrecisionPolicy) -> None:
      self.reduce_dtype = mp_policy.reduce_dtype
- 
- 
+
+
 +class _SingleRankReduceDiv(TorchDispatchMode):
 +    """Write the single-rank division directly into the native reduce buffer."""
 +
@@ -138,7 +138,7 @@ index 5fa85c099e886c4a5ce2e3cd532aae57a783c00e..e0feeb60201fdf310817b3a21b290318
 +    if _RS_ALLOC_ON_COMPUTE_STREAM:
          return _ORIGINAL_FOREACH_REDUCE(*bound.args, **bound.kwargs)
      return _ORIGINAL_FOREACH_REDUCE(fsdp_params, unsharded_grads, *args, **kwargs)
- 
+
 diff --git a/torchtitan_npu/patches/torchtitan/models/common/moe.py b/torchtitan_npu/patches/torchtitan/models/common/moe.py
 index df63500c9b731d7022f4e4bec63911d2faf636c9..b329d0f42af09396ece46ce7a0e6856862bbf45f 100644
 --- a/torchtitan_npu/patches/torchtitan/models/common/moe.py
@@ -156,3 +156,42 @@ index df63500c9b731d7022f4e4bec63911d2faf636c9..b329d0f42af09396ece46ce7a0e68568
 +            ~placeholder_rows.expand_as(topk_expert_ids_BLK),
          )
          num_local_tokens_per_expert_E = routing_map_BLE.sum(dim=(0, 1))
+diff --git a/torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4.py b/torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4.py
+index e8f115c..bb0cf67 100644
+--- a/torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4.py
++++ b/torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4.py
+@@ -67,6 +67,11 @@ UNIFIED_NPU_QUANTIZED_MODULES = (
+     DeepSeekV4InnerIndexer.Config,
+ )
+
++# The MTP block (``mtp_layers.N``) owns two dense projections, ``e_proj`` and
++# ``h_proj``, that the suffixes below miss; its attention / shared experts are
++# already covered by those suffixes, so only these two are MTP-specific.
++_MTP_PROJECTIONS = (".e_proj", ".h_proj")
++
+ _DENSE = (
+     ".attention.wq_a",
+     ".attention.wq_b",
+@@ -77,6 +82,7 @@ _DENSE = (
+     ".moe.shared_experts.w1",
+     ".moe.shared_experts.w2",
+     ".moe.shared_experts.w3",
++    *_MTP_PROJECTIONS,
+ )
+ _ROUTED = (".moe.routed_experts.inner_experts",)
+
+diff --git a/torchtitan_npu/override/common/optimizer.py b/torchtitan_npu/override/common/optimizer.py
+index d91add2..efa8f54 100644
+--- a/torchtitan_npu/override/common/optimizer.py
++++ b/torchtitan_npu/override/common/optimizer.py
+@@ -37,9 +37,9 @@ from torchtitan_npu.extensions.novaswap import swap_api
+ from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import HostSparseOptimizersContainer
+
+ _ADAMW_SWAP_BUCKET_TIMES = 16
+ _ADAMW_SWAP_RESIDENT_TARGET_BUCKETS = 3
+-_MUON_SWAP_GROUP_MAX_BYTES = 512 * 1024 * 1024
++_MUON_SWAP_GROUP_MAX_BYTES = 2 * 1024 * 1024 * 1024
+ _MUON_SWAP_RESIDENT_GROUPS = 2
+
+
+ class _CheckpointMetadata(TypedDict):

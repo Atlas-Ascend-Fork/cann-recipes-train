@@ -2573,7 +2573,7 @@ def vime_validate_args(args):
             "num_epoch is not set, but num_rollout is not set, " "please set --num-rollout or --num-epoch"
         )
 
-    if args.enable_mtp_training:
+    if args.enable_mtp_training and args.train_backend != "torchtitan":
         assert args.mtp_num_layers, "mtp_num_layers must be set when enable_mtp_training is set"
 
     if args.use_rollout_routing_replay:

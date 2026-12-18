@@ -233,6 +233,15 @@ def _ep_all_gather(tensor, ep_group, ep_size):
     return [item.view(tensor.dtype) for item in gathered]
 
 
+def mtp_draft_weight(name: str) -> bool:
+    """Select checkpoint tensors consumed by the DSV4 draft loader."""
+    return name.startswith("mtp.") or name in {"embed.weight", "head.weight"}
+
+
+def mtp_main_weight(name: str) -> bool:
+    return not name.startswith("mtp.")
+
+
 def get_hf_per_tensor(
     model_parts,
     sd_adapter,
@@ -245,14 +254,14 @@ def get_hf_per_tensor(
     yield_experts_on_all_ranks=False,
     use_block_mx_quant: bool = False,
     cpu_snapshot=None,
-) -> Callable[[], Iterator[tuple[str, torch.Tensor]]]:
+) -> Callable[..., Iterator[tuple[str, torch.Tensor]]]:
     """Return a reusable HF weight factory; all ranks must consume each iterator.
 
     Use either a uniform ``param_dtype`` or collected per-parameter FSDP dtypes.
     """
     format_tensors = iter_block_mx_tensors if use_block_mx_quant else iter_named_tensors
 
-    def _iter_weights():
+    def _iter_weights(*, name_filter=None):
         ep_group, ep_size = _get_ep_group(parallel_dims)
         param_dtypes = param_dtype if param_dtype is not None else fsdp_param_dtypes
         if cpu_snapshot is not None:
@@ -276,6 +285,8 @@ def get_hf_per_tensor(
             if cpu_snapshot is None and ep_group is None and sd_adapter is not None:
                 chunk = sd_adapter.to_hf(chunk)
             for name, param in chunk.items():
+                if name_filter is not None and not name_filter(name):
+                    continue
                 if ep_group is not None and ".experts." in name:
                     expert_params.append((name, param))
                     continue
@@ -292,7 +303,10 @@ def get_hf_per_tensor(
                 expert_params.clear()
             del chunk
 
-        if tied_embedding is not None and not saw_lm_head:
+        if (
+            tied_embedding is not None and not saw_lm_head
+            and (name_filter is None or name_filter("lm_head.weight"))
+        ):
             if cpu_snapshot is not None:
                 tied_embedding = _get_export_tensors(tied_embedding, device)
             yield from format_tensors("lm_head.weight", tied_embedding)

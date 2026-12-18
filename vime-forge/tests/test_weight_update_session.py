@@ -18,12 +18,27 @@ NUM_GPUS = 0
 
 
 @pytest.fixture
-def weight_update():
-    # Import the updater without running TorchTitan's NPU package initializer.
-    source = Path(__file__).resolve().parents[1] / (
-        "vime/backends/torchtitan_utils/update_weight/update_weight_from_tensor.py"
+def weight_package(monkeypatch):
+    root_package = "staged_torch_weights_under_test"
+    package = f"{root_package}.update_weight"
+    source = Path(__file__).resolve().parents[1] / "vime/backends/torchtitan_utils/update_weight"
+    root = ModuleType(root_package)
+    root.__path__ = [str(source.parent)]
+    monkeypatch.setitem(sys.modules, root_package, root)
+    parent = ModuleType(package)
+    parent.__path__ = [str(source)]
+    parent.__spec__ = ModuleSpec(package, loader=None, is_package=True)
+    monkeypatch.setitem(sys.modules, package, parent)
+    return package, source
+
+
+@pytest.fixture
+def weight_update(weight_package):
+    # Resolve relative imports without running TorchTitan's NPU package initializer.
+    package, source = weight_package
+    spec = spec_from_file_location(
+        f"{package}.update_weight_from_tensor", source / "update_weight_from_tensor.py"
     )
-    spec = spec_from_file_location("torchtitan_ipc_updater_under_test", source)
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -133,17 +148,8 @@ def test_packed_ipc_keeps_layer_order_and_bounds_buckets(weight_update, prefix):
 
 
 @pytest.fixture
-def weight_common(monkeypatch):
-    root_package = "staged_torch_weights_under_test"
-    package = f"{root_package}.update_weight"
-    source = Path(__file__).resolve().parents[1] / "vime/backends/torchtitan_utils/update_weight"
-    root = ModuleType(root_package)
-    root.__path__ = [str(source.parent)]
-    monkeypatch.setitem(sys.modules, root_package, root)
-    parent = ModuleType(package)
-    parent.__path__ = [str(source)]
-    parent.__spec__ = ModuleSpec(package, loader=None, is_package=True)
-    monkeypatch.setitem(sys.modules, package, parent)
+def weight_common(weight_package, monkeypatch):
+    package, source = weight_package
     spec = spec_from_file_location(f"{package}.common", source / "common.py")
     module = module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)

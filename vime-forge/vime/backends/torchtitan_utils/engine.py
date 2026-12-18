@@ -52,7 +52,8 @@ from vime.utils.routing_replay import apply_routing_replay_patch
 from . import checkpoint as ckpt
 from ._titan_compat import assert_model_matches_checkpoint, enable_fsdp_gradient_division
 from .data import get_batch, get_packed_lengths, packed_row_alignment, restore_global_response_fields
-from .loss import iter_opd_logits, loss_function
+from .loss import iter_opd_logits, loss_function, loss_function_with_mtp
+from .mtp import build_packed_next_token_labels, resolve_mtp_labels
 from .multimodal import assert_vision_parallelism, vision_input_builder
 from .quantization import apply_training_quantization, validate_quantized_model
 from .update_weight.common import _collect_fsdp_param_dtypes, get_hf_per_tensor
@@ -246,6 +247,7 @@ class TitanEngine:
 
         # After the overrides, so the dumped config is the one that gets built.
         layers = getattr(model_config, "layers", ())
+        self.num_mtp_layers = len(getattr(model_config, "mtp_layers", None) or ())
         has_delta_net = any(getattr(layer, "delta_net", None) is not None for layer in layers)
         self.sequence_padding_multiple = 64 if has_delta_net else 1
         has_engram = any(getattr(layer, "engram", None) is not None for layer in layers)
@@ -272,8 +274,10 @@ class TitanEngine:
 
         # vime: forward hooks on the router modules.
         if getattr(args, "use_routing_replay", False):
+            # DSV4's separate mtp_layers run their own routers. Rollout records only model.layers.
+            replay_layers = model.layers if self.num_mtp_layers else model
             apply_routing_replay_patch(
-                model, mask_placeholder_scores=getattr(args, "use_rollout_routing_replay", False)
+                replay_layers, mask_placeholder_scores=getattr(args, "use_rollout_routing_replay", False)
             )
 
         model = model_spec.parallelize_fn(
@@ -383,6 +387,10 @@ class TitanEngine:
         """
         pd = self.parallel_dims
         assert pd.pp == 1, f"torchtitan backend does not support pipeline parallelism (pp={pd.pp})."
+        if self.num_mtp_layers > 1:
+            raise ValueError(f"TorchTitan supports D=1 MTP only, recipe has {self.num_mtp_layers} MTP layers.")
+        if (self.num_mtp_layers > 0) != self.args.enable_mtp_training:
+            raise ValueError("--enable-mtp-training and the selected recipe must agree on whether to use MTP")
         backend = config.parallelism.spmd_backend
         if pd.cp > 1:
             assert config.parallelism.context_parallel_load_balancer is None, (
@@ -474,7 +482,16 @@ class TitanEngine:
 
     # -- forward / training ------------------------------------------------------------------
 
-    def _forward(self, batch):
+    def _normalize_logits(self, logits):
+        """Remove the packed batch dimension while preserving CP rows and TP vocabulary shards."""
+        if isinstance(logits, DTensor):
+            if self.parallel_dims.cp_enabled and self.config.parallelism.spmd_backend == "spmd_types":
+                logits = logits.to_local()
+            elif not self._vocab_parallel:
+                logits = logits.full_tensor()
+        return logits.squeeze(0)
+
+    def _forward(self, batch, **extra_model_kwargs):
         """One packed micro-batch through the model: flat [T] tokens -> logits [T, V].
 
         The batch dimension the pinned torchtitan expects is added and removed here and nowhere
@@ -487,16 +504,29 @@ class TitanEngine:
         """
         tokens = batch["packed_ids"].unsqueeze(0)
         positions = batch["position_ids"].unsqueeze(0)
-        return self._forward_model(tokens, positions, **(batch.get("multimodal_kwargs") or {})).squeeze(0)
+        outputs, mtp_labels = self._forward_model(
+            tokens, positions, **(batch.get("multimodal_kwargs") or {}), **extra_model_kwargs
+        )
+        if mtp_labels is not None:
+            main, draft = outputs
+            return self._normalize_logits(main), self._normalize_logits(draft), mtp_labels
+        # Reference and old-policy forwards only consume the verifier head.
+        if isinstance(outputs, (list, tuple)):
+            outputs = outputs[0]
+        return self._normalize_logits(outputs), None, None
 
     def _forward_model(self, tokens, positions, **extra_model_kwargs):
         """Run the model after constructing the attention metadata for packed tokens."""
         model = self.model_parts[0]
         preprocess_inputs = getattr(model, "preprocess_inputs", None)
         has_preprocessor = callable(preprocess_inputs)
+        packed_labels = extra_model_kwargs.pop("packed_next_token_labels", None)
+        next_token_labels = None
         if has_preprocessor:
-            tokens, _, model_kwargs = preprocess_inputs(
-                {"input": tokens, "positions": positions}, torch.zeros_like(tokens),
+            # CP needs global targets before the model shards the packed sequence.
+            tokens, next_token_labels, model_kwargs = preprocess_inputs(
+                {"input": tokens, "positions": positions},
+                packed_labels if packed_labels is not None else torch.zeros_like(tokens),
                 parallel_dims=self.parallel_dims, device=self.device, parallelism=self.config.parallelism,
             )
         else:
@@ -529,15 +559,12 @@ class TitanEngine:
         # assert_vision_parallelism to reject CP>1 and spmd_types for vision runs.
         model_kwargs.update(extra_model_kwargs)
         logits = model(tokens, **model_kwargs)
-        if isinstance(logits, DTensor):
-            # CP leaves the sequence dimension sharded. Gathering it here
-            # would make cp_response_index_spans address the wrong rows; TP keeps
-            # its vocab-sharded DTensor for the loss helper to_local().
-            if self.parallel_dims.cp > 1 and self.config.parallelism.spmd_backend == "spmd_types":
-                logits = logits.to_local()
-            elif not self._vocab_parallel:
-                logits = logits.full_tensor()
-        return logits
+        mtp_labels = None
+        if packed_labels is not None:
+            mtp_labels = resolve_mtp_labels(
+                logits, tokens, None if self.parallel_dims.cp_enabled else next_token_labels, model_kwargs
+            )
+        return logits, mtp_labels
 
     def forward_only(self, per_microbatch_fn, data_iterator, num_microbatches, *, store_prefix=""):
         """no_grad micro-batch forward, collecting per-sample results (e.g. log_probs).
@@ -571,11 +598,12 @@ class TitanEngine:
             for _ in range(sum(num_microbatches)):
                 batch = get_batch(
                     args, data_iterator[0], self.parallel_dims, self.device,
+                    num_mtp_layers=self.num_mtp_layers,
                     sequence_padding_multiple=self.sequence_padding_multiple,
                     mm_build=self._mm_build,
                 )
                 with self.train_context():
-                    logits = self._forward(batch)
+                    logits, _, _ = self._forward(batch)
                     out = per_microbatch_fn(
                         args, logits, batch, self._tp_group,
                         with_entropy=False, vocab_parallel=self._vocab_parallel,
@@ -620,7 +648,7 @@ class TitanEngine:
 
         Returns (grad_norm, metric_keys, metric_sums), aggregated across mb/DP by the caller.
 
-        todo: MTP / PP combined-1f1b not supported
+        Pipeline parallelism is not supported.
         """
         args = self.args
         for m in self.model_parts:
@@ -636,10 +664,10 @@ class TitanEngine:
             )
 
         metric_keys, metric_sums = None, None
-
         for _ in range(num_microbatches):
             batch = get_batch(
                 args, data_iterator[0], self.parallel_dims, self.device,
+                num_mtp_layers=self.num_mtp_layers,
                 sequence_padding_multiple=self.sequence_padding_multiple,
                 mm_build=self._mm_build,
             )
@@ -647,7 +675,7 @@ class TitanEngine:
 
             if opd_teacher_context is not None:
                 with ptl.perf_span(args, name="opd_prepare_targets"), opd_teacher_context(), self.train_context():
-                    batch["opd_teacher_logits"] = list(iter_opd_logits(self._forward(batch), batch))
+                    batch["opd_teacher_logits"] = list(iter_opd_logits(self._forward(batch)[0], batch))
 
             # On entry to train_one_step, stage = replay_backward (set by actor.py).
             # The forward pass must use replay_forward (the hook calls pop_forward, advancing the
@@ -659,7 +687,8 @@ class TitanEngine:
                 os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
 
             with self.train_context():
-                logits = self._forward(batch)
+                packed_labels = build_packed_next_token_labels(batch) if self.num_mtp_layers else None
+                logits, mtp_logits, mtp_labels = self._forward(batch, packed_next_token_labels=packed_labels)
 
                 # After forward, restore stage = replay_backward so the AC recompute in backward
                 # pops from the backward cursor.
@@ -670,13 +699,19 @@ class TitanEngine:
                     clear_memory()
 
                 # loss_function applies loss * dp_size / divisor internally; call backward() directly.
-                loss, mb_metrics = loss_function(
-                    args, logits, batch, self._tp_group,
-                    vocab_parallel=self._vocab_parallel,
-                    divisor=divisor,
-                    dp_size=self.dp_size,
-                )
-                del logits  # lets backward free the [T,V] buffer as it goes
+                if self.num_mtp_layers:
+                    loss, mb_metrics = loss_function_with_mtp(
+                        args, logits, mtp_logits, batch, self._tp_group, mtp_labels=mtp_labels,
+                        vocab_parallel=self._vocab_parallel, divisor=divisor, dp_size=self.dp_size,
+                    )
+                else:
+                    loss, mb_metrics = loss_function(
+                        args, logits, batch, self._tp_group,
+                        vocab_parallel=self._vocab_parallel,
+                        divisor=divisor,
+                        dp_size=self.dp_size,
+                    )
+                del logits, mtp_logits, mtp_labels  # Release both heads before backward.
                 if getattr(args, "fine_grained_memory_cleanup", False):
                     clear_memory()
                 loss.backward()

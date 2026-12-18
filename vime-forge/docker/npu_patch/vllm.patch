@@ -8,24 +8,24 @@ index 9e75a24..48dbfdd 100644
  - `POST /abort_requests` - Abort in-flight requests without pausing the scheduler (send `{}` to abort all, or `{"request_ids": [...]}`)
 +- `POST /update_weight_version` - Set the `weight_version` label without changing weights (send `{"new_version": "v8"}`)
  - `GET /weight_info` - Return the latest committed `weight_version`
- 
+
  !!! note "Data Parallelism"
 -    When using data parallelism with vLLM's **internal load balancer** (i.e. `data_parallel_backend="ray"`), pause and resume are handled automatically across all DP ranks -- a single call is sufficient. When using an **external load balancer** (i.e. multiple independent vLLM instances behind a proxy), you must send pause and resume requests to **every** engine instance individually before and after the weight update.
 +    When using data parallelism with vLLM's **internal load balancer** (i.e. `data_parallel_backend="ray"`), pause and resume are handled automatically across all DP ranks -- a single call is sufficient. When using an **external load balancer** (i.e. multiple independent vLLM instances behind a proxy), you must send pause and resume requests to **every** engine instance individually before and after the weight update, and set the weight version on every instance too.
- 
+
  ## Typical Async RL Flow
- 
+
 @@ -54,12 +55,27 @@ A typical async RL loop with weight syncing looks like this:
- 
+
  1. Start generating rollouts from the current policy
  2. Once trainer has new weights to update to, pause generation with `mode="keep"`
 -3. Sync the updated weights from the trainer to the inference engine (see [Weight Transfer](weight_transfer/README.md))
 +3. Sync the updated weights from the trainer to the inference engine (see [Weight Transfer](weight_transfer/README.md)) and set their weight version
  4. Resume generation -- in-flight requests continue with the new weights
  5. Repeat
- 
+
  The key insight is that requests paused with `mode="keep"` will produce tokens from the **old** weights before the pause and tokens from the **new** weights after resume. The `clear_cache` parameter controls whether the KV cache is invalidated during the pause. When `clear_cache=True`, previously cached key-value entries are discarded, so all tokens generated after resume will be computed entirely with the new weights. When `clear_cache=False`, existing KV cache entries are retained, meaning some tokens in context may still reflect the old weights (stale KV cache).
- 
+
 +## Weight Versions in Outputs
 +
 +To tell which tokens came from which weights, set a weight-version label while generation is paused, after the new weights are loaded: pass `weight_version` to `finish_weight_update`, or call `update_weight_version` (`POST /update_weight_version` over HTTP). Labels are strings you choose, such as the trainer step; vLLM doesn't order or check them.
@@ -42,7 +42,7 @@ index 9e75a24..48dbfdd 100644
 +The offsets cover the whole output, so with streamed delta outputs, collect the tokens before slicing. `/inference/v1/generate` returns the same list on each choice; for SSE streams, the spans are sent on the final chunk only.
 +
  ## Example
- 
+
  The [async RLHF example](../../examples/rl/rlhf_async_new_apis.py) demonstrates this pattern with `vllm.AsyncLLMEngine`, NCCL weight transfer, and mid-flight pause/resume with validation.
 diff --git a/examples/rl/rlhf_async_new_apis.py b/examples/rl/rlhf_async_new_apis.py
 index ea70999..ac15170 100644
@@ -65,15 +65,15 @@ index ea70999..ac15170 100644
  PAUSE_TOKEN_THRESHOLD = 10
 +WEIGHT_VERSION_V2 = "v2"
  ATTN_BACKEND = "TRITON_ATTN" if current_platform.is_rocm() else "FLASH_ATTN"
- 
- 
+
+
 @@ -78,44 +79,27 @@ class MyLLM(vllm.AsyncLLMEngine):
              log_requests=engine_args.enable_log_requests,
              log_stats=not engine_args.disable_log_stats,
          )
 -        self._generation_paused = False
          self._request_pause_flag = False
- 
+
      async def do_generate(
          self, prompt_token_ids: list[int], sampling_params: vllm.SamplingParams
 -    ) -> tuple[vllm.RequestOutput, int]:
@@ -105,7 +105,7 @@ index ea70999..ac15170 100644
 -            prev_token_count = cur_token_count
 -        return output, pause_token_index
 +        return output
- 
+
      async def pause_after_n_tokens(self):
          """Wait for any request to set the pause flag, then pause."""
          while not self._request_pause_flag:
@@ -113,16 +113,16 @@ index ea70999..ac15170 100644
          await super().pause_generation(mode="keep")
 -        await asyncio.sleep(5)
 -        self._generation_paused = True
- 
- 
+
+
  @ray.remote(num_gpus=1)
 @@ -263,9 +247,18 @@ gen_futures = [
  ray.get(llm.pause_after_n_tokens.remote())
- 
+
  ray.get(train_model.broadcast_weights.remote())
 +# Label the new weights before resuming generation.
 +ray.get(llm.update_weight_version.remote(WEIGHT_VERSION_V2))
- 
+
  ray.get(llm.resume_generation.remote())
 -results = ray.get(gen_futures)
 +results = []
@@ -133,11 +133,11 @@ index ea70999..ac15170 100644
 +        len(completion.token_ids),
 +    )
 +    results.append((output, pause_idx))
- 
+
  for i, (output, pause_idx) in enumerate(results):
      all_token_ids = list(output.outputs[0].token_ids)
 @@ -327,7 +320,7 @@ val_results = ray.get(val_futures)
- 
+
  num_pass = 0
  num_total = len(results)
 -for i, ((output, pause_idx), (val_output, _)) in enumerate(zip(results, val_results)):
@@ -183,7 +183,7 @@ index 85de8c4..8737e7b 100644
 +    #[serde(default)]
 +    pub cache_salt: Option<String>,
  }
- 
+
  impl EngineCoreOutput {
 @@ -179,6 +182,9 @@ struct WireEngineCoreOutputs {
      /// wave needs to start in other engines.
@@ -193,12 +193,12 @@ index 85de8c4..8737e7b 100644
 +    #[serde(default)]
 +    weight_version: Option<String>,
  }
- 
+
  /// Data-parallel control notifications multiplexed through `EngineCoreOutputs`.
 @@ -376,6 +382,27 @@ mod tests {
      use crate::protocol::output::EngineCoreOutput;
      use crate::protocol::{decode_msgpack, encode_msgpack};
- 
+
 +    #[test]
 +    fn engine_core_output_decodes_optional_cache_salt() {
 +        use serde_json::{Value, json};
@@ -252,8 +252,8 @@ index 20cec81..4d80109 100755
      wave_complete: int | None = None
      start_wave: int | None = None
 +    weight_version: str | None = None
- 
- 
+
+
  request = EngineCoreRequest(
 @@ -205,6 +206,7 @@ outputs = EngineCoreOutputs(
          )
@@ -261,7 +261,7 @@ index 20cec81..4d80109 100755
      finished_requests={"req-1"},
 +    weight_version="v7",
  )
- 
+
  sampling_mask_wire = [
 diff --git a/tests/config/test_watchdog_config.py b/tests/config/test_watchdog_config.py
 new file mode 100644
@@ -328,7 +328,7 @@ index d9ae424..752f6c5 100644
 +++ b/tests/entrypoints/scale_out/token_in_token_out/test_generate_stream.py
 @@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
  import pytest
- 
+
  from vllm.config.multimodal import MultiModalConfig
 -from vllm.entrypoints.generate.base.protocol import StreamOptions
 +from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata, StreamOptions
@@ -346,8 +346,8 @@ index d9ae424..752f6c5 100644
  from vllm.sampling_params import SamplingParams
 @@ -651,6 +651,42 @@ async def test_stream_zero_token_completion_emits_no_chunk_by_default():
      assert parsed[-1] == "[DONE]"
- 
- 
+
+
 +@pytest.mark.asyncio
 +async def test_stream_abort_delivers_weight_versions_in_empty_terminal_delta():
 +    async def results():
@@ -444,8 +444,8 @@ index b4a544d..5164cf1 100644
 +        _validate_kernel_tensor_compatibility(
 +            torch.empty(3, dtype=torch.int32), kernel, "router_map"
 +        )
- 
- 
+
+
  class _ReloadableMMEncoderAttention(MMEncoderAttention):
 diff --git a/tests/utils_/test_watch_dog.py b/tests/utils_/test_watch_dog.py
 new file mode 100644
@@ -873,9 +873,9 @@ index f578aae..0f687da 100644
      state.spec_decode_metrics = None
 +    state.weight_version_starts = []
 +    state.cache_salt = None
- 
+
      output = state._new_completion_output([], None, None)
- 
+
 @@ -1448,3 +1456,82 @@ def test_abort_requests(runner: str, abort_by: str, dummy_test_vectors):
              output_processor.abort_requests([request.request_id], internal=True)
          else:
@@ -964,9 +964,9 @@ index 72e3e4e..a73fc86 100644
 --- a/tests/v1/engine/test_parallel_sampling.py
 +++ b/tests/v1/engine/test_parallel_sampling.py
 @@ -3,7 +3,11 @@
- 
+
  from copy import copy
- 
+
 +import pytest
 +
  from vllm import SamplingParams
@@ -977,8 +977,8 @@ index 72e3e4e..a73fc86 100644
  from vllm.v1.engine import EngineCoreRequest
 @@ -84,6 +88,48 @@ def test_parallel_sampling_child_requests_preserve_session_id() -> None:
          assert child_request.session_id == "session-1"
- 
- 
+
+
 +@pytest.mark.parametrize(
 +    ("connector", "children", "rejects"),
 +    [
@@ -1030,7 +1030,7 @@ index 0b346ef..a32cf0f 100644
 +++ b/tests/v1/engine/test_startup_watch_processes.py
 @@ -9,6 +9,7 @@ import pytest
  import zmq
- 
+
  import vllm.platforms as platforms
 +from vllm.config import WatchdogConfig
  from vllm.v1.engine import core as core_module
@@ -1055,7 +1055,7 @@ index 0b346ef..a32cf0f 100644
 +        # from its fatal-error handler.
 +        _send_engine_dead=lambda: None,
      )
- 
+
      def run_busy_loop():
 diff --git a/tests/v1/executor/test_multiproc_executor.py b/tests/v1/executor/test_multiproc_executor.py
 index 4ebaba5..6e0df7d 100644
@@ -1066,9 +1066,9 @@ index 4ebaba5..6e0df7d 100644
  from types import SimpleNamespace
  from typing import Any
 +from unittest.mock import MagicMock, patch
- 
+
  import pytest
- 
+
 @@ -43,7 +44,6 @@ def test_worker_rpc_payload_released_before_next_dequeue():
      worker_proc.rank = 0
      worker_proc.worker = SimpleNamespace(consume=lambda payload: payload)
@@ -1076,14 +1076,14 @@ index 4ebaba5..6e0df7d 100644
 -
      with pytest.raises(_ExitWorkerLoop):
          worker_proc.worker_busy_loop()
- 
+
 @@ -59,9 +59,31 @@ def test_execute_worker_rpc_returns_worker_exception():
      worker_proc.worker = SimpleNamespace(fail=fail)
      outputs: list[Any] = []
      worker_proc.handle_output = outputs.append
 -
      worker_proc._execute_worker_rpc(("fail", (), {}, None))
- 
+
      assert len(outputs) == 1
      assert isinstance(outputs[0], RuntimeError)
      assert str(outputs[0]) == "test error"
@@ -1121,7 +1121,7 @@ index ff2ba04..5e00047 100644
 +from vllm.config.watchdog_config import WatchdogConfig
  from vllm.config.watermarking import WatermarkConfig
  from vllm.config.weight_transfer import WeightTransferConfig
- 
+
 @@ -147,6 +148,7 @@ __all__ = [
      "get_current_vllm_config_or_none",
      "set_current_vllm_config",
@@ -1144,7 +1144,7 @@ index 9bd8987..4e4a6df 100644
 +    KV connectors must explicitly support the source namespace binding."""
      prefix_caching_hash_algo: PrefixCachingHashAlgo = "sha256"
      """Set the hash algorithm for prefix caching:
- 
+
 @@ -264,6 +268,7 @@ class CacheConfig:
              "is_attention_free",
              "num_gpu_blocks_override",
@@ -1164,11 +1164,11 @@ index 8e08469..3e6c94b 100644
 +from .watchdog_config import WatchdogConfig
  from .watermarking import WatermarkConfig
  from .weight_transfer import WeightTransferConfig
- 
+
 @@ -453,6 +454,9 @@ class VllmConfig:
      weight_transfer_config: WeightTransferConfig | None = None
      """The configurations for weight transfer during RL training."""
- 
+
 +    watchdog_config: WatchdogConfig = Field(default_factory=WatchdogConfig)
 +    """Configuration for the stack-dump watchdog."""
 +
@@ -1178,7 +1178,7 @@ index 8e08469..3e6c94b 100644
 @@ -1294,18 +1298,20 @@ class VllmConfig:
                      "parallelism (DCP > 1 or PCP > 1)."
                  )
- 
+
 -            # Incompatible with any KV connector — covers both PD disaggregation
 -            # (kv_producer/kv_consumer: routing captured on P can't reach D) and
 -            # single-instance KV offload/sharing (kv_both: slot_mapping semantics
@@ -1203,7 +1203,7 @@ index 8e08469..3e6c94b 100644
 +                    "--enable-return-routed-experts is incompatible with "
 +                    "kv_role='kv_both' KV sharing/offload."
                  )
- 
+
          if (
 diff --git a/vllm/config/watchdog_config.py b/vllm/config/watchdog_config.py
 new file mode 100644
@@ -1250,9 +1250,9 @@ index 6caacea..1b68ec1 100644
 --- a/vllm/distributed/device_communicators/shm_broadcast.py
 +++ b/vllm/distributed/device_communicators/shm_broadcast.py
 @@ -43,7 +43,6 @@ from vllm.utils.network_utils import (
- 
+
  logger = init_logger(__name__)
- 
+
 -
  SPINLOOP_EXT_ENABLED = False
  if envs.VLLM_USE_SPINLOOP_EXT:
@@ -1260,7 +1260,7 @@ index 6caacea..1b68ec1 100644
 @@ -757,6 +756,46 @@ class MessageQueue:
                      return True
              return False
- 
+
 +    def _wait_until_readable(
 +        self,
 +        metadata_buffer,
@@ -1352,7 +1352,7 @@ index c973748..baadd98 100644
 @@ -569,6 +569,15 @@ class KVConnectorBase_V1(ABC):
          """
          return
- 
+
 +    def on_request_cache_salt_changed(self, request: "Request") -> None:
 +        """Invalidate an unstarted request's cached lookup state.
 +
@@ -1386,9 +1386,9 @@ index b420e84..9c933be 100644
          CacheConfig.prefix_caching_hash_algo
      )
 @@ -780,6 +782,8 @@ class EngineArgs:
- 
+
      shutdown_timeout: int = 0
- 
+
 +    watchdog_config: WatchdogConfig = get_field(VllmConfig, "watchdog_config")
 +
      weight_transfer_config: WeightTransferConfig | None = get_field(
@@ -1397,12 +1397,12 @@ index b420e84..9c933be 100644
 @@ -827,6 +831,9 @@ class EngineArgs:
          if isinstance(self.ir_op_priority, dict):
              self.ir_op_priority = IrOpPriorityConfig(**self.ir_op_priority)
- 
+
 +        if isinstance(self.watchdog_config, dict):
 +            self.watchdog_config = WatchdogConfig(**self.watchdog_config)
 +
          from vllm.config.quantization import resolve_quantization_config
- 
+
          self.quantization_config = resolve_quantization_config(
 @@ -1283,6 +1290,10 @@ class EngineArgs:
                  "default": None,
@@ -1438,7 +1438,7 @@ index b420e84..9c933be 100644
 +            watchdog_config=self.watchdog_config,
              shutdown_timeout=self.shutdown_timeout,
          )
- 
+
 diff --git a/vllm/engine/protocol.py b/vllm/engine/protocol.py
 index 63f6970..f9ea7bd 100644
 --- a/vllm/engine/protocol.py
@@ -1446,7 +1446,7 @@ index 63f6970..f9ea7bd 100644
 @@ -152,6 +152,11 @@ class EngineClient(ABC):
          """Raise if unhealthy"""
          ...
- 
+
 +    @abstractmethod
 +    async def check_health_generate(self, timeout: float = 20.0) -> None:
 +        """Require a scheduler or inference response, not just a live frontend."""
@@ -1458,7 +1458,7 @@ index 63f6970..f9ea7bd 100644
 @@ -273,6 +278,10 @@ class EngineClient(ABC):
          """Initialize weight transfer for RL training."""
          raise NotImplementedError
- 
+
 +    async def shutdown_weight_transfer_engine(self) -> None:
 +        """Release the trainer connection without stopping inference."""
 +        raise NotImplementedError
@@ -1475,23 +1475,36 @@ index 2fc707c..9d4c25c 100644
      with_cancellation,
  )
 -from vllm.logger import init_logger
- 
+
  from ...serve.engine.protocol import ErrorResponse
  from .protocol import (
 @@ -25,8 +24,6 @@ from .protocol import (
  )
  from .serving import ServingTokens
- 
+
 -logger = init_logger(__name__)
 -
- 
+
  def tokenization(request: Request) -> ServingTokenization:
      return request.app.state.serving_tokenization
 diff --git a/vllm/entrypoints/scale_out/token_in_token_out/protocol.py b/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
-index be8130e..e3b4c09 100644
+index be8130e..9063967 100644
 --- a/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
 +++ b/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
-@@ -23,6 +23,7 @@ from vllm.entrypoints.openai.completion.protocol import (
+@@ -11,7 +11,11 @@ from pydantic import (
+ )
+
+ from vllm.config import ModelConfig
+-from vllm.entrypoints.generate.base.protocol import StreamOptions, validate_cache_salt
++from vllm.entrypoints.generate.base.protocol import (
++    PerRequestMetrics,
++    StreamOptions,
++    validate_cache_salt,
++)
+ from vllm.entrypoints.openai.chat_completion.protocol import (
+     ChatCompletionLogProbs,
+     ChatCompletionRequest,
+@@ -23,6 +27,7 @@ from vllm.entrypoints.openai.completion.protocol import (
  )
  from vllm.entrypoints.serve.engine.protocol import UsageInfo
  from vllm.logprobs import Logprob
@@ -1499,7 +1512,7 @@ index be8130e..e3b4c09 100644
  from vllm.renderers import TokenizeParams
  from vllm.sampling_params import SamplingParams
  from vllm.utils import random_uuid
-@@ -336,6 +337,9 @@ class GenerateResponseChoice(BaseModel):
+@@ -336,6 +341,9 @@ class GenerateResponseChoice(BaseModel):
      # ``None`` if (a) the request was aborted before any forward pass,
      # or (b) ``enable_return_routed_experts`` is off server-side.
      routed_experts: str | None = None
@@ -1507,9 +1520,9 @@ index be8130e..e3b4c09 100644
 +    weight_versions: list[WeightVersionSpan] | None = None
 +    cache_salt: str | None = None
      sampling_mask: list[list[int]] | None = None
- 
+
      @field_validator("token_ids")
-@@ -352,6 +356,9 @@ class GenerateResponseStreamChoice(BaseModel):
+@@ -352,6 +360,9 @@ class GenerateResponseStreamChoice(BaseModel):
      finish_reason: str | None = None
      token_ids: list[int] | None = None
      routed_experts: str | None = None
@@ -1517,15 +1530,46 @@ index be8130e..e3b4c09 100644
 +    weight_versions: list[WeightVersionSpan] | None = None
 +    cache_salt: str | None = None
      sampling_mask: list[list[int]] | None = None
- 
- 
+
+
+@@ -366,6 +377,7 @@ class GenerateStreamResponse(BaseModel):
+     )
+     choices: list[GenerateResponseStreamChoice]
+     usage: UsageInfo | None = Field(default=None)
++    metrics: PerRequestMetrics | None = None
+     prompt_token_ids: list[int] | None = None
+     mm_placeholders: dict[str, list[PlaceholderRangeInfo]] | None = None
+
+@@ -383,6 +395,7 @@ class GenerateResponse(BaseModel):
+     created: int | None = None
+     choices: list[GenerateResponseChoice]
+     usage: UsageInfo | None = Field(default=None)
++    metrics: PerRequestMetrics | None = None
+     prompt_logprobs: list[dict[int, Logprob] | None] | None = None
+     prompt_token_ids: list[int] | None = None
+     mm_placeholders: dict[str, list[PlaceholderRangeInfo]] | None = None
 diff --git a/vllm/entrypoints/scale_out/token_in_token_out/serving.py b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
-index a8a2804..f67ddbd 100644
+index a8a2804..2ff75af 100644
 --- a/vllm/entrypoints/scale_out/token_in_token_out/serving.py
 +++ b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
-@@ -128,6 +128,10 @@ class ServingTokens(GenerateBaseServing):
+@@ -12,9 +12,13 @@ from fastapi import Request
+
+ from vllm.engine.protocol import EngineClient
+ from vllm.entrypoints.chat_utils import AsyncMultiModalItemTracker
+-from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
++from vllm.entrypoints.generate.base.protocol import (
++    PerRequestMetrics,
++    RequestResponseMetadata,
++)
+ from vllm.entrypoints.generate.base.serving import (
+     GenerateBaseServing,
++    build_spec_decoding_metrics,
+     clamp_prompt_logprobs,
+ )
+ from vllm.entrypoints.openai.chat_completion.protocol import (
+@@ -128,6 +132,10 @@ class ServingTokens(GenerateBaseServing):
              raw_request.state.request_metadata = request_metadata
- 
+
          sampling_params = request.sampling_params
 +        if request.kv_transfer_params is not None:
 +            extra_args = dict(sampling_params.extra_args or {})
@@ -1534,7 +1578,7 @@ index a8a2804..f67ddbd 100644
          max_num_seqs = self.engine_client.vllm_config.scheduler_config.max_num_seqs
          if sampling_params.n > max_num_seqs:
              return self.create_error_response(
-@@ -336,6 +340,8 @@ class ServingTokens(GenerateBaseServing):
+@@ -336,6 +344,8 @@ class ServingTokens(GenerateBaseServing):
                  finish_reason=output.finish_reason if output.finish_reason else "stop",
                  token_ids=as_list(output.token_ids),
                  routed_experts=routed_experts_b64,
@@ -1542,11 +1586,54 @@ index a8a2804..f67ddbd 100644
 +                cache_salt=output.cache_salt,
                  sampling_mask=sampling_mask,
              )
- 
-@@ -439,10 +445,13 @@ class ServingTokens(GenerateBaseServing):
+
+@@ -362,6 +372,9 @@ class ServingTokens(GenerateBaseServing):
+             )
+
+         request_metadata.final_usage_info = usage
++        spec_stats = (
++            build_spec_decoding_metrics(final_res) if sampling_params.n == 1 else None
++        )
+
+         response = GenerateResponse(
+             request_id=request_id,
+@@ -369,6 +382,11 @@ class ServingTokens(GenerateBaseServing):
+             model=model_name,
+             choices=choices,
+             usage=usage,
++            metrics=(
++                PerRequestMetrics(speculative_decoding=spec_stats)
++                if spec_stats is not None
++                else None
++            ),
+             prompt_logprobs=clamp_prompt_logprobs(final_res.prompt_logprobs),
+             prompt_token_ids=(
+                 final_res.prompt_token_ids if request.return_token_ids else None
+@@ -412,6 +430,7 @@ class ServingTokens(GenerateBaseServing):
+         first_iteration = True
+         prompt_token_ids: list[int] | None = None
+         num_cached_tokens = None
++        per_request_metrics: PerRequestMetrics | None = None
+         sampling_params: SamplingParams = request.sampling_params
+
+         include_usage, include_continuous_usage = should_include_usage(
+@@ -420,6 +439,12 @@ class ServingTokens(GenerateBaseServing):
+
+         try:
+             async for res in result_generator:
++                if res.finished and sampling_params.n == 1:
++                    spec_stats = build_spec_decoding_metrics(res)
++                    if spec_stats is not None:
++                        per_request_metrics = PerRequestMetrics(
++                            speculative_decoding=spec_stats
++                        )
+                 if first_iteration:
+                     if res.prompt_token_ids is not None:
+                         num_prompt_tokens = len(res.prompt_token_ids)
+@@ -439,10 +464,13 @@ class ServingTokens(GenerateBaseServing):
                      finish_reason = output.finish_reason
                      self._raise_if_error(finish_reason, request_id)
- 
+
 -                    # Still emit a terminal empty chunk while prompt metadata
 -                    # is pending, so zero-token completions deliver it.
 +                    # An empty terminal chunk can carry the only weight-version
@@ -1559,8 +1646,8 @@ index a8a2804..f67ddbd 100644
 +                        )
                      ):
                          continue
- 
-@@ -472,6 +481,8 @@ class ServingTokens(GenerateBaseServing):
+
+@@ -472,6 +500,8 @@ class ServingTokens(GenerateBaseServing):
                                  finish_reason=finish_reason,
                                  token_ids=as_list(delta_token_ids),
                                  routed_experts=routed_experts_b64,
@@ -1569,14 +1656,42 @@ index a8a2804..f67ddbd 100644
                              )
                          ],
                      )
+@@ -486,10 +516,10 @@ class ServingTokens(GenerateBaseServing):
+                             total_tokens=(num_prompt_tokens + num_generated_tokens[i]),
+                         )
+
+-                    # Omit absent prompt metadata (Rust skips None fields).
++                    # Omit absent metadata (Rust skips None fields).
+                     exclude = {
+                         name
+-                        for name in ("prompt_token_ids", "mm_placeholders")
++                        for name in ("prompt_token_ids", "mm_placeholders", "metrics")
+                         if getattr(chunk, name) is None
+                     }
+                     yield f"data: {chunk.model_dump_json(exclude=exclude)}\n\n"
+@@ -506,11 +536,12 @@ class ServingTokens(GenerateBaseServing):
+                     cached_tokens=num_cached_tokens
+                 )
+
+-            if include_usage:
++            if include_usage or per_request_metrics is not None:
+                 final_chunk = GenerateStreamResponse(
+                     request_id=request_id,
+                     choices=[],
+-                    usage=final_usage_info,
++                    usage=final_usage_info if include_usage else None,
++                    metrics=per_request_metrics,
+                 )
+                 yield f"data: {final_chunk.model_dump_json(exclude_none=True)}\n\n"
+
 diff --git a/vllm/entrypoints/serve/dev/rlhf/api_router.py b/vllm/entrypoints/serve/dev/rlhf/api_router.py
 index 392fcf5..6a0b4ee 100644
 --- a/vllm/entrypoints/serve/dev/rlhf/api_router.py
 +++ b/vllm/entrypoints/serve/dev/rlhf/api_router.py
 @@ -172,6 +172,12 @@ async def init_weight_transfer_engine(raw_request: Request):
      return JSONResponse(content={"message": "Weight transfer initialized"})
- 
- 
+
+
 +@router.post("/shutdown_weight_transfer_engine")
 +async def shutdown_weight_transfer_engine(raw_request: Request):
 +    await engine_client(raw_request).shutdown_weight_transfer_engine()
@@ -1591,14 +1706,14 @@ index 5c0b2d1..8c7defd 100644
 --- a/vllm/entrypoints/serve/instrumentator/health.py
 +++ b/vllm/entrypoints/serve/instrumentator/health.py
 @@ -7,7 +7,7 @@ from fastapi.responses import Response
- 
+
  from vllm.engine.protocol import EngineClient
  from vllm.logger import init_logger
 -from vllm.v1.engine.exceptions import EngineDeadError
 +from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
- 
+
  logger = init_logger(__name__)
- 
+
 @@ -31,3 +31,17 @@ async def health(raw_request: Request) -> Response:
          return Response(status_code=200)
      except EngineDeadError:
@@ -1624,7 +1739,7 @@ index edd3e3b..6f9f9f4 100644
 @@ -387,11 +387,31 @@ class RoutedExpertsManager:
          """
          self.routed_experts_by_slot[slot_mapping] = data
- 
+
 +    def update_pending(
 +        self,
 +        request_id: str,
@@ -1652,7 +1767,7 @@ index edd3e3b..6f9f9f4 100644
 +        request_id: str | None = None,
      ) -> np.ndarray:
          """Read routed experts data for a completed / preempted request.
- 
+
 diff --git a/vllm/model_executor/model_loader/reload/layerwise.py b/vllm/model_executor/model_loader/reload/layerwise.py
 index 5a73738..2007017 100644
 --- a/vllm/model_executor/model_loader/reload/layerwise.py
@@ -1660,7 +1775,7 @@ index 5a73738..2007017 100644
 @@ -183,9 +183,20 @@ def make_online_process_loader(layer: torch.nn.Module, param_name: str) -> Calla
          bound_args = loader_signature.bind(*args, **kwargs)
          bound_args.apply_defaults()
- 
+
 -        # Buffer loaded weights, track loading progress
 -        info.loaded_weights.append((param_name, bound_args))
 +        loaded_weight = bound_args.arguments.get("loaded_weight")
@@ -1678,12 +1793,12 @@ index 5a73738..2007017 100644
 +            return ret
 +        info.loaded_weights.append((param_name, bound_args))
          info.load_numel += num_loaded
- 
+
          logger.debug(
 @@ -225,6 +236,58 @@ def make_online_process_loader(layer: torch.nn.Module, param_name: str) -> Calla
      return online_process_loader
- 
- 
+
+
 +def _normalize_loaded_weight_dtype(
 +    loaded_weight: torch.Tensor,
 +    expected_dtype: torch.dtype,
@@ -1745,8 +1860,8 @@ index 84b9fcc..dd846e0 100644
 +++ b/vllm/outputs.py
 @@ -29,6 +29,15 @@ class SamplingMask:
      token_ids: list[list[int]]
- 
- 
+
+
 +@dataclass
 +class WeightVersionSpan:
 +    """Output tokens `[start, end)` were sampled by weights labelled `version`."""
@@ -1768,7 +1883,7 @@ index 84b9fcc..dd846e0 100644
 +        cache_salt: KV namespace bound at the first scheduled prefill, allowing
 +            subsequent conversation turns to preserve the same namespace.
      """
- 
+
      index: int
 @@ -66,6 +79,8 @@ class CompletionOutput:
      lora_request: LoRARequest | None = None
@@ -1776,7 +1891,7 @@ index 84b9fcc..dd846e0 100644
      spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 +    weight_versions: list[WeightVersionSpan] | None = None
 +    cache_salt: str | None = None
- 
+
      def finished(self) -> bool:
          return self.finish_reason is not None
 @@ -192,6 +207,8 @@ class RequestOutput:
@@ -1793,9 +1908,9 @@ index bd5d981..0da13ae 100644
 --- a/vllm/platforms/interface.py
 +++ b/vllm/platforms/interface.py
 @@ -236,6 +236,12 @@ class Platform:
- 
+
          return cumem_available
- 
+
 +    @classmethod
 +    def get_routed_experts_manager_cls(cls):
 +        """Return the scheduler-side routed-experts manager for this platform."""
@@ -2003,6 +2118,71 @@ index 0000000..bfe7ce4
 +    _watch_dog = ThreadedWatchDog(name, watchdog_config, logger)
 +    _watch_dog.start()
 +    return _watch_dog
+diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+index afb03ac..dbda38f 100644
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -473,6 +473,17 @@ class KVCacheCoordinator(ABC):
+         for manager in self.single_type_managers:
+             manager.new_step_starts()
+
++    def defers_hit(
++        self, new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
++    ) -> bool:
++        """Whether any group must wait a step to take this hit."""
++        return any(
++            manager.defers_hit(blocks)
++            for manager, blocks in zip(
++                self.single_type_managers, new_computed_blocks, strict=True
++            )
++        )
++
+
+ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
+     """
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index 226da3a..e61af06 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -306,6 +306,7 @@ class KVCacheManager:
+             num_new_computed_tokens > 0
+             and self.enable_kv_cache_events
+             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
++            and not self.coordinator.defers_hit(computed_blocks)
+         ):
+             self.coordinator.emit_cached_block_events(request, computed_blocks)
+
+@@ -939,3 +940,7 @@ class KVCacheManager:
+     def new_step_starts(self) -> None:
+         """Notify the coordinator that a new step is starting."""
+         self.coordinator.new_step_starts()
++
++    def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
++        """Whether any group must wait a step to take this prefix-cache hit."""
++        return self.coordinator.defers_hit(new_computed_blocks.blocks)
+diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
+index 28478b6..f01f8ff 100644
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -1862,13 +1862,17 @@ def _promote_local_kv_cache_specs(
+             if target_cls is None:
+                 continue
+             assert isinstance(spec, AttentionSpec)
++            if not getattr(spec, "same_step_hits", True):
++                raise ValueError(
++                    "Cannot promote same_step_hits=False layers to full attention."
++                )
+             block_size = full_attention_block_size or spec.block_size
+             promoted_specs[layer_name] = replace_as(
+                 spec,
+                 target_cls,
+                 # Promoted specs allocate blocks for all tokens and never free
+                 # below the window, so the trailing-edge extension is moot.
+-                drop=("extra_retained_tokens",),
++                drop=("extra_retained_tokens", "same_step_hits"),
+                 block_size=block_size,
+                 page_size_padded=promoted_page_size_padded(spec, block_size),
+             )
 diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
 index 3a46fa4..8fd3dff 100644
 --- a/vllm/v1/core/sched/output.py
@@ -2024,11 +2204,11 @@ index 3a46fa4..8fd3dff 100644
 +    # another forward for the same request before the previous output is
 +    # consumed.
 +    routed_experts_block_ids: dict[str, list[int]] | None = None
- 
+
      @classmethod
      def make_empty(cls) -> "SchedulerOutput":
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index daf2b31..c065a6f 100644
+index daf2b31..99a3bc1 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
 @@ -72,6 +72,7 @@ from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
@@ -2036,9 +2216,9 @@ index daf2b31..c065a6f 100644
  from vllm.v1.structured_output import StructuredOutputManager
  from vllm.v1.utils import record_function_or_nullcontext
 +from vllm.platforms import current_platform
- 
+
  logger = init_logger(__name__)
- 
+
 @@ -89,6 +90,18 @@ class Scheduler(SchedulerInterface):
          log_stats: bool = False,
      ) -> None:
@@ -2059,9 +2239,9 @@ index daf2b31..c065a6f 100644
          self.cache_config = vllm_config.cache_config
          self.lora_config = vllm_config.lora_config
 @@ -172,6 +185,18 @@ class Scheduler(SchedulerInterface):
- 
+
              self.requires_kv_delivery = self.connector.requires_kv_delivery
- 
+
 +        if (
 +            self.weight_version_cache_salt
 +            and self.connector is not None
@@ -2080,7 +2260,7 @@ index daf2b31..c065a6f 100644
 @@ -395,15 +420,11 @@ class Scheduler(SchedulerInterface):
                  "(dcp_world_size > 1 or pcp_world_size > 1)"
              )
- 
+
 -            self.routed_experts_mgr = RoutedExpertsManager(
 +            mgr_cls = current_platform.get_routed_experts_manager_cls()
 +            self.routed_experts_mgr = mgr_cls(
@@ -2093,19 +2273,34 @@ index daf2b31..c065a6f 100644
 -            self._re_block_ids: dict[str, list[int]] = {}
 -
          self._pause_state: PauseState = PauseState.UNPAUSED
- 
+
          # In-flight requests still prefilling (prefill chunks + in-progress
 @@ -883,6 +904,9 @@ class Scheduler(SchedulerInterface):
                      step_skipped_waiting.prepend_request(request)
                      continue
- 
+
 +                if self.weight_version_cache_salt:
 +                    self._bind_weight_version_cache_salt(request)
 +
                  if (
                      request.num_stale_output_tokens > 0
                      and not request.drop_stale_output
-@@ -1261,6 +1285,8 @@ class Scheduler(SchedulerInterface):
+@@ -990,6 +1014,14 @@ class Scheduler(SchedulerInterface):
+                     )
+                     assert num_computed_tokens <= request.num_tokens
+
++                    if (
++                        num_new_local_computed_tokens > 0
++                        and self.kv_cache_manager.defers_hit(new_computed_blocks)
++                    ):
++                        request_queue.pop_request()
++                        step_skipped_waiting.prepend_request(request)
++                        continue
++
+                     # Skip request with pending mm encoding prefetches
+                     if self._ec_transfer_pending(request, num_computed_tokens):
+                         request_queue.pop_request()
+@@ -1261,6 +1293,8 @@ class Scheduler(SchedulerInterface):
                  num_scheduled_tokens[request_id] = num_new_tokens
                  token_budget -= num_new_tokens
                  input_budget -= num_new_tokens + draft_slots
@@ -2114,7 +2309,7 @@ index daf2b31..c065a6f 100644
                  request.status = RequestStatus.RUNNING
                  request.num_computed_tokens = num_computed_tokens
                  if pad_spec_decode:
-@@ -1530,6 +1556,13 @@ class Scheduler(SchedulerInterface):
+@@ -1530,6 +1564,13 @@ class Scheduler(SchedulerInterface):
          num_scheduled_tokens = scheduler_output.num_scheduled_tokens
          for req_id, num_scheduled_token in num_scheduled_tokens.items():
              request = self.requests[req_id]
@@ -2128,10 +2323,10 @@ index daf2b31..c065a6f 100644
              request.num_computed_tokens += num_scheduled_token
              request.num_in_flight_tokens += num_scheduled_token
              if self.defer_block_free:
-@@ -1545,21 +1578,16 @@ class Scheduler(SchedulerInterface):
+@@ -1545,21 +1586,16 @@ class Scheduler(SchedulerInterface):
              if not request.is_prefill_chunk:
                  self._inflight_prefills.discard(request)
- 
+
 -        # Snapshot block IDs for routed experts before forward starts.
 -        # A concurrent schedule() may preempt requests and free blocks
 -        # before update_from_output runs; the snapshot survives that.
@@ -2155,13 +2350,13 @@ index daf2b31..c065a6f 100644
 +                rid: self.kv_cache_manager.get_blocks(rid).get_block_ids()[gid].copy()
 +                for rid in num_scheduled_tokens
 +            }
- 
+
          # Clear the finished and preempted request IDs.
          # NOTE: We shouldn't just clear() here because it will also affect
-@@ -1567,6 +1595,39 @@ class Scheduler(SchedulerInterface):
+@@ -1567,6 +1603,39 @@ class Scheduler(SchedulerInterface):
          self.finished_req_ids = set()
          self.reset_preempted_req_ids = set()
- 
+
 +    def _get_routed_experts_prompt_start(
 +        self, request: Request, scheduler_output: SchedulerOutput
 +    ) -> int:
@@ -2198,10 +2393,10 @@ index daf2b31..c065a6f 100644
      def _update_request_as_session(
          self, session: Request, update: StreamingUpdate
      ) -> None:
-@@ -1915,11 +1976,9 @@ class Scheduler(SchedulerInterface):
+@@ -1915,11 +1984,9 @@ class Scheduler(SchedulerInterface):
                  )
              )
- 
+
 -        # Persist per-step routed experts into the scheduler-side slot
 -        # buffer (CPU->CPU fancy-index assign; ~few MB per step).
 -        # MUST precede the per-request routing reads below: stopped
@@ -2213,7 +2408,7 @@ index daf2b31..c065a6f 100644
          routing_data = None
          routing_offsets: dict[str, int] = {}
          if model_runner_output.routed_experts is not None:
-@@ -1968,7 +2027,6 @@ class Scheduler(SchedulerInterface):
+@@ -1968,7 +2035,6 @@ class Scheduler(SchedulerInterface):
              # Drop-mode stale output (same-step resume) is discarded entirely.
              if output_is_stale and request.drop_stale_output:
                  continue
@@ -2221,7 +2416,7 @@ index daf2b31..c065a6f 100644
              req_index = model_runner_output.req_id_to_index[req_id]
              generated_token_ids = (
                  sampled_token_ids[req_index] if sampled_token_ids else []
-@@ -1977,6 +2035,7 @@ class Scheduler(SchedulerInterface):
+@@ -1977,6 +2043,7 @@ class Scheduler(SchedulerInterface):
              scheduled_spec_token_ids = (
                  scheduler_output.scheduled_spec_decode_tokens.get(req_id)
              )
@@ -2229,10 +2424,10 @@ index daf2b31..c065a6f 100644
              if scheduled_spec_token_ids and (
                  generated_token_ids or self.num_sampled_tokens_per_step == 0
              ):
-@@ -2015,6 +2074,24 @@ class Scheduler(SchedulerInterface):
+@@ -2015,6 +2082,24 @@ class Scheduler(SchedulerInterface):
                          detailed=self.spec_decode_metrics_level == "detailed",
                      )
- 
+
 +            # Persist only routing rows that belong to the committed token
 +            # sequence. Rejected MTP draft rows must not be replayed later.
 +            if routing_data is not None:
@@ -2254,7 +2449,7 @@ index daf2b31..c065a6f 100644
              # Free encoder inputs only after the step has actually executed.
              if request.has_encoder_inputs:
                  self._free_encoder_inputs(request)
-@@ -2072,26 +2149,19 @@ class Scheduler(SchedulerInterface):
+@@ -2072,26 +2157,19 @@ class Scheduler(SchedulerInterface):
              ):
                  req_offset = routing_offsets[req_id]
                  end = req_offset + num_tokens_scheduled
@@ -2289,7 +2484,7 @@ index daf2b31..c065a6f 100644
                      )
                  else:
                      if scheduled_spec_token_ids:
-@@ -2154,6 +2224,7 @@ class Scheduler(SchedulerInterface):
+@@ -2154,6 +2232,7 @@ class Scheduler(SchedulerInterface):
                      EngineCoreOutput(
                          request_id=req_id,
                          new_token_ids=new_token_ids,
@@ -2297,8 +2492,8 @@ index daf2b31..c065a6f 100644
                          finish_reason=finish_reason,
                          new_logprobs=new_logprobs,
                          new_sampling_mask=new_sampling_mask,
-@@ -2577,6 +2648,8 @@ class Scheduler(SchedulerInterface):
- 
+@@ -2577,6 +2656,8 @@ class Scheduler(SchedulerInterface):
+
          self.encoder_cache_manager.free(request)
          request_id = request.request_id
 +        if self.enable_return_routed_experts and hasattr(self.routed_experts_mgr, 'discard_pending'):
@@ -2306,10 +2501,10 @@ index daf2b31..c065a6f 100644
          self.finished_req_ids.add(request_id)
          if self.finished_req_ids_dict is not None:
              self.finished_req_ids_dict[request.client_index].add(request_id)
-@@ -2916,6 +2989,28 @@ class Scheduler(SchedulerInterface):
+@@ -2916,6 +2997,28 @@ class Scheduler(SchedulerInterface):
              self._request_remaining_blocks(req) for req in self._inflight_prefills
          )
- 
+
 +    def _supports_weight_version_cache_salt(self) -> bool:
 +        # __class__ stays bound to the native class even when a platform
 +        # replaces the module's Scheduler name with a wrapper subclass.
@@ -2335,6 +2530,93 @@ index daf2b31..c065a6f 100644
      def _update_waiting_for_remote_kv(self, request: Request) -> None:
          """
          KV Connector: update request state after async recv is finished.
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 40027e7..8b03962 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -733,6 +733,11 @@ class SingleTypeKVCacheManager(ABC):
+     def new_step_starts(self) -> None:
+         return None
+
++    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
++        """Whether a hit must wait a step because this step's forward fills
++        a block this group cannot read in the same step."""
++        return False
++
+
+ class FullAttentionManager(SingleTypeKVCacheManager):
+     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+@@ -949,6 +954,70 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+         # multi-module MTP store-side lag can still reconstruct the window from
+         # cached blocks.
+         self.extra_retained_tokens = kv_cache_spec.extra_retained_tokens
++        self.same_step_hits = getattr(kv_cache_spec, "same_step_hits", True)
++        self.cached_block_ids_this_step: set[int] = set()
++
++    def cache_blocks(
++        self,
++        request: Request,
++        num_tokens: int,
++        retention_interval: int | None = None,
++        *,
++        replay_boundaries: Sequence[int],
++    ) -> None:
++        num_cached_before = self.num_cached_block.get(request.request_id, 0)
++        super().cache_blocks(
++            request,
++            num_tokens,
++            retention_interval,
++            replay_boundaries=replay_boundaries,
++        )
++        if self.same_step_hits:
++            return
++        num_cached_after = self.num_cached_block.get(request.request_id, 0)
++        if num_cached_after <= num_cached_before:
++            return
++        blocks = self.req_to_blocks[request.request_id]
++        for block in blocks[num_cached_before:num_cached_after]:
++            if not block.is_null and block.block_hash is not None:
++                self.cached_block_ids_this_step.add(block.block_id)
++
++    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
++        if not self.cached_block_ids_this_step or not new_computed_blocks:
++            return False
++        for block in reversed(new_computed_blocks):
++            if block.is_null:
++                break
++            if block.block_id in self.cached_block_ids_this_step:
++                return True
++        return False
++
++    def get_num_blocks_to_allocate(
++        self,
++        request_id: str,
++        num_tokens: int,
++        new_computed_blocks: Sequence[KVCacheBlock],
++        total_computed_tokens: int,
++        num_local_computed_tokens: int,
++        num_tokens_main_model: int,
++        apply_admission_cap: bool = False,
++    ) -> int:
++        if self.defers_hit(new_computed_blocks):
++            # Backstop for direct allocate_slots callers that bypass the
++            # scheduler's defers_hit check.
++            return self.block_pool.num_gpu_blocks + 1
++        return super().get_num_blocks_to_allocate(
++            request_id,
++            num_tokens,
++            new_computed_blocks,
++            total_computed_tokens,
++            num_local_computed_tokens,
++            num_tokens_main_model,
++            apply_admission_cap=apply_admission_cap,
++        )
++
++    def new_step_starts(self) -> None:
++        self.cached_block_ids_this_step.clear()
+
+     @classmethod
+     def _contiguous_blocks_for_hit(
 diff --git a/vllm/v1/engine/__init__.py b/vllm/v1/engine/__init__.py
 index 5ae9ee0..9e4afcd 100644
 --- a/vllm/v1/engine/__init__.py
@@ -2345,13 +2627,13 @@ index 5ae9ee0..9e4afcd 100644
      spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 +    # Namespace chosen by the scheduler on the first scheduled prefill.
 +    cache_salt: str | None = None
- 
+
      @property
      def finished(self) -> bool:
 @@ -276,6 +278,9 @@ class EngineCoreOutputs(
      # "old" wave, so the next wave needs to be started in other engines.
      start_wave: int | None = None
- 
+
 +    # Weight version used for this step.
 +    weight_version: str | None = None
 +
@@ -2372,7 +2654,7 @@ index bf3f5f4..b2eb550 100644
  from vllm.v1.engine import EngineCoreRequest, PauseMode
 @@ -493,7 +494,7 @@ class AsyncLLM(EngineClient):
          assert isinstance(parent_params, SamplingParams)
- 
+
          # Fan out child requests (for n>1).
 -        parent_request = ParentRequest(request)
 +        parent_request = ParentRequest(request, self.vllm_config.kv_transfer_config)
@@ -2394,7 +2676,7 @@ index bf3f5f4..b2eb550 100644
 @@ -1041,6 +1045,36 @@ class AsyncLLM(EngineClient):
          if self.errored:
              raise self.dead_error
- 
+
 +    async def check_health_generate(self, timeout: float = 20.0) -> None:
 +        """Require a scheduler reply when busy, or an inference result when idle."""
 +        async with asyncio.timeout(timeout):
@@ -2431,7 +2713,7 @@ index bf3f5f4..b2eb550 100644
 @@ -1234,6 +1268,10 @@ class AsyncLLM(EngineClient):
              "init_weight_transfer_engine", kwargs={"init_info": request.init_info}
          )
- 
+
 +    async def shutdown_weight_transfer_engine(self) -> None:
 +        """Release the trainer connection without stopping inference."""
 +        await self.collective_rpc("shutdown_weight_transfer_engine")
@@ -2454,7 +2736,7 @@ index ffc9a5d..34cc985 100644
 @@ -581,6 +582,11 @@ class EngineCore:
          else:
              eco.scheduler_stats.iteration_details = iteration_details
- 
+
 +    def _attach_weight_version(self, outputs: dict[int, EngineCoreOutputs]) -> None:
 +        # Weight versions change only while generation is paused.
 +        for eco in outputs.values():
@@ -2468,23 +2750,23 @@ index ffc9a5d..34cc985 100644
          )
          self._attach_iteration_details(engine_core_outputs, iteration_details)
 +        self._attach_weight_version(engine_core_outputs)
- 
+
          return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
- 
+
 @@ -717,6 +724,7 @@ class EngineCore:
              scheduler_output, model_output
          )
          self._attach_iteration_details(engine_core_outputs, iteration_details)
 +        self._attach_weight_version(engine_core_outputs)
- 
+
          # NOTE(nick): We can either handle the deferred tasks here or save
          # in a field and do it immediately once step_with_batch_queue is
 @@ -972,6 +980,7 @@ class EngineCore:
- 
+
      def set_weight_version(self, weight_version: str) -> None:
          self._weight_version = weight_version
 +        self.scheduler.weight_version = weight_version
- 
+
      def get_weight_version(self) -> str:
          """Return the latest committed weight version."""
 @@ -1343,12 +1352,15 @@ class EngineCoreProc(EngineCore):
@@ -2495,13 +2777,13 @@ index ffc9a5d..34cc985 100644
 +                    get_watch_dog().handle_failure(signal_name)
                  engine_core.shutdown_state = EngineShutdownState.REQUESTED
                  signal_callback.trigger()
- 
+
              signal.signal(signal.SIGTERM, signal_handler)
              signal.signal(signal.SIGINT, signal_handler)
- 
+
 +            start_watch_dog(f"engine_{dp_rank}", vllm_config.watchdog_config, logger)
              engine_core.run_busy_loop()
- 
+
          except SystemExit as e:
 @@ -1442,7 +1454,8 @@ class EngineCoreProc(EngineCore):
                      waited = True
@@ -2514,11 +2796,11 @@ index ffc9a5d..34cc985 100644
              except queue.Empty:
                  break
 @@ -1459,6 +1472,7 @@ class EngineCoreProc(EngineCore):
- 
+
      def _process_engine_step(self) -> bool:
          """Called only when there are unfinished local requests."""
 +        get_watch_dog().feed()
- 
+
          # Step the engine core.
          outputs, model_executed = self.step_fn()
 diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
@@ -2528,7 +2810,7 @@ index c354ba6..bb3ac29 100644
 @@ -1199,6 +1199,9 @@ class AsyncMPClient(MPClient):
      async def call_utility_async(self, method: str, *args) -> Any:
          return await self._call_utility_async(method, *args, engine=self.core_engine)
- 
+
 +    async def call_utility_all_async(self, method: str, *args) -> list[Any]:
 +        return [await self.call_utility_async(method, *args)]
 +
@@ -2536,7 +2818,7 @@ index c354ba6..bb3ac29 100644
          self, method: str, *args, engine: EngineIdentity
      ) -> Any:
 @@ -1598,14 +1601,15 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
- 
+
      async def call_utility_async(self, method: str, *args) -> Any:
          # Only the result from the first engine is returned.
 -        return (
@@ -2556,7 +2838,7 @@ index c354ba6..bb3ac29 100644
 +                for engine in self.core_engines
 +            ]
 +        )
- 
+
      @staticmethod
      async def process_engine_outputs(
 diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
@@ -2575,7 +2857,7 @@ index 3f86f3c..aad4828 100644
 @@ -437,6 +437,26 @@ class InputProcessor:
              session_id=session_id,
          )
- 
+
 +    def _get_request_cache_salt(
 +        self, decoder_input: Mapping[str, Any], sampling_params: SamplingParams | None
 +    ) -> str | None:
@@ -2605,7 +2887,7 @@ index 3209607..4e5b76b 100644
 +++ b/vllm/v1/engine/llm_engine.py
 @@ -285,7 +285,7 @@ class LLMEngine:
              return req_id
- 
+
          # Fan out child requests (for n>1).
 -        parent_req = ParentRequest(request)
 +        parent_req = ParentRequest(request, self.vllm_config.kv_transfer_config)
@@ -2619,7 +2901,7 @@ index 3209607..4e5b76b 100644
 +                weight_version=outputs.weight_version,
              )
              self.output_processor.update_scheduler_stats(outputs.scheduler_stats)
- 
+
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
 index 2572872..408bee3 100644
 --- a/vllm/v1/engine/output_processor.py
@@ -2639,7 +2921,7 @@ index 2572872..408bee3 100644
 +        # (weight version, first output-token index) for each span.
 +        self.weight_version_starts: list[tuple[str, int]] = []
 +        self.cache_salt: str | None = None
- 
+
          # Stream Interval
          self.stream_interval = stream_interval
 @@ -442,8 +446,30 @@ class RequestState:
@@ -2653,7 +2935,7 @@ index 2572872..408bee3 100644
 +            ),
 +            cache_salt=self.cache_salt,
          )
- 
+
 +    def track_weight_version(self, weight_version: str) -> None:
 +        """Start a span when the weight version changes."""
 +        assert self.detokenizer is not None
@@ -2672,7 +2954,7 @@ index 2572872..408bee3 100644
 +
      def _new_pooling_output(self, pooling_output: torch.Tensor) -> PoolingOutput:
          return PoolingOutput(data=pooling_output)
- 
+
 @@ -631,6 +657,7 @@ class OutputProcessor:
          engine_core_outputs: list[EngineCoreOutput],
          engine_core_timestamp: float | None = None,
@@ -2684,7 +2966,7 @@ index 2572872..408bee3 100644
 @@ -668,6 +695,8 @@ class OutputProcessor:
                  req_state, engine_core_output, engine_core_timestamp, iteration_stats
              )
- 
+
 +            if engine_core_output.cache_salt is not None:
 +                req_state.cache_salt = engine_core_output.cache_salt
              new_token_ids = engine_core_output.new_token_ids
@@ -2693,7 +2975,7 @@ index 2572872..408bee3 100644
 @@ -692,6 +721,14 @@ class OutputProcessor:
              if engine_core_output.spec_decode_metrics is not None:
                  req_state.spec_decode_metrics = engine_core_output.spec_decode_metrics
- 
+
 +            if (
 +                pooling_output is None
 +                and req_state.detokenizer is None
@@ -2720,17 +3002,17 @@ index 8eb6fa0..d95544d 100644
 +++ b/vllm/v1/engine/parallel_sampling.py
 @@ -2,13 +2,31 @@
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
- 
+
  from copy import copy
 -from typing import cast
 +from typing import TYPE_CHECKING, cast
- 
+
 +from vllm.exceptions import VLLMValidationError
  from vllm.outputs import CompletionOutput
  from vllm.sampling_params import RequestOutputKind, SamplingParams
  from vllm.v1.engine import EngineCoreRequest
  from vllm.v1.metrics.stats import IterationStats
- 
+
 +if TYPE_CHECKING:
 +    from vllm.config import KVTransferConfig
 +
@@ -2748,13 +3030,13 @@ index 8eb6fa0..d95544d 100644
 +        )
 +    return config.kv_connector in _SINGLE_CONSUMER_PREFILL_CONNECTORS
 +
- 
+
  class ParentRequest:
      """Info, state & processing for parallel sampling request.
 @@ -33,9 +51,20 @@ class ParentRequest:
      # To efficiently obtain child sampling params
      cached_child_sampling_params: SamplingParams | None
- 
+
 -    def __init__(self, request: EngineCoreRequest) -> None:
 +    def __init__(
 +        self,
@@ -2794,7 +3076,7 @@ index 67a631d..a03c3a9 100644
                  for mq in queues_to_shutdown:
                      if mq is not None:
 @@ -874,9 +876,10 @@ class WorkerProc:
- 
+
          # Publish the logical-to-physical mapping early so topology helpers
          # work before init_device (needed by set_worker_net_device below).
 -        assigned_physical_gpu_ids = kwargs[
@@ -2806,14 +3088,14 @@ index 67a631d..a03c3a9 100644
 +        )
          if assigned_physical_gpu_ids is not None:
              from vllm.platforms.interface import set_assigned_physical_gpu_ids
- 
+
 @@ -932,6 +935,7 @@ class WorkerProc:
              ready_writer.close()
              ready_writer = None
- 
+
 +            start_watch_dog(f"worker_{rank}", vllm_config.watchdog_config, logger)
              worker.worker_busy_loop()
- 
+
          except Exception:
 @@ -1030,7 +1034,10 @@ class WorkerProc:
          """Main busy loop for Multiprocessing Workers"""
@@ -2824,13 +3106,13 @@ index 67a631d..a03c3a9 100644
 +                rpc_request = self.rpc_broadcast_mq.dequeue(indefinite=True)
 +            self._execute_worker_rpc(rpc_request)
 +            del rpc_request
- 
+
      def _execute_worker_rpc(
          self,
 @@ -1044,7 +1051,13 @@ class WorkerProc:
              elif isinstance(method, bytes):
                  func = partial(cloudpickle.loads(method), self.worker)
- 
+
 +            watchdog = get_watch_dog()
 +            watchdog.feed()
              output = func(*args, **kwargs)
@@ -2838,7 +3120,7 @@ index 67a631d..a03c3a9 100644
 +            # timeout, so the pre-call feed can go stale while the result
 +            # is serialized/enqueued in handle_output().
 +            watchdog.feed()
- 
+
              if output_rank is None or self.rank == output_rank:
                  self.handle_output(output)
 diff --git a/vllm/v1/request.py b/vllm/v1/request.py
@@ -2850,13 +3132,13 @@ index 8b453a0..57a2ef2 100644
          self.num_computed_tokens = 0
          self.cache_salt: str | None = cache_salt
 +        self.cache_salt_bound = cache_salt is not None
- 
+
          # Multi-modal related
          self.mm_features = mm_features or []
 @@ -275,6 +276,21 @@ class Request:
- 
+
          self.update_block_hashes()
- 
+
 +    def bind_weight_version_cache_salt(self, weight_version: str) -> None:
 +        """Refresh an unstarted request's candidate namespace before cache lookup.
 +
@@ -2882,7 +3164,7 @@ index 2a3531b..e8d46c9 100644
 @@ -1377,6 +1377,15 @@ class Worker(WorkerBase):
          typed_init_info = self.weight_transfer_engine.parse_init_info(init_info)
          self.weight_transfer_engine.init_transfer_engine(typed_init_info)
- 
+
 +    def shutdown_weight_transfer_engine(self) -> None:
 +        """Release a trainer connection without shutting down inference."""
 +        if self._weight_update_active:

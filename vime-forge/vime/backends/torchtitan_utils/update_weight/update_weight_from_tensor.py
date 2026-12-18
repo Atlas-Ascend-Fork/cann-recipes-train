@@ -39,6 +39,8 @@ from vime.utils.weight_sync import should_flush_cache
 if TYPE_CHECKING:
     from vllm_ascend.distributed.weight_transfer.vmm_ipc import VmmWeightExporter
 
+from ..arguments import validate_colocated_weight_sync
+
 logger = logging.getLogger(__name__)
 
 
@@ -89,6 +91,7 @@ class UpdateWeightFromTensor:
     """
 
     def __init__(self, args, weights_iter_factory):
+        validate_colocated_weight_sync(args)
         if not accelerator.device_type() == "npu":
             raise RuntimeError("TorchTitan colocated weight sync is currently supported on NPU only.")
         self.args = args

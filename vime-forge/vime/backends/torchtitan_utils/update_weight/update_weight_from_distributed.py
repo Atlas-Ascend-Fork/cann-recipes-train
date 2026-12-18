@@ -39,6 +39,8 @@ from vime.utils import accelerator
 from vime.utils.distributed_utils import get_gloo_group
 from vime.utils.weight_sync import should_flush_cache
 
+from .common import mtp_draft_weight, mtp_main_weight
+
 logger = logging.getLogger(__name__)
 
 
@@ -53,8 +55,9 @@ class UpdateWeightFromDistributed:
     Source rank = training global rank 0 (no PP); all other ranks only participate in full_tensor all-gathers.
     """
 
-    def __init__(self, args, weights_iter_factory):
+    def __init__(self, args, weights_iter_factory, *, num_mtp_layers: int):
         self.args = args
+        self.num_mtp_layers = num_mtp_layers
         self._weights_iter_factory = weights_iter_factory  # callable[[], Iterator[(name, tensor)]]
         self.weight_version = getattr(args, "update_weight_start_version", 0)
         self._group_name = "vime-tt"
@@ -91,6 +94,8 @@ class UpdateWeightFromDistributed:
     @torch.no_grad()
     def update_weights(self):
         self.weight_version += 1
+        spec = getattr(self.args, "vllm_speculative_config", None) or {}
+        sync_mtp = self.num_mtp_layers > 0 and spec.get("method") == "mtp"
         flush_cache = should_flush_cache(
             self.args.flush_cache_interval, self.weight_version, getattr(self.args, "update_weight_start_version", 0)
         )
@@ -108,15 +113,46 @@ class UpdateWeightFromDistributed:
             ray.get([e.start_weight_update.remote() for e in self.rollout_engines])
         dist.barrier(group=get_gloo_group())
 
-        completed = False
+        main_sent = False
         try:
+            self._send_weights(name_filter=mtp_main_weight if self.num_mtp_layers else None)
+            main_sent = True
+        finally:
+            # Keep the legacy main-only cleanup. A failed MTP transfer may already have reset the worker.
+            if self._is_src and (main_sent or not sync_mtp):
+                version = str(self.weight_version) if main_sent and not sync_mtp else None
+                ray.get([e.finish_weight_update.remote(weight_version=version) for e in self.rollout_engines])
+            dist.barrier(group=get_gloo_group())
+
+        if sync_mtp:
+            if self._is_src:
+                ray.get([e.start_draft_weight_update.remote() for e in self.rollout_engines])
+            dist.barrier(group=get_gloo_group())
+            try:
+                self._send_weights(name_filter=mtp_draft_weight)
+                if self._is_src:
+                    # Publish the version only after both models have received their weights.
+                    ray.get([
+                        e.finish_weight_update.remote(weight_version=str(self.weight_version))
+                        for e in self.rollout_engines
+                    ])
+            finally:
+                dist.barrier(group=get_gloo_group())
+
+        if self._is_src:
+            ray.get([e.continue_generation.remote() for e in self.rollout_engines])
+        dist.barrier(group=get_gloo_group())
+
+    def _send_weights(self, *, name_filter=None):
+        try:
+            tensors = self._weights_iter_factory(name_filter=name_filter) if name_filter else self._weights_iter_factory()
             bucket, bucket_bytes = [], 0
             _logged_expert = False
             limit = self.args.update_weight_buffer_size
             # ⚠ All ranks iterate and track the same bucket boundaries, so the per-bucket sync
             # stays in lockstep with the collectives; only rank0 accumulates and broadcasts. A
             # rank0-only sync desyncs the collective and ends in an HCCL timeout.
-            for name, tensor in self._weights_iter_factory():
+            for name, tensor in tensors:
                 if self._is_src and not _logged_expert and ".experts." in name:
                     # weight-sync self-check: expert dtype must be bf16 (not fp32), plus the transport in use.
                     logger.info(
@@ -138,30 +174,23 @@ class UpdateWeightFromDistributed:
                 torch.cuda.synchronize()
                 if self._is_src and bucket:
                     self._flush(bucket)
-            completed = True
         finally:
-            # ⚠ Device sync before ending the session: the HCCL send is async, and a train or
-            # backup that races it corrupts the weights vllm receives.
+            # HCCL sends are asynchronous. Wait for the last bucket before finishing the update.
             if self._is_src:
                 torch.cuda.synchronize()
-                ray.get([e.finish_weight_update.remote(weight_version=str(self.weight_version) if completed else None)
-                         for e in self.rollout_engines])
-            dist.barrier(group=get_gloo_group())
-
-        if self._is_src:
-            ray.get([e.continue_generation.remote() for e in self.rollout_engines])
-        dist.barrier(group=get_gloo_group())
 
     def _flush(self, named_tensors):
         # Lock engines to prevent broadcast deadlock.
         while not ray.get(self.rollout_engine_lock.acquire.remote()):
             time.sleep(0.1)
-        refs = _broadcast(
-            self._group_name, self._model_update_groups, self.weight_version,
-            self.rollout_engines, named_tensors,
-        )
-        ray.get(refs)
-        ray.get(self.rollout_engine_lock.release.remote())
+        try:
+            refs = _broadcast(
+                self._group_name, self._model_update_groups, self.weight_version,
+                self.rollout_engines, named_tensors,
+            )
+            ray.get(refs)
+        finally:
+            ray.get(self.rollout_engine_lock.release.remote())
 
 
 # ---- broadcast primitives (vllm-ascend WeightTransferEngine transport, backend-agnostic) ----

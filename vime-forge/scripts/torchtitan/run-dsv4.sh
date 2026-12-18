@@ -66,9 +66,11 @@ VLLM_RANKS_PER_ENGINE=${VLLM_RANKS_PER_ENGINE:-${ROLLOUT_GPUS}}
 # ⚠ Scale-dependent: this is the 4-layer smoke recipe. A real (multi-node) run needs
 # the tailored stack, set in common/local.sh:
 #   DSV4_RECIPE=vime_dsv4_flash_43layers_256experts_fa_mxfp8 EP_DEGREE=32
+# For a full Flash checkpoint with MTP, set in common/local.sh:
+#   ENABLE_MTP_TRAINING=1 DSV4_RECIPE=vime_dsv4_flash_43layers_256experts_mtp_fa_mxfp8 EP_DEGREE=32
 EP_DEGREE=${EP_DEGREE:-4}
 CP_DEGREE=${CP_DEGREE:-1}
-DSV4_RECIPE=${DSV4_RECIPE:-vime_dsv4_flash_4layers_256experts_fa_mxfp8}
+ENABLE_MTP_TRAINING=${ENABLE_MTP_TRAINING:-0}
 
 # The scheduler multiplies this per-rank budget by CP_DEGREE when packing samples.
 MAX_TOKENS_PER_GPU=${MAX_TOKENS_PER_GPU:-$(( (SEQ_LEN + CP_DEGREE - 1) / CP_DEGREE ))}
@@ -177,6 +179,24 @@ TRAINING_ARGS=(
    --checkpoint.initial_load_in_hf_quantized
 )
 
+MTP_ARGS=()
+if [[ "${ENABLE_MTP_TRAINING}" == "1" ]]; then
+   DSV4_RECIPE=${DSV4_RECIPE:-vime_dsv4_flash_3layers_256experts_mtp_fa_mxfp8}
+   MTP_ARGS=(
+      --enable-mtp-training
+      --mtp-loss-scaling-factor "${MTP_LOSS_SCALING_FACTOR:-0.2}"
+   )
+   VLLM_ARGS+=(--vllm-compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[128,256,512]}')
+   VLLM_ARGS+=(--vllm-speculative-config '{"method":"mtp","num_speculative_tokens":1}')
+   VLLM_ARGS+=(--vllm-per-request-spec-decode-metrics summary
+               --vllm-gpu-memory-utilization 0.4
+               --vllm-max-num-batched-tokens 2048
+               --vllm-max-num-seqs 256
+   )
+else
+   DSV4_RECIPE=${DSV4_RECIPE:-vime_dsv4_flash_4layers_256experts_fa_mxfp8}
+fi
+
 RECIPE_ARGS=(
    --module vime.backends.torchtitan_utils.models.deepseek_v4
    --config "${DSV4_RECIPE}"
@@ -220,7 +240,7 @@ TB_ARGS=(
 TRAIN_ARGS=(
    "${PLACEMENT_ARGS[@]}" "${CKPT_ARGS[@]}"  "${ROLLOUT_ARGS[@]}"
    "${VLLM_ARGS[@]}"      "${EVAL_ARGS[@]}"  "${PERF_ARGS[@]}"     "${TRAINING_ARGS[@]}"
-   "${RECIPE_ARGS[@]}"    "${GRPO_ARGS[@]}"  "${TB_ARGS[@]}"
+   "${MTP_ARGS[@]}"       "${RECIPE_ARGS[@]}" "${GRPO_ARGS[@]}"    "${TB_ARGS[@]}"
 )
 
 

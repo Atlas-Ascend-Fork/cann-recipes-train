@@ -3,7 +3,7 @@ index e42fe2b..8043ac8 100644
 --- a/.gitignore
 +++ b/.gitignore
 @@ -238,3 +238,5 @@ csrc/third_party/
- 
+
  # local build cache
  .vllm_ascend/
 +.claude/
@@ -13,7 +13,7 @@ index 76fae7f..144766f 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -21,9 +21,9 @@ find_package(Torch REQUIRED)
- 
+
  run_python(TORCH_VERSION
    "import torch; print(torch.__version__)" "Failed to locate torch path")
 -# check torch version is 2.10.0
@@ -23,7 +23,7 @@ index 76fae7f..144766f 100644
 +if(NOT ${TORCH_VERSION} VERSION_EQUAL "2.13.0")
 +  message(FATAL_ERROR "Expected PyTorch version 2.13.0, but found ${TORCH_VERSION}")
  endif()
- 
+
  set(RUN_MODE "npu" CACHE STRING "cpu/sim/npu")
 @@ -187,6 +187,7 @@ set(VLLM_ASCEND_C_COMMON_LIBS
    ascendalog
@@ -31,7 +31,7 @@ index 76fae7f..144766f 100644
    opapi
 +  opapi_transformer
  )
- 
+
  if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
 diff --git a/csrc/attention/quant_lightning_indexer_v2/torch_extension/quant_lightning_indexer.py b/csrc/attention/quant_lightning_indexer_v2/torch_extension/quant_lightning_indexer.py
 index 2feb5c3..2bdb542 100644
@@ -40,12 +40,12 @@ index 2feb5c3..2bdb542 100644
 @@ -12,7 +12,7 @@ import torch
  from cann_ops_transformer.op_builder import OpBuilder, get_as_library
  from torch.library import impl
- 
+
 -QLI_METADATA_SIZE = 1024
 +QLI_METADATA_SIZE = 2048
  QLI_METADATA_OP_NAME = "quant_lightning_indexer_metadata"
- 
- 
+
+
 diff --git a/csrc/build_aclnn.sh b/csrc/build_aclnn.sh
 index b9dc5b9..87e5a77 100755
 --- a/csrc/build_aclnn.sh
@@ -105,16 +105,16 @@ index b9dc5b9..87e5a77 100755
 +        # "sparse_attention_score"
 +        # "msa_index_score"
      )
- 
+
      CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
 diff --git a/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md b/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md
 index 6b9333d..0aa4df4 100644
 --- a/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md
 +++ b/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md
 @@ -957,6 +957,12 @@ ais_bench --models vllm_api_stream_chat --datasets gsm8k_gen_0_shot_cot_str_perf
- 
+
  - For more details for commands and parameters for aisbench, refer to  [aisbench](https://github.com/AISBench/benchmark)
- 
+
 +## KV-preserving sleep for colocated training
 +
 +`MooncakeConnectorV1` and `MooncakeHybridConnector` support level 3 sleep with `mode=keep` when the training launcher coordinates both prefill and decode. This level backs up in-flight KV to host memory, frees device memory for training, and restores the KV after the model weights are updated.
@@ -122,7 +122,7 @@ index 6b9333d..0aa4df4 100644
 +Pause request admission and sleep the decode engines first so they can drain pending reads while the prefill engines still own the source KV. Then sleep the prefill engines. The workers unregister the KV buffers before releasing their device mappings. On wakeup, the workers restore the mappings and register them again before allowing transfers. Resume request scheduling only after the weights and KV are ready on both sides.
 +
  ## FAQ
- 
+
  ### 1. Prefiller nodes need to warmup
 diff --git a/pyproject.toml b/pyproject.toml
 index dc72e26..a06db99 100644
@@ -211,7 +211,7 @@ index c399f54..0e1c2b9 100644
 -from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla
  from vllm_ascend.device.hardware_profile import get_hardware_profile
  from vllm_ascend.utils import AscendDeviceType
- 
+
 @@ -35,6 +34,8 @@ def _stub_dsa_c_ascend_ops():
      with ExitStack() as stack:
          for name in _DSA_C_ASCEND_OPS:
@@ -219,16 +219,16 @@ index c399f54..0e1c2b9 100644
 +        for name in ("sparse_flash_mla", "sparse_flash_mla_metadata", "mixed_quant_sparse_flash_mla", "mixed_quant_sparse_flash_mla_metadata"):
 +            stack.enter_context(mock.patch.object(torch.ops.cann_ops_transformer, name, create=True, new=MagicMock()))
          yield
- 
- 
+
+
 @@ -72,13 +73,13 @@ def test_a5_fp8_plan_uses_flat_shared_kv():
          plan = get_dsa_attn_kv_plan(_config(False))
          assert plan.get_dsa_compressor_slot_mapping_format() == DSA_COMPRESSOR_SLOT_MAPPING_FLAT
          assert not plan.requires_block_offset_slots
 -        assert plan.get_dsa_sparse_attn_metadata_kwargs("npu:0") == {"kv_quant_mode": 1}
 +        assert plan.get_dsa_sparse_attn_metadata_kwargs("npu:0") == {"quant_mode": 1, "rope_head_dim": 64, "cmp_mask_mode": 0}
- 
- 
+
+
  def test_a5_bf16_plan_uses_sparse_flash_mla():
      with _on(AscendDeviceType.A5):
          plan = get_dsa_attn_kv_plan(_config(True))
@@ -239,7 +239,7 @@ index c399f54..0e1c2b9 100644
          torch.testing.assert_close(
 @@ -167,9 +168,7 @@ def test_bf16_scatter_is_aclgraph_static_and_keeps_pad_slots():
              _cpu_scatter_nd_update_(cache_t, indices, values)
- 
+
          with (
 -            mock.patch(
 -                "vllm_ascend.attention.dsa_attn_kv_plan.torch_npu.npu_scatter_nd_update_", side_effect=fake_scatter
@@ -249,7 +249,7 @@ index c399f54..0e1c2b9 100644
          ):
              plan.dsa_kv_compress_scatter(cache, updates, slot_mapping)
 @@ -246,3 +245,20 @@ def test_a5_mode_survives_the_spec_path_rewrite():
- 
+
          pinned = resolve_dsv4_cache_dtype("bfloat16", "bfloat16")
          assert is_a5_bf16_kv_enabled(_cache_config(pinned))
 +
@@ -285,8 +285,8 @@ index 8d3561b..b612eab 100644
 +        ):
 +            stack.enter_context(patch.object(torch.ops.cann_ops_transformer, name, create=True, new=MagicMock()))
          yield
- 
- 
+
+
 @@ -159,6 +166,8 @@ def _make_vllm_config(num_speculative_tokens: int | None = None) -> SimpleNamesp
          get_head_size=lambda: 512,
      )
@@ -302,7 +302,7 @@ index 8d3561b..b612eab 100644
      seq_lens = torch.tensor([8, 6], dtype=torch.int32)
 -    generated_metadata = torch.arange(1024, dtype=torch.int32)
 +    generated_metadata = torch.arange(DSA_METADATA_BUFFER_SIZE, dtype=torch.int32)
- 
+
      with patch.object(
          torch.ops._C_ascend,
 @@ -783,7 +792,7 @@ def _make_dsa_cp_metadata(sas_metadata: torch.Tensor) -> AscendDSACPMetadata:
@@ -343,7 +343,7 @@ index 8d3561b..b612eab 100644
 +    )
      impl.indexer = SimpleNamespace(skip_topk=False, use_index_cache=False)
      impl.vllm_config = MagicMock()
- 
+
 -    swa_sas = torch.zeros(1024, dtype=torch.int32)
 -    compressor_sas = torch.ones(1024, dtype=torch.int32)
 +    swa_sas = torch.zeros(DSA_METADATA_BUFFER_SIZE, dtype=torch.int32)
@@ -352,7 +352,7 @@ index 8d3561b..b612eab 100644
      compressor_metadata = _make_dsa_cp_metadata(compressor_sas)
      layer_metadata = AscendDSACPLayerMetadata(
 @@ -914,6 +928,12 @@ def test_dsa_cp_attention_waits_before_sas_consumer(compress_ratio: int, monkeyp
- 
+
      def run_attention(*args, **kwargs):
          assert events == ["wait", "record"]
 +        assert "seqused_kv" not in kwargs
@@ -363,16 +363,16 @@ index 8d3561b..b612eab 100644
 +            assert kwargs["cmp_mask_mode"] == 3
          events.append("attention")
          return (torch.ones((1, 1, 2)),)
- 
+
 @@ -922,7 +942,7 @@ def test_dsa_cp_attention_waits_before_sas_consumer(compress_ratio: int, monkeyp
- 
+
      plan = _mock_dsa_kv_plan(
          get_dsa_sparse_attn_op=run_attention,
 -        get_dsa_sparse_attn_base_kwargs={},
 +        get_dsa_sparse_attn_base_kwargs={"cmp_mask_mode": 0},
      )
      plan.add_dsa_sparse_attn_extra_kwargs.side_effect = add_extra_kwargs
- 
+
 @@ -934,8 +954,8 @@ def test_dsa_cp_attention_waits_before_sas_consumer(compress_ratio: int, monkeyp
      monkeypatch.setattr(DeviceOperator, "apply_dsa_q_rms", lambda value, *_: value)
      monkeypatch.setattr("vllm_ascend.attention.context_parallel.dsa_cp.get_dsa_attn_kv_plan", lambda *_: plan)
@@ -392,7 +392,7 @@ index 8d3561b..b612eab 100644
 +    assert metadata_op.call_args.kwargs["seqused_ori_kv"].tolist() == [expected_visible]
      if not causal:
          assert (metadata.dspark_swa_indices >= 0).sum(-1).tolist() == [[expected_visible]] * 5
- 
+
 @@ -1122,7 +1142,7 @@ def test_build_draft_req_metadata_plans_shared_visible_kv(deferred: bool, seq_le
      metadata_op.assert_called_once()
      expected_visible = min(seq_len, 133)
@@ -401,9 +401,9 @@ index 8d3561b..b612eab 100644
 +    assert metadata_op.call_args.kwargs["seqused_ori_kv"].tolist() == [expected_visible]
      assert metadata.seq_lens.tolist() == [seq_len]
      assert (metadata.dspark_swa_indices >= 0).sum(-1).tolist() == [[expected_visible]] * 5
- 
+
 @@ -1286,7 +1306,7 @@ def test_build_req_metadata_for_drafting_uses_decode_buffer_and_cpu_lengths():
- 
+
      call_kwargs = metadata_op.call_args.kwargs
      assert call_kwargs["max_seqlen_q"] == 2
 -    assert call_kwargs["max_seqlen_kv"] == 9
@@ -558,8 +558,8 @@ index 4c3c638..ff61403 100644
 +++ b/tests/ut/device/test_device_op.py
 @@ -252,6 +252,28 @@ def test_kv_cache_load_makes_seq_lens_contiguous():
      assert mock_gather.call_args.kwargs["value"] is value
- 
- 
+
+
 +def test_a5_compute_gate_logits_keeps_fused_path_without_fp32_weight():
 +    hidden_states = torch.randn(2, 4, dtype=torch.bfloat16)
 +    weight = torch.randn(3, 4, dtype=torch.bfloat16)
@@ -718,7 +718,7 @@ index 1dbecf3..3f761a9 100644
 @@ -471,9 +471,6 @@ _distributed_utils.get_decode_context_model_parallel_world_size = MagicMock(  #
  )
  sys.modules["vllm_ascend.distributed.utils"] = _distributed_utils
- 
+
 -_kv_transfer_init = _make_pkg("vllm_ascend.distributed.kv_transfer")
 -_kv_transfer_init.register_connector = MagicMock()  # type: ignore[attr-defined]
 -sys.modules["vllm_ascend.distributed.kv_transfer"] = _kv_transfer_init
@@ -737,11 +737,11 @@ index 48f39d6..a0bf52c 100644
 +++ b/tests/ut/distributed/ascend_store/test_ascend_store_connector.py
 @@ -16,6 +16,7 @@
  #
- 
+
  import unittest
 +from types import SimpleNamespace
  from unittest.mock import MagicMock, patch
- 
+
  # isort: off
 @@ -86,6 +87,7 @@ class TestAscendStoreConnector(unittest.TestCase):
          config.kv_transfer_config.kv_role = kv_role
@@ -750,11 +750,11 @@ index 48f39d6..a0bf52c 100644
 +        config.cache_config.enable_weight_version_cache_salt = False
          config.parallel_config.rank = 0
          return config
- 
+
 @@ -101,6 +103,23 @@ class TestAscendStoreConnector(unittest.TestCase):
          )
          mock_scheduler_cls.assert_called_once()
- 
+
 +    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.KVPoolScheduler")
 +    def test_init_scheduler_accepts_salted_hybrid_cache(self, mock_scheduler_cls):
 +        from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
@@ -785,7 +785,7 @@ index 826d7b5..24f22e5 100644
  from types import SimpleNamespace
 -from unittest.mock import MagicMock
 +from unittest.mock import MagicMock, patch
- 
+
  import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
  from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import (
 @@ -34,6 +34,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import
@@ -795,7 +795,7 @@ index 826d7b5..24f22e5 100644
 +    resolve_cache_prefix,
      resolve_hybrid_cache_c128_config,
  )
- 
+
 @@ -57,13 +58,11 @@ class TestKeyMetadata(unittest.TestCase):
          meta = KeyMetadata(
              model_name="llama",
@@ -809,7 +809,7 @@ index 826d7b5..24f22e5 100644
 -        self.assertEqual(meta.pcp_rank, 0)
          self.assertEqual(meta.dcp_rank, 0)
          self.assertEqual(meta.pp_rank, 0)
- 
+
 @@ -86,35 +85,20 @@ class TestPoolKey(unittest.TestCase):
          k = PoolKey(self.meta, "hash1")
          s = k.to_string()
@@ -822,7 +822,7 @@ index 826d7b5..24f22e5 100644
 -        self.assertIn("@pp_rank:0", s)
 +        self.assertIn("@pp_rank:3", s)
          self.assertIn("hash1", s)
- 
+
      def test_default_key_string_is_unchanged(self):
          k = PoolKey(self.meta, "hash1")
          self.assertEqual(
@@ -831,7 +831,7 @@ index 826d7b5..24f22e5 100644
 +            "llama@dcp:2@head_or_tp_rank:1@pp_rank:3@group:0"
              "@cache_role:kv@cache_family:default@hash1",
          )
- 
+
 -    def test_transfer_namespace_and_range_are_part_of_key(self):
 -        transfer_meta = KeyMetadata(
 -            "llama",
@@ -868,7 +868,7 @@ index 826d7b5..24f22e5 100644
 -        self.assertIn("@range:0_4", chunks[0].key.to_string())
 -        self.assertIn("@range:4_8", chunks[1].key.to_string())
 +        self.assertNotEqual(chunks[0].key.to_string(), chunks[1].key.to_string())
- 
+
      def test_hybrid_c128_non_c128_chunk_prepares_one_complete_block(self):
          config = HybridCacheC128Config(
 @@ -360,8 +343,8 @@ class TestChunkedTokenDatabase(unittest.TestCase):
@@ -900,13 +900,13 @@ index 826d7b5..24f22e5 100644
 -        self.assertIn("@range:0_2", chunks[0].key.to_string())
 -        self.assertIn("@range:2_4", chunks[1].key.to_string())
 +        self.assertNotEqual(chunks[0].key.to_string(), chunks[1].key.to_string())
- 
+
      def test_hybrid_c128_block_ids_map_across_20k_prefix_pages(self):
          config = HybridCacheC128Config(
 @@ -882,5 +864,119 @@ class TestLayerMultiBlockReqMeta(unittest.TestCase):
          self.assertIsNone(meta.current_event)
- 
- 
+
+
 +class TestWeightVersionCacheNamespace(unittest.TestCase):
 +    def config(self, prefix="run-A"):
 +        return SimpleNamespace(
@@ -1029,12 +1029,12 @@ index 934c372..3cbafa2 100644
 +++ b/tests/ut/distributed/ascend_store/test_pool_scheduler.py
 @@ -16,9 +16,14 @@
  #
- 
+
  import unittest
 +from contextlib import ExitStack
 +from types import SimpleNamespace as NS
  from unittest.mock import MagicMock, patch
- 
+
 +import pytest
 +
  import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
@@ -1051,7 +1051,7 @@ index 934c372..3cbafa2 100644
          result = get_zmq_rpc_path_lookup(config)
          self.assertIn("lookup_rpc_port_0", result)
 @@ -37,7 +43,8 @@ class TestGetZmqRpcPathLookup(unittest.TestCase):
- 
+
      def test_lookup_rpc_port(self):
          config = MagicMock()
 -        config.parallel_config.data_parallel_rank = 1
@@ -1078,7 +1078,7 @@ index 934c372..3cbafa2 100644
          config.cache_config.block_size = block_size
 +        config.cache_config.enable_weight_version_cache_salt = False
          return config
- 
+
      @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
 @@ -259,19 +269,23 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
          config.kv_transfer_config.kv_connector_extra_config = extra_config or {}
@@ -1090,13 +1090,13 @@ index 934c372..3cbafa2 100644
          config.cache_config.block_size = block_size
 +        config.cache_config.enable_weight_version_cache_salt = False
          return config
- 
+
      @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
      def test_build_connector_meta_new_req(self, mock_client_cls):
          config = self._make_config()
 +        config.cache_config.enable_weight_version_cache_salt = True
          scheduler = KVPoolScheduler(config, use_layerwise=False)
- 
+
          # Setup a request via update_state_after_alloc
          request = MagicMock()
          request.request_id = "r1"
@@ -1106,12 +1106,12 @@ index 934c372..3cbafa2 100644
          request.num_computed_tokens = 0
 @@ -297,7 +311,8 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
          sched_output.scheduled_cached_reqs.req_ids = []
- 
+
          meta = scheduler.build_connector_meta(sched_output)
 -        self.assertTrue(len(meta.requests) >= 1)
 +        self.assertEqual(len(meta.requests), 1)
 +        self.assertTrue(meta.requests[0].can_save)
- 
+
      @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
      def test_build_connector_meta_tracks_layerwise_chunk_history(
 @@ -455,6 +470,7 @@ class TestLookupKeyClient(unittest.TestCase):
@@ -1120,7 +1120,7 @@ index 934c372..3cbafa2 100644
          config.parallel_config.data_parallel_rank = 0
 +        config.parallel_config.data_parallel_index = 0
          config.kv_transfer_config.kv_connector_extra_config = {}
- 
+
          mock_socket = MagicMock()
 @@ -471,6 +487,7 @@ class TestLookupKeyClient(unittest.TestCase):
      def test_close(self, mock_zmq, mock_make_socket):
@@ -1128,12 +1128,12 @@ index 934c372..3cbafa2 100644
          config.parallel_config.data_parallel_rank = 0
 +        config.parallel_config.data_parallel_index = 0
          config.kv_transfer_config.kv_connector_extra_config = {}
- 
+
          mock_socket = MagicMock()
 @@ -481,5 +498,97 @@ class TestLookupKeyClient(unittest.TestCase):
          mock_socket.close.assert_called_once_with(linger=0)
- 
- 
+
+
 +class TestWeightVersionLookupState(unittest.TestCase):
 +    def test_rebinding_discards_only_unstarted_requests_state(self):
 +        from types import SimpleNamespace
@@ -1234,12 +1234,12 @@ index 47be5ce..0c30dfc 100644
 +++ b/tests/ut/distributed/ascend_store/test_pool_worker.py
 @@ -16,12 +16,15 @@
  #
- 
+
  import unittest
 +from threading import Lock
 +from types import SimpleNamespace
  from unittest.mock import MagicMock, patch
- 
+
  import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
  import torch
  from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import (
@@ -1259,7 +1259,7 @@ index 47be5ce..0c30dfc 100644
 @@ -171,19 +175,19 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
          worker.token_database = MagicMock()
          worker.token_database.process_transfer_chunks.return_value = [MagicMock(key=key)]
- 
+
 -        with self.assertLogs(level="INFO") as logs:
 -            hit = worker._lookup_with_coordinator(
 -                128,
@@ -1276,14 +1276,14 @@ index 47be5ce..0c30dfc 100644
 +            use_layerwise=False,
 +            include_all_ranks=False,
 +        )
- 
+
          self.assertEqual(hit, 128)
          worker.cache_coordinator.find_longest_cache_hit.assert_called_once()
 -        self.assertFalse(worker.cache_coordinator.find_longest_cache_hit.call_args.kwargs["apply_eagle"])
 +        coordinator_call = worker.cache_coordinator.find_longest_cache_hit.call_args
 +        self.assertEqual(coordinator_call.args[2].hash_block_size, worker.hash_block_size)
 +        self.assertFalse(coordinator_call.kwargs["apply_eagle"])
- 
+
      def test_range_save_shards_replicated_kv_heads_across_tp(self):
          cls = self._make_worker_class()
 @@ -360,9 +364,12 @@ class TestKVPoolWorkerInit(unittest.TestCase):
@@ -1298,7 +1298,7 @@ index 47be5ce..0c30dfc 100644
 +        config.cache_config.enable_weight_version_cache_salt = False
          config.kv_events_config = None
          return config
- 
+
 @@ -740,9 +747,12 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
          config.parallel_config.data_parallel_rank = 0
          config.parallel_config.rank = 0
@@ -1311,11 +1311,11 @@ index 47be5ce..0c30dfc 100644
 +        config.cache_config.enable_weight_version_cache_salt = False
          config.kv_events_config = None
          return config
- 
+
 @@ -772,7 +782,34 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
          worker.m_store.register_buffer.assert_called_once()
          worker.m_store.register_additional_buffer.assert_not_called()
- 
+
 -    def test_register_kv_caches_registers_c128_staging_separately(self):
 +    def test_shared_hybrid_store_uses_same_registration_range_as_pd(self):
 +        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
@@ -1349,9 +1349,9 @@ index 47be5ce..0c30dfc 100644
          worker.hybrid_cache_c128_config = HybridCacheC128Config(
              enabled=True,
 @@ -785,12 +822,11 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
- 
+
          worker.register_kv_caches({"layer.0": fake_cache})
- 
+
 -        worker.m_store.register_buffer.assert_called_once()
 -        staging = worker.c128_staging_tensors[0][0]
 -        worker.m_store.register_additional_buffer.assert_called_once_with(
@@ -1362,7 +1362,7 @@ index 47be5ce..0c30dfc 100644
 +            [fake_cache.numel() * fake_cache.element_size()],
          )
 +        worker.m_store.register_additional_buffer.assert_not_called()
- 
+
      def test_start_load_kv_sync(self):
          worker = self._make_worker()
 @@ -857,10 +893,13 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
@@ -1382,25 +1382,25 @@ index 47be5ce..0c30dfc 100644
 @@ -898,9 +937,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
      def test_start_load_kv_c128_loads_page_directly(self):
          worker, target, metadata = self._make_c128_load_worker([0])
- 
+
 -        with self.assertLogs(level="INFO") as logs:
 -            worker.start_load_kv(metadata)
 -        self.assertTrue(any("kv Test load" in line for line in logs.output))
 +        worker.start_load_kv(metadata)
- 
+
          self.assertEqual(worker.m_store.get.call_count, 1)
          keys, addrs, sizes = worker.m_store.get.call_args.args
 @@ -950,6 +987,8 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
- 
+
                  worker.start_load_kv(metadata)
- 
+
 +                worker.m_store.get.assert_called_once()
 +                self.assertEqual(worker._invalid_block_ids, {1})
                  self.assertTrue(torch.all(target == -1))
- 
+
      def test_start_load_kv_no_load(self):
 @@ -1311,3 +1350,48 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
- 
+
  if __name__ == "__main__":
      unittest.main()
 +
@@ -1459,14 +1459,14 @@ index db07acc..dc838ba 100644
 +            torch.float8_e4m3fn: hcclDataTypeEnum.hcclFloat8E4M3,
 +            torch.float8_e5m2: hcclDataTypeEnum.hcclFloat8E5M2,
          }
- 
+
          for torch_dtype, expected_enum in expected.items():
 diff --git a/tests/ut/distributed/kv_transfer/kv_p2p/test_mooncake_connector.py b/tests/ut/distributed/kv_transfer/kv_p2p/test_mooncake_connector.py
 index f4326a4..8891f5d 100644
 --- a/tests/ut/distributed/kv_transfer/kv_p2p/test_mooncake_connector.py
 +++ b/tests/ut/distributed/kv_transfer/kv_p2p/test_mooncake_connector.py
 @@ -32,7 +32,9 @@ from zmq.sugar.socket import Socket
- 
+
  from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
  from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
 +    ACQUIRE_READ_MSG,
@@ -1486,8 +1486,8 @@ index f4326a4..8891f5d 100644
      monkeypatch.setenv("ASCEND_TRANSFER_TIMEOUT", os.environ.get("ASCEND_TRANSFER_TIMEOUT", "30"))
 @@ -80,6 +82,86 @@ def _parallel_groups(monkeypatch):
          yield
- 
- 
+
+
 +
 +def test_mooncake_v1_advertises_kv_preserving_sleep():
 +    assert getattr(MooncakeConnector, "supports_kv_preserving_sleep", False)
@@ -1580,7 +1580,7 @@ index f4326a4..8891f5d 100644
          num_blocks = 10
          allocated_config = get_kv_cache_config_from_groups(
 @@ -1086,6 +1169,9 @@ class TestSocketManagement(unittest.TestCase):
- 
+
  class TestCoreFunctionality(unittest.TestCase):
      def setUp(self):
 +        read_signal = patch.object(KVCacheRecvingThread, "_send_kv_read_signal")
@@ -1596,8 +1596,8 @@ index f4326a4..8891f5d 100644
 +        self.cache_salt: str | None = None
 +        self.block_hashes: list[bytes] = []
 +        self.update_block_hashes = MagicMock()
- 
- 
+
+
  class MockKVCacheGroup:
 @@ -2004,7 +2093,7 @@ def test_metadata_to_wire_descriptors_and_completion(
  ):
@@ -1675,13 +1675,13 @@ index f4326a4..8891f5d 100644
          )
 +    assert request.block_hashes == ([] if should_truncate else [b"old"])
 +    assert request.update_block_hashes.call_count == int(should_truncate)
- 
- 
+
+
  @pytest.mark.parametrize("truncate", [False, True])
 @@ -5119,5 +5226,34 @@ def test_head_reformat_preserves_token_head_order_at_scatter_boundary(monkeypatc
      assert captured[0]["cache_mode"] == "Norm"
- 
- 
+
+
 +@pytest.mark.parametrize("hybrid", [False, True])
 +def test_expired_read_fails_source_without_freeing_active_blocks(monkeypatch, hybrid):
 +    if hybrid:
@@ -1720,10 +1720,10 @@ index d91755b..cd70a73 100644
 @@ -40,6 +40,7 @@ import sys
  import types
  from unittest.mock import MagicMock, patch
- 
+
 +import pytest
  import torch
- 
+
  from vllm_ascend.distributed.weight_transfer import npu_ipc_engine
 @@ -236,3 +237,147 @@ def test_receive_packed_weights_loads_model():
          device_index=0,
@@ -1887,7 +1887,7 @@ index e94e7ac..4ac3699 100644
          # ``torch.npu.stream(s)`` returns a context manager; the fake stream
          # already implements ``__enter__``/``__exit__`` so just return it.
 @@ -889,3 +889,90 @@ def test_packed_npu_ipc_consumer_clones_each_slice_independently():
- 
+
      ptrs = [w[1].storage().data_ptr() for w in weights]
      assert len(set(ptrs)) == 3, f"expected 3 distinct storage ptrs, got {ptrs}"
 +
@@ -1983,8 +1983,8 @@ index 465dd22..4a68a75 100644
 +++ b/tests/ut/kv_offload/test_ascend_multi_connector.py
 @@ -14,6 +14,26 @@ from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import (  # noqa
  )
- 
- 
+
+
 +@pytest.mark.parametrize("has_hybrid_pd", [False, True])
 +def test_register_shared_hybrid_pd_store_buffers(has_hybrid_pd):
 +    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import MooncakeConnector
@@ -2015,14 +2015,14 @@ index 465dd22..4a68a75 100644
 +    connector._layerwise_workspace_fences_enabled = False
      # Put the store first to verify the dependency does not rely on config order.
      connector._connectors = [store, provider]
- 
+
 @@ -314,6 +335,7 @@ def test_layerwise_reuse_without_sink_keeps_provider_layer_entry_wait():
          wait_for_layer_load=MagicMock(side_effect=lambda *_: call_order.append("sibling")),
      )
      connector = AscendMultiConnector.__new__(AscendMultiConnector)
 +    connector._layerwise_workspace_fences_enabled = False
      connector._connectors = [sibling, provider]
- 
+
      connector._configure_layerwise_reuse_completion()
 @@ -327,6 +349,7 @@ def test_mamba_state_copy_runs_after_all_connector_loads():
      first = SimpleNamespace(wait_for_layer_load=MagicMock(side_effect=lambda *_: call_order.append("first-load")))
@@ -2050,7 +2050,7 @@ index 465dd22..4a68a75 100644
      connector._non_slot_release_connectors = [first]
 @@ -373,3 +398,43 @@ def test_mamba_state_copy_skipped_without_deferral():
      connector.wait_for_layer_load("model.layers.7.linear_attn")
- 
+
      first.wait_for_layer_load.assert_called_once_with("model.layers.7.linear_attn")
 +
 +
@@ -2098,8 +2098,8 @@ index d6d1051..9620c90 100644
 +++ b/tests/ut/kv_offload/test_mooncake_d2rh_connector.py
 @@ -31,6 +31,10 @@ from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec  # no
  from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_d2rh_connector as d2rh  # noqa: E402
- 
- 
+
+
 +def test_d2rh_does_not_inherit_device_kv_sleep_support():
 +    assert not d2rh.MooncakeD2RHConnector.supports_kv_preserving_sleep
 +
@@ -2119,17 +2119,17 @@ index f2eadca..3983052 100644
 +from unittest.mock import MagicMock, call, patch
 +
 +import torch
- 
+
  fake_engine = types.ModuleType("mooncake.engine")
  fake_engine.TransferEngine = MagicMock()  # type: ignore[attr-defined]
  sys.modules["mooncake.engine"] = fake_engine
- 
+
 +from vllm.v1.core.sched.interface import PauseState  # noqa: E402
 +from vllm.v1.engine.core import EngineCore, EngineCoreProc  # noqa: E402
 +from vllm.v1.executor.abstract import Executor  # noqa: E402
  from vllm.v1.kv_cache_interface import MambaSpec  # noqa: E402
  from vllm.v1.request import RequestStatus  # noqa: E402
- 
+
 @@ -22,11 +27,181 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import
      KVCacheSendingThread,
      KVCacheTaskTracker,
@@ -2309,16 +2309,16 @@ index f2eadca..3983052 100644
 +        with self.assertRaisesRegex(ValueError, "weight-version cache salt"):
 +            core.sleep(level=3, mode="keep")
 +        core.model_executor.sleep.assert_not_called()
- 
- 
+
+
  class MockRequest:
 @@ -46,6 +221,7 @@ class MockRequest:
          self.kv_transfer_params = kv_transfer_params
          self.status = status
          self.output_token_ids = [101]
 +        self.cache_salt = None
- 
- 
+
+
  class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
 @@ -58,6 +234,9 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
          thread.request_task_counts = defaultdict(int)
@@ -2328,7 +2328,7 @@ index f2eadca..3983052 100644
 +        thread.invalid_block_ids = set()
 +        thread.failed_recv_requests_lock = threading.Lock()
          return thread
- 
+
      def test_group_transfer_and_completion(self):
 @@ -79,6 +258,7 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
              "decode": {32000: [0x1000, 0x2000, 0x3000]},
@@ -2343,7 +2343,7 @@ index f2eadca..3983052 100644
          thread.engine = MagicMock()
          thread._send_done_recv_signal = MagicMock()
 +        thread._send_kv_read_signal = MagicMock()
- 
+
          for outcome in ("success", "empty", "failure"):
              with self.subTest(outcome=outcome):
 @@ -94,6 +275,7 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
@@ -2377,7 +2377,7 @@ index f2eadca..3983052 100644
                      offset=layer_idx * alignment,
 @@ -909,6 +1096,9 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
          self.assertEqual(transfer_block_ids, (list(range(10)), [100, 101]))
- 
+
      def test_request_finished_preserves_group_layout_with_pcp(self):
 +        from vllm.v1.engine.input_processor import InputProcessor
 +
@@ -2388,7 +2388,7 @@ index f2eadca..3983052 100644
 @@ -919,6 +1109,8 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
              status=RequestStatus.FINISHED_LENGTH_CAPPED,
          )
- 
+
 +        request.cache_salt = "weight-version:7"
 +
          for pcp_size in (1, 2, 4):
@@ -2482,7 +2482,7 @@ index 85baad7..4e56294 100644
 --- a/tests/ut/ops/test_moe_mlp.py
 +++ b/tests/ut/ops/test_moe_mlp.py
 @@ -788,3 +788,17 @@ class TestUnifiedApplyActivation(unittest.TestCase):
- 
+
  if __name__ == "__main__":
      unittest.main()
 +
@@ -2511,7 +2511,7 @@ index fa3fbae..ee976e8 100644
 +from functools import partial
  from types import SimpleNamespace
  from unittest.mock import MagicMock, patch
- 
+
 @@ -155,6 +157,7 @@ def test_balance_scheduler_installs_short_request_first_queue(monkeypatch, balan
      def fake_scheduler_init(self, *args, **kwargs):
          del kwargs
@@ -2527,7 +2527,7 @@ index fa3fbae..ee976e8 100644
 +        self.weight_version_cache_salt = False
          self.policy = SchedulingPolicy.FCFS
          self.waiting = create_request_queue(self.policy)
- 
+
 @@ -955,3 +959,246 @@ def test_balance_engine_core_hooks(monkeypatch):
              assert pe._engine_core_mod.DPEngineCoreProc is orig
      finally:
@@ -2782,7 +2782,7 @@ index 9124134..ff1d273 100644
 @@ -28,11 +28,17 @@ order). What is guarded here (everything reachable from CPU UT):
    chain when unpickling the ``run_engine_core`` wrapper).
  """
- 
+
 +import importlib.util
  import inspect
 -from types import SimpleNamespace
@@ -2791,7 +2791,7 @@ index 9124134..ff1d273 100644
 +from pathlib import Path
 +from types import ModuleType, SimpleNamespace
 +from unittest.mock import AsyncMock, MagicMock, Mock
- 
+
 +import pytest
  import vllm.v1.engine.core as _engine_core_mod
 +from fastapi import APIRouter, FastAPI, Request
@@ -2801,7 +2801,7 @@ index 9124134..ff1d273 100644
  from vllm.v1.engine.core import EngineCoreProc as _UpstreamEngineCoreProc
 @@ -208,3 +214,137 @@ def test_run_engine_core_patch_applies_profiling_when_enabled(monkeypatch):
      _engine_core_patch._run_engine_core_patch_func(vllm_config=object())
- 
+
      profiling.assert_called_once_with()
 +
 +
@@ -2961,7 +2961,7 @@ index e1ac5f5..7c5dd66 100644
 +        kv_transfer_config=None,
          max_in_flight_tokens=1,
      )
- 
+
 @@ -963,7 +964,8 @@ def test_deepseek_v4_main_rank_replan_preserves_num_blocks() -> None:
          cache_config=SimpleNamespace(
              num_gpu_blocks_override=None,
@@ -2970,24 +2970,24 @@ index e1ac5f5..7c5dd66 100644
 +        ),
 +        kv_transfer_config=None,
      )
- 
+
      ascend_bytes_per_block = kv_cache_utils_patch._ascend_pool_bytes_per_block(kv_cache_groups)
 diff --git a/tests/ut/patch/worker/test_patch_routed_experts_capture.py b/tests/ut/patch/worker/test_patch_routed_experts_capture.py
 index 6cf09ac..2457348 100644
 --- a/tests/ut/patch/worker/test_patch_routed_experts_capture.py
 +++ b/tests/ut/patch/worker/test_patch_routed_experts_capture.py
 @@ -15,6 +15,7 @@
- 
+
  from __future__ import annotations
- 
+
 +from types import SimpleNamespace
  from unittest.mock import MagicMock, patch
- 
+
  import pytest
 @@ -46,11 +47,12 @@ class TestRoutedExpertsCapturerCapture:
          dp_metadata.num_tokens_across_dp_cpu = torch.tensor(num_tokens_across_dp_cpu)
          return dp_metadata
- 
+
 +    @pytest.mark.parametrize("tp_size", [1, 2])
      @patch("vllm_ascend.patch.worker.patch_routed_experts_capture.get_forward_context")
 -    def test_single_dp(self, mock_get_ctx):
@@ -2998,7 +2998,7 @@ index 6cf09ac..2457348 100644
 +        capturer = self._create_mock_capturer(dp_rank=0, tp_size=tp_size)
 +        ctx = SimpleNamespace(dp_metadata=None)
          mock_get_ctx.return_value = ctx
- 
+
          topk_ids = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32)
 diff --git a/tests/ut/quantization/methods/w8a8/test_w8a8_mxfp8.py b/tests/ut/quantization/methods/w8a8/test_w8a8_mxfp8.py
 index dc8f2b2..261acc2 100644
@@ -3125,7 +3125,7 @@ index cf2b23a..de9e4ea 100644
 --- a/tests/ut/quantization/test_weight_switch.py
 +++ b/tests/ut/quantization/test_weight_switch.py
 @@ -5,6 +5,11 @@ from unittest.mock import MagicMock, patch
- 
+
  import pytest
  import torch
 +from vllm.model_executor.model_loader.reload.layerwise import (
@@ -3133,13 +3133,13 @@ index cf2b23a..de9e4ea 100644
 +    initialize_layerwise_reload,
 +    record_metadata_for_reloading,
 +)
- 
+
  from vllm_ascend.weight_switch import (
      WeightLoadPartition,
 @@ -133,6 +138,44 @@ def test_prepare_layer_for_parallel_weight_load_uses_one_composed_checkpoint_sli
      assert state.gather_parts["weight"].full_tensor.shape == (3, 4)
- 
- 
+
+
 +@pytest.mark.parametrize(("shard_axis", "shard_dim"), [("input", 1), ("output", 0)])
 +def test_layerwise_reload_writes_materialized_weight_shard(shard_axis: str, shard_dim: int) -> None:
 +    layer = torch.nn.Module()
@@ -3188,7 +3188,7 @@ index b212b9d..981bd56 100644
 @@ -95,6 +95,20 @@ class TestBatchInvariant:
          assert os.environ["HCCL_DETERMINISTIC"] == "strict"
          assert os.environ["LCCL_DETERMINISTIC"] == "1"
- 
+
 +    def test_init_ascend_batch_invariance(self, monkeypatch):
 +        mock_config = MagicMock(enable_ascend_batch_invariant=True)
 +        monkeypatch.setattr(
@@ -3209,7 +3209,7 @@ index b212b9d..981bd56 100644
 @@ -170,35 +184,6 @@ class TestBatchInvariant:
          # Verify no operators registered
          mock_library.impl.assert_not_called()
- 
+
 -    @pytest.mark.parametrize(
 -        "batch_invariant_enabled, has_backend, expected_logger_call",
 -        [(True, True, "info"), (True, False, "warning"), (False, True, None), (False, False, None)],
@@ -4387,7 +4387,7 @@ index 6382db2..fbbf41e 100644
 --- a/tests/ut/test_sleep_mode_tensor_ownership.py
 +++ b/tests/ut/test_sleep_mode_tensor_ownership.py
 @@ -21,10 +21,17 @@ from unittest.mock import MagicMock, patch
- 
+
  import torch
  from torch import nn
 +from vllm.config import set_current_vllm_config
@@ -4396,13 +4396,13 @@ index 6382db2..fbbf41e 100644
 +    initialize_layerwise_reload,
 +    record_metadata_for_reloading,
 +)
- 
+
  from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
  from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
  from vllm_ascend.ops import rope_dsv4, rotary_embedding
 +from vllm_ascend.ops.layernorm import AscendRMSNorm
- 
- 
+
+
  def _level2_save(model: nn.Module) -> dict[str, torch.Tensor]:
 @@ -371,3 +378,30 @@ def test_interleaved_rope_tables_survive_level2_sleep() -> None:
      # baked into captured ACL graphs valid.
@@ -4441,8 +4441,8 @@ index 564a809..31a40f9 100644
 +++ b/tests/ut/test_utils.py
 @@ -79,6 +79,80 @@ def test_cp_decode_stream_is_cached_and_separate_from_chunked_prefill():
          assert utils.cp_chunkedprefill_comm_stream() is prefill_stream
- 
- 
+
+
 +def _make_mc2_vllm_config(
 +    *,
 +    max_num_seqs=64,
@@ -4567,12 +4567,12 @@ index 0465c90..05f9145 100644
 +    assert events == ["load", "copy"]
 +    assert state._pending_bulk_copy is None
 diff --git a/tests/ut/worker/test_worker_v1.py b/tests/ut/worker/test_worker_v1.py
-index 20e4085..6389213 100644
+index 20e4085..e431575 100644
 --- a/tests/ut/worker/test_worker_v1.py
 +++ b/tests/ut/worker/test_worker_v1.py
 @@ -1423,6 +1423,7 @@ class TestNPUWorker(TestBase):
              mock_get_ascend_config.return_value = mock_ascend_config
- 
+
              worker = NPUWorker()
 +            worker._weight_update_failed = False
              worker.model_runner = MagicMock()
@@ -4580,7 +4580,7 @@ index 20e4085..6389213 100644
              worker.vllm_config = MagicMock()
 @@ -1469,6 +1470,7 @@ class TestNPUWorker(TestBase):
              mock_get_ascend_config.return_value = mock_ascend_config
- 
+
              worker = NPUWorker()
 +            worker._weight_update_failed = False
              worker.model_runner = MagicMock()
@@ -4596,7 +4596,7 @@ index 20e4085..6389213 100644
              worker.vllm_config = MagicMock()
 @@ -1581,6 +1584,7 @@ class TestNPUWorker(TestBase):
              mock_get_ascend_config.return_value = mock_ascend_config
- 
+
              worker = NPUWorker()
 +            worker._weight_update_failed = False
              worker.model_runner = MagicMock()
@@ -4610,27 +4610,28 @@ index 20e4085..6389213 100644
              worker.model_runner = MagicMock()
              worker.use_v2_model_runner = False
              worker.vllm_config = MagicMock()
-@@ -2179,6 +2184,8 @@ class TestNPUWorkerWeightUpdate(TestBase):
+@@ -2179,6 +2184,9 @@ class TestNPUWorkerWeightUpdate(TestBase):
              worker = NPUWorker()
          worker.weight_transfer_engine = engine
          worker._weight_update_active = False
 +        worker._weight_update_failed = False
++        worker._weight_update_is_draft = False
 +        worker.vllm_config = MagicMock()
          worker.device = torch.device("cpu")
          worker.model_runner = MagicMock()
          worker.model_runner.model = MagicMock()
-@@ -2253,7 +2260,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
- 
+@@ -2253,7 +2261,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
+
          engine.update_weights.assert_called_once_with({"foo": "bar"})
- 
+
 -    def test_update_weights_resets_active_on_error(self):
 +    def test_failed_update_prevents_reconnect_reload_and_generation(self):
          engine = MagicMock()
          engine.update_weights.side_effect = ValueError("boom")
          worker = self._make_worker(engine=engine)
-@@ -2263,6 +2270,15 @@ class TestNPUWorkerWeightUpdate(TestBase):
+@@ -2263,6 +2271,53 @@ class TestNPUWorkerWeightUpdate(TestBase):
              worker.update_weights({"foo": "bar"})
- 
+
          self.assertFalse(worker._weight_update_active)
 +        worker.shutdown_weight_transfer_engine()
 +        engine.shutdown.assert_called_once_with()
@@ -4641,7 +4642,45 @@ index 20e4085..6389213 100644
 +        with self.assertRaisesRegex(RuntimeError, "Restart this serving worker"):
 +            worker.execute_model(MagicMock())
 +        engine.init_transfer_engine.assert_not_called()
- 
++
++    @patch("vllm_ascend.worker.worker.get_ascend_config")
++    def test_draft_update_restores_target_without_resetting_lora(self, mock_get_ascend_config):
++        mock_get_ascend_config.return_value.weight_nz_mode = 0
++        engine = MagicMock()
++        worker = self._make_worker(engine=engine)
++        worker.speculative_config = MagicMock()
++
++        worker.start_draft_weight_update()
++        engine.set_weight_update_target.assert_called_once_with(
++            worker.model_runner.get_draft_model.return_value, worker.speculative_config.draft_model_config
++        )
++        worker.update_weights({})
++        worker.finish_weight_update()
++
++        engine.reset_weight_update_target.assert_called_once_with()
++        worker.model_runner.reset_lora_state.assert_not_called()
++        self.assertFalse(worker._weight_update_is_draft)
++        self.assertFalse(worker._weight_update_failed)
++
++    @patch("vllm_ascend.worker.worker.get_ascend_config")
++    def test_failed_draft_update_restores_target_and_blocks_generation(self, mock_get_ascend_config):
++        mock_get_ascend_config.return_value.weight_nz_mode = 0
++        for stage in ("start_weight_update", "update_weights", "finish_weight_update"):
++            with self.subTest(stage=stage):
++                engine = MagicMock()
++                getattr(engine, stage).side_effect = ValueError("boom")
++                worker = self._make_worker(engine=engine)
++                worker.speculative_config = MagicMock()
++                with self.assertRaisesRegex(ValueError, "boom"):
++                    worker.start_draft_weight_update()
++                    worker.update_weights({})
++                    worker.finish_weight_update()
++                engine.reset_weight_update_target.assert_called_once_with()
++                self.assertFalse(worker._weight_update_active)
++                self.assertFalse(worker._weight_update_is_draft)
++                with self.assertRaisesRegex(RuntimeError, "Restart this serving worker"):
++                    worker.execute_model(MagicMock())
+
      def test_finish_weight_update_resets_lora_state_after_base_weights(self):
          engine = MagicMock()
 diff --git a/vllm_ascend/ascend_forward_context.py b/vllm_ascend/ascend_forward_context.py
@@ -4664,8 +4703,8 @@ index 6b9b985..073450a 100644
      ALLTOALL = 2
      FUSED_MC2 = 3
 +    ElasticBuffer = 4
- 
- 
+
+
  _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
 @@ -244,35 +246,14 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
      global _mc2_tokens_capacity
@@ -4708,7 +4747,7 @@ index 6b9b985..073450a 100644
 +        uniform_decode_query_len,
 +        get_ascend_config().enable_prefill_mc2,
 +    )
- 
+
  def get_mc2_tokens_capacity():
      return _mc2_tokens_capacity
 @@ -340,27 +321,14 @@ def _select_capacity_and_world_size_moe_comm_method(
@@ -4744,8 +4783,8 @@ index 6b9b985..073450a 100644
 +    unregistered method and yield None.
 +    """
 +    return MoECommType.ElasticBuffer
- 
- 
+
+
  _MOE_COMM_SELECTORS = {
 diff --git a/vllm_ascend/attention/context_parallel/dsa_cp.py b/vllm_ascend/attention/context_parallel/dsa_cp.py
 index cc53a00..e36fb30 100644
@@ -4776,18 +4815,18 @@ index cc53a00..e36fb30 100644
 @@ -72,8 +79,8 @@ if TYPE_CHECKING:
  # Legacy DSA-CP implementation (TP/SP group)
  # =============================================================================
- 
+
 -# Fixed-size contract required by the underlying _C_ascend ops (must be exactly 1024).
 -SAS_METADATA_SIZE = 1024
 +# Fixed-size contract required by the underlying _C_ascend ops (must be exactly 2048).
 +SAS_METADATA_SIZE = 2048
- 
- 
+
+
  def restore_tp_heads(output, tp_group):
 @@ -115,6 +122,13 @@ def rotate_activation(x: torch.Tensor, hadamard: torch.Tensor) -> torch.Tensor:
      return hadamard_transform_ref(x, hadamard=hadamard, scale=hidden_size**-0.5)
- 
- 
+
+
 +def _has_prefill(attn_state: AscendAttentionState) -> bool:
 +    return attn_state not in {
 +        AscendAttentionState.DecodeOnly,
@@ -4800,8 +4839,8 @@ index cc53a00..e36fb30 100644
      quant_method = getattr(linear, "quant_method", None)
 @@ -132,20 +146,6 @@ def _can_fuse_q_norm_mx_quant(
      return is_mxfp8 and fusion_available and not qr_consumed_by_topk
- 
- 
+
+
 -def _rms_norm_dynamic_mx_quant(
 -    x: torch.Tensor,
 -    weight: torch.Tensor,
@@ -4820,18 +4859,18 @@ index cc53a00..e36fb30 100644
  class DSACPMetadata:
      """Context-parallel metadata for sequence-sharded DSA execution."""
 @@ -1350,7 +1350,8 @@ class AscendDSACPMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
- 
+
              metadata = metadata_op(**kw)
          self.common_ratio_to_sas_metadata[cache_key] = metadata
 -        self.req_sas_metadata[:SAS_METADATA_SIZE] = metadata
 +        self.req_sas_metadata.zero_()
 +        self.req_sas_metadata[: metadata.numel()].copy_(metadata)
          return self.req_sas_metadata[:SAS_METADATA_SIZE]
- 
+
      def _build_qli_metadata(
 @@ -1381,26 +1382,23 @@ class AscendDSACPMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
          metadata = self.common_ratio_to_sas_metadata.get(cache_key)
- 
+
          if metadata is None:
 -            metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
 +            # The cached CPU metadata can diverge from the device-local view
@@ -4864,7 +4903,7 @@ index cc53a00..e36fb30 100644
 +        self.req_qli_metadata.zero_()
 +        self.req_qli_metadata[: metadata.numel()].copy_(metadata)
          return self.req_qli_metadata[:SAS_METADATA_SIZE]
- 
+
      def build_for_graph_capture(
 @@ -1528,6 +1526,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
              self.compressor_wkv = self.compressor.wkv
@@ -4872,7 +4911,7 @@ index cc53a00..e36fb30 100644
              self.compressor_norm = self.compressor.norm
 +            self.compressor_head_dim = self.compressor.head_dim
              self.compressor_norm_eps = self.compressor.norm_eps
- 
+
      def _get_layer_metadata(
 @@ -1797,7 +1796,9 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
              if isinstance(wo_a_method, AscendUnquantizedLinearMethod):
@@ -4886,7 +4925,7 @@ index cc53a00..e36fb30 100644
                      o,
                      self._get_batched_wo_a_weight(o_proj_groups),
 @@ -1881,7 +1882,9 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
- 
+
          if can_fuse_q_norm_mx_quant:
              q_a = self.wq_a(hidden_states_local)
 -            q_b_quant, q_b_scale = _rms_norm_dynamic_mx_quant(q_a, self.q_norm.weight, self.eps)
@@ -4907,7 +4946,7 @@ index cc53a00..e36fb30 100644
              q = torch_npu.npu_quant_matmul(
 @@ -1910,7 +1913,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
          q = q.unflatten(-1, (self.num_heads, self.head_dim))
- 
+
          q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
 -        torch.ops._C_ascend.inplace_partial_rotary_mul(
 +        torch.ops.cann_ops_transformer.inplace_partial_rotary_mul(
@@ -4955,12 +4994,12 @@ index cc53a00..e36fb30 100644
 +                compress_cos=compress_cos,
 +                compress_sin=compress_sin,
              )
- 
+
              if compressed_kv.numel() == 0:
 @@ -2028,6 +2031,11 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
              **extra_attn_kwargs,
          )
- 
+
 +        if self.compress_ratio > 1:
 +            common_attn_kwargs.update(
 +                cmp_mask_mode=3,
@@ -4993,7 +5032,7 @@ index cc53a00..e36fb30 100644
 +        negate_sin = False # get_current_hardware_profile().supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN)
          sin = cp_metadata.local_sin[layer_name]
          sin_arg = sin if negate_sin else -sin
- 
+
 -        torch.ops._C_ascend.inplace_partial_rotary_mul(
 +        torch.ops.cann_ops_transformer.inplace_partial_rotary_mul(
              local_attn_output.unsqueeze(1),
@@ -5003,7 +5042,7 @@ index cc53a00..e36fb30 100644
              partial_slice=[self.nope_head_dim, self.head_dim],
 -            negate_sin=negate_sin,
          )
- 
+
          if self.tp_size == 1 or skip_all_to_all:
 @@ -2128,25 +2133,25 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
          compressed_cos, compressed_sin, indexer_slot_mapping = self._compute_compressor_metadata(
@@ -5037,7 +5076,7 @@ index cc53a00..e36fb30 100644
 +            compress_cos=compressed_cos,
 +            compress_sin=compressed_sin,
          )
- 
+
          if kv.numel() == 0:
 @@ -2157,8 +2162,9 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
          _, kv_scale = DeviceOperator.indexer_quant_scatter_part1(
@@ -5062,10 +5101,10 @@ index cc53a00..e36fb30 100644
 @@ -2208,20 +2214,14 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
          q = rotate_activation(q, indexer_kv_scale_metadata.hadamard)
          weights = self.weights_proj(x) * (self.indexer_softmax_scale * self.indexer_heads**-0.5)
- 
+
 -        q, q_scale = DeviceOperator.indexer_quantize_query(q)
 +        q, q_scale = DeviceOperator.indexer_quantize_query(q, self.indexer.use_mxfp4)
- 
+
          assert indexer_kv_scale_metadata.req_metadata is not None
          dsa_meta = indexer_kv_scale_metadata.req_metadata
          wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(dsa_meta.qli_metadata))
@@ -5098,8 +5137,8 @@ index cc53a00..e36fb30 100644
 +                **qli_common_kwargs,
 +            )
          return topk_idxs
- 
- 
+
+
 @@ -2801,7 +2811,7 @@ class AscendDSAPCPImpl(dsa_v1.AscendDSAImpl):
              1,
              self.nope_head_dim + self.rope_head_dim,
@@ -5130,7 +5169,7 @@ index 27df5b2..068305b 100644
              torch_npu.npu_scatter_nd_update_(flat_cache, indices, updates)
 -            return
 -        if not self.uses_kv_compress_epilog:
-+            
++
 +        elif not self.uses_kv_compress_epilog:
              torch.ops._C_ascend.npu_scatter_nd_update_sk(cache, slot_mapping, x)
 -            return
@@ -5150,8 +5189,8 @@ index 27df5b2..068305b 100644
 +            round_scale=True,
 +            x_scale=1.0,
          )
- 
- 
+
+
 @@ -244,21 +243,21 @@ def get_dsa_attn_kv_plan(vllm_config, compress_ratio: int = 1) -> DsaAttnKvPlan:
              requires_block_offset_slots=False,
              sparse_attn_op=sparse_flash_mla,
@@ -5207,14 +5246,14 @@ index fbcc612..d376a9e 100644
  from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 @@ -78,10 +84,12 @@ else:
      triton_q_rms = None  # type: ignore
- 
- 
+
+
 -# The SAS and QLI metadata operators use a fixed 1024-element int32 layout.
 -DSA_METADATA_BUFFER_SIZE = 1024
 +# The SAS and QLI metadata operators use a fixed 2048-element int32 layout.
 +DSA_METADATA_BUFFER_SIZE = 2048
  CompressorMetadataOutput: TypeAlias = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
- 
+
 +
 +
  _DSV4_DSA_OVERLAP_STREAM = None
@@ -5222,8 +5261,8 @@ index fbcc612..d376a9e 100644
  CompressorOverlapOutput = tuple[CompressorForwardOutput, torch.npu.Event]
 @@ -219,19 +227,6 @@ def _can_fuse_q_norm_mx_quant(
      return is_mxfp8 and fusion_available and not qr_consumed_by_topk
- 
- 
+
+
 -def _rms_norm_dynamic_mx_quant(
 -    x: torch.Tensor,
 -    weight: torch.Tensor,
@@ -5239,11 +5278,11 @@ index fbcc612..d376a9e 100644
 -
  def _has_weight_scale(linear) -> bool:
      return getattr(linear, "weight_scale", None) is not None
- 
+
 @@ -313,6 +308,7 @@ class AscendDSABackend(AttentionBackend):
          return [2, 4, 8, 16, 32, 64, 128]
- 
- 
+
+
 +
  class AscendDSAC4Backend(AscendDSABackend):
      @staticmethod
@@ -5274,15 +5313,15 @@ index fbcc612..d376a9e 100644
 @@ -1033,7 +1032,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
              )
              metadata_cache[layer_name] = sas_metadata
- 
+
 -        self.sas_metadata_buffer[:DSA_METADATA_BUFFER_SIZE] = sas_metadata
 +        self.sas_metadata_buffer.zero_()
 +        self.sas_metadata_buffer[: sas_metadata.numel()].copy_(sas_metadata)
          return self.sas_metadata_buffer
- 
+
      def _build_qli_metadata(
 @@ -1057,27 +1057,22 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
- 
+
          qli_metadata = metadata_cache.get("qli")
          if qli_metadata is None:
 -            qli_metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
@@ -5312,12 +5351,12 @@ index fbcc612..d376a9e 100644
 -                device=str(self.seqused_q.device),
              )
              metadata_cache["qli"] = qli_metadata
- 
+
 -        self.qli_metadata_buffer[:DSA_METADATA_BUFFER_SIZE] = qli_metadata
 +        self.qli_metadata_buffer.zero_()
 +        self.qli_metadata_buffer[: qli_metadata.numel()].copy_(qli_metadata)
          return self.qli_metadata_buffer
- 
+
      def enable_device_metadata(self) -> None:
 @@ -1513,6 +1508,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
              sas_seq_lens = seq_lens
@@ -5352,7 +5391,7 @@ index fbcc612..d376a9e 100644
 @@ -1945,15 +1945,14 @@ class AscendDSAImpl(AttentionImplBase[Any]):
          cos = req_metadata.cos[layer_name]
          sin = req_metadata.sin[layer_name]
- 
+
 -        negate_sin = get_current_hardware_profile().supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN)
 +        negate_sin = False # get_current_hardware_profile().supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN)
          sin_arg = sin[:actual_tokens] if negate_sin else -sin[:actual_tokens]
@@ -5365,10 +5404,10 @@ index fbcc612..d376a9e 100644
              partial_slice=[self.nope_head_dim, self.head_dim],
 -            negate_sin=negate_sin,
          )
- 
+
          # o
 @@ -1988,7 +1987,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
- 
+
          # q
          if _is_w8a8_dynamic(self.wq_b):
 -            qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
@@ -5379,7 +5418,7 @@ index fbcc612..d376a9e 100644
 @@ -2005,7 +2004,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
              qr_pertoken_scale = None
          q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
- 
+
 -        torch.ops._C_ascend.inplace_partial_rotary_mul(
 +        torch.ops.cann_ops_transformer.inplace_partial_rotary_mul(
              q.unsqueeze(1),
@@ -5388,7 +5427,7 @@ index fbcc612..d376a9e 100644
 @@ -2030,7 +2029,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
              assert self.rope_head_dim is not None
              kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
- 
+
 -            torch.ops._C_ascend.inplace_partial_rotary_mul(
 +            torch.ops.cann_ops_transformer.inplace_partial_rotary_mul(
                  kv.unsqueeze(1),
@@ -5431,7 +5470,7 @@ index fbcc612..d376a9e 100644
 +                    output.record_stream(main_stream)
                  e_tail_overlap_done = torch.npu.current_stream().record_event()
              tail_overlap_output = overlap_result, e_tail_overlap_done
- 
+
          q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
 -        torch.ops._C_ascend.inplace_partial_rotary_mul(
 +        torch.ops.cann_ops_transformer.inplace_partial_rotary_mul(
@@ -5446,11 +5485,11 @@ index fbcc612..d376a9e 100644
 +        ) = DeviceOperator.unpack_dsa_forward_kv_cache(
 +            kv_cache, self.compress_ratio
 +        )
- 
+
          common_attn_metadata = layer_metadata.attention
          if common_attn_metadata is None:
 diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
-index 9cde26f..b29410d 100644
+index 9cde26f..6166bb5 100644
 --- a/vllm_ascend/attention/dsa_v41.py
 +++ b/vllm_ascend/attention/dsa_v41.py
 @@ -660,7 +660,7 @@ class AscendDSAV41Impl:
@@ -5462,6 +5501,15 @@ index 9cde26f..b29410d 100644
              q,
              ori_kv=attn.dsa_attn.swa_cache_layer.kv_cache[0],
              cmp_kv=source_cache,
+@@ -1148,7 +1148,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
+                     num_heads_q=64,
+                     num_heads_kv=1,
+                     head_dim=512,
+-                    quant_mode=1,
++                    quant_mode=4,
+                     layout_q="TND",
+                     layout_kv="PA_BBND",
+                     has_ori_kv=True,
 @@ -1179,7 +1179,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                  if num_actual_tokens == 0:
                      self._smla_metadata.zero_()
@@ -5473,7 +5521,7 @@ index 9cde26f..b29410d 100644
                      head_dim,
 @@ -1257,7 +1257,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
              else:
- 
+
                  def build_qli_metadata() -> None:
 -                    value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
 +                    value = torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
@@ -5485,7 +5533,7 @@ index 33ef7d6..48e4122 100644
 --- a/vllm_ascend/attention/mixed_quant_sparse_flash_mla.py
 +++ b/vllm_ascend/attention/mixed_quant_sparse_flash_mla.py
 @@ -30,12 +30,15 @@ def _get_mixed_quant_sparse_flash_mla_ops() -> tuple[Callable, Callable]:
- 
+
  def _adapt(kwargs):
      kwargs.pop("device", None)
 -    kwargs.pop("kv_quant_mode", None)
@@ -5506,7 +5554,7 @@ index 33ef7d6..48e4122 100644
          kwargs["seqused_ori_kv"] = kwargs.pop("seqused_kv")
      if "max_seqlen_kv" in kwargs:
 @@ -53,6 +56,8 @@ def mixed_quant_sparse_flash_mla_metadata(**kwargs):
- 
+
  def mixed_quant_sparse_flash_mla(q, **kwargs):
      _adapt(kwargs)
 +    if kwargs["quant_mode"] == 1:
@@ -5520,8 +5568,8 @@ index 330ed6e..c451845 100644
 +++ b/vllm_ascend/batch_invariant.py
 @@ -125,6 +125,14 @@ def override_envs_for_invariance():
  _batch_invariant_LIB = None
- 
- 
+
+
 +def is_ascend_batch_invariant_enabled() -> bool:
 +    """Whether Ascend RL consistency paths are enabled.
 +
@@ -5536,7 +5584,7 @@ index 330ed6e..c451845 100644
 @@ -176,10 +184,18 @@ def init_batch_invariance():
      2. Registers batch-invariant implementations for torch operators
      3. Enables batch-invariant flash attention
- 
+
 -    Call this function early in your application, or set VLLM_BATCH_INVARIANT=1
 -    environment variable to enable automatically.
 +    Call this function early in your application. The Ascend RL consistency
@@ -5555,12 +5603,32 @@ index 330ed6e..c451845 100644
          if HAS_TRITON or HAS_ASCENDC_BATCH_INVARIANT:
              logger.info(
                  "Enabling batch-invariant mode for vLLM on Ascend NPU.",
+diff --git a/vllm_ascend/core/kv_cache_interface.py b/vllm_ascend/core/kv_cache_interface.py
+index 16e501e..6b34657 100644
+--- a/vllm_ascend/core/kv_cache_interface.py
++++ b/vllm_ascend/core/kv_cache_interface.py
+@@ -256,6 +256,7 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
+     compress_ratio: int = 1
+     model_version: str | None = None
+     indexes_kv_by_block_stride: bool = False
++    same_step_hits: bool = True
+
+     def __post_init__(self):
+         pass
+@@ -297,6 +298,7 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
+             cache_dtype_str=cache_dtype_str_set.pop(),
+             compress_ratio=compress_ratio_set.pop(),
+             model_version=model_version_set.pop(),
++            same_step_hits=all(spec.same_step_hits for spec in specs),
+         )
+
+
 diff --git a/vllm_ascend/device/device_op.py b/vllm_ascend/device/device_op.py
 index 857854b..e696366 100644
 --- a/vllm_ascend/device/device_op.py
 +++ b/vllm_ascend/device/device_op.py
 @@ -39,8 +39,6 @@ if TYPE_CHECKING:
- 
+
  ACL_HOST_REG_MAPPED = 0x2
  ACL_HOST_REG_PINNED = 0x10000000
 -
@@ -5589,7 +5657,7 @@ index 857854b..e696366 100644
 -            **({"negate_sin": inverse} if supports_negate_sin else {}),
          )
          return x
- 
+
 @@ -262,6 +259,8 @@ class BaseDeviceAdaptor:
              expert_tokens_num_flag=expert_tokens_num_flag,
              active_expert_range=active_expert_range,
@@ -5597,7 +5665,7 @@ index 857854b..e696366 100644
 +            drop_pad_mode=0,
 +            row_idx_type=0,
          )
- 
+
      @staticmethod
 @@ -283,9 +282,10 @@ class BaseDeviceAdaptor:
          eps: float = 1e-20,
@@ -5619,11 +5687,11 @@ index 857854b..e696366 100644
 -            bias_opt=bias_opt,
          )
          return topk_weights, topk_ids.to(torch.int32), out
- 
+
 @@ -343,6 +342,22 @@ class BaseDeviceAdaptor:
- 
+
          return hidden_states, dynamic_scale
- 
+
 +    @staticmethod
 +    def dsa_rms_norm_dynamic_quant(
 +        hidden_states: torch.Tensor,
@@ -5658,7 +5726,7 @@ index 857854b..e696366 100644
              rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
 -            return_softmax_lse=return_lse,
          )
- 
+
 -    # ===== SWA / Compressor KV Scatter =====
 +    @staticmethod
 +    def dsa_compressor(*args, **kwargs):
@@ -5686,7 +5754,7 @@ index 857854b..e696366 100644
 +            partial_slice=[compressor_head_dim - rope_head_dim, compressor_head_dim],
 +        )
 +        return compressed_kv
- 
+
      @staticmethod
      def dsa_kv_compress_scatter(cache, x, slot_mapping):
 @@ -768,6 +807,7 @@ class BaseDeviceAdaptor:
@@ -5698,8 +5766,8 @@ index 857854b..e696366 100644
          full_cache = kv_cache[idx_full] if len(kv_cache) > idx_full else None
          if compress_ratio == 4:
 @@ -1008,6 +1048,7 @@ class BaseDeviceAdaptor:
- 
- 
+
+
  class A5DeviceAdaptor(BaseDeviceAdaptor):
 +
      @staticmethod
@@ -5722,7 +5790,7 @@ index 857854b..e696366 100644
              weight.t(),
 @@ -1304,44 +1347,27 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
          return hidden_states, A5DeviceAdaptor.maybe_normalize_mxfp_scale_layout(dynamic_scale)
- 
+
      @staticmethod
 -    def npu_grouped_matmul_swiglu_quant(
 -        *,
@@ -5759,7 +5827,7 @@ index 857854b..e696366 100644
 +    ) -> tuple[torch.Tensor, torch.Tensor]:
 +        normalized = torch_npu.npu_rms_norm(hidden_states, weight, epsilon)[0]
 +        return torch_npu.npu_dynamic_quant(normalized, smooth_scales=smooth_scales)
- 
+
 -        return torch_npu.npu_grouped_matmul_swiglu_quant_v2(
 -            x=x,
 -            weight=weight,
@@ -5782,12 +5850,12 @@ index 857854b..e696366 100644
 +            dst_type=torch.float8_e4m3fn,
 +            scale_alg=1,
          )
- 
+
      @staticmethod
 @@ -1518,46 +1544,113 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
              value=value,
          )
- 
+
 +    @staticmethod
 +    def dsa_kv_compress_scatter(cache, x, slot_mapping):
 +        """Scatter KV into cache with fused quantization+compression.
@@ -5804,7 +5872,7 @@ index 857854b..e696366 100644
 +        )
 +
      # ===== Indexer Quant + Scatter =====
- 
+
      @staticmethod
 -    def indexer_quantize_query(q):
 -        """Quantize indexer query. A5: fp8 quant, no extra scale conversion."""
@@ -5824,7 +5892,7 @@ index 857854b..e696366 100644
 +            return packed.view(torch.uint8), scale.view(torch.float8_e8m0fnu)
          q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
          return q_quant, q_scale
- 
+
      @staticmethod
 -    def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
 -        """Quantize q (fp8) and scatter kv via fused indexer_compress_epilog_v2.
@@ -5844,7 +5912,7 @@ index 857854b..e696366 100644
 +        """Quantize q (fp8) and scatter kv via indexer_quant_cache.
 +        Uses separate k_cache and scale_cache tensors."""
 +        q, q_scale = DeviceOperator.indexer_quantize_query(q, is_mxfp4)
- 
+
          kv_out = kv
          kv_scale_out = None
          if kv is not None:
@@ -5875,9 +5943,9 @@ index 857854b..e696366 100644
              )
 +            kv_out = quantized_kv
 +            kv_scale_out = kv_scale
- 
+
          return q, q_scale, kv_out, kv_scale_out
- 
+
      @staticmethod
 -    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
 +    def indexer_quant_scatter_part1(
@@ -5918,7 +5986,7 @@ index 857854b..e696366 100644
 +            x_scale=1.0,
          )
          return kv, None
- 
+
 @@ -1570,14 +1663,18 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
      @staticmethod
      def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
@@ -5943,7 +6011,7 @@ index 857854b..e696366 100644
 +            round_scale=True,
 +            x_scale=1.0,
          )
- 
+
      # ===== Lightning Indexer Dtype Prep =====
 diff --git a/vllm_ascend/device/mxfp_compat.py b/vllm_ascend/device/mxfp_compat.py
 index 278c08a..9919356 100644
@@ -5951,8 +6019,8 @@ index 278c08a..9919356 100644
 +++ b/vllm_ascend/device/mxfp_compat.py
 @@ -18,6 +18,14 @@ QUANT_DTYPES = tuple(dtype for dtype in (FLOAT4_E2M1FN_X2_DTYPE, HIFLOAT8_DTYPE)
  SCALE_DTYPES = tuple(dtype for dtype in (FLOAT8_E8M0FNU_DTYPE,) if dtype is not None)
- 
- 
+
+
 +def resolve_transfer_dtype(dtype_name: str):
 +    """Resolve the storage dtype used to unpack a transferred weight."""
 +    # MXFP4 data and E8M0 scales are transferred as packed bytes.
@@ -5963,7 +6031,7 @@ index 278c08a..9919356 100644
 +
  def _get_missing_symbols(symbols: tuple[str, ...]) -> list[str]:
      return [symbol for symbol in symbols if not hasattr(torch_npu, symbol)]
- 
+
 diff --git a/vllm_ascend/distributed/device_communicators/pyhccl_wrapper.py b/vllm_ascend/distributed/device_communicators/pyhccl_wrapper.py
 index a09ce39..0b7f4c7 100644
 --- a/vllm_ascend/distributed/device_communicators/pyhccl_wrapper.py
@@ -5975,7 +6043,7 @@ index a09ce39..0b7f4c7 100644
 +    # HCCL FP8 enum values from hcomm_types.h (CANN 9.3+).
 +    hcclFloat8E4M3 = 15
 +    hcclFloat8E5M2 = 16
- 
+
      @classmethod
      def from_torch(cls, dtype: torch.dtype) -> int:
 @@ -78,6 +81,10 @@ class hcclDataTypeEnum:
@@ -5987,15 +6055,15 @@ index a09ce39..0b7f4c7 100644
 +        if dtype == torch.float8_e5m2:
 +            return cls.hcclFloat8E5M2
          raise ValueError(f"Unsupported dtype: {dtype}")
- 
- 
+
+
 diff --git a/vllm_ascend/distributed/kv_transfer/ascend_multi_connector.py b/vllm_ascend/distributed/kv_transfer/ascend_multi_connector.py
 index fd6f359..806777f 100644
 --- a/vllm_ascend/distributed/kv_transfer/ascend_multi_connector.py
 +++ b/vllm_ascend/distributed/kv_transfer/ascend_multi_connector.py
 @@ -43,6 +43,51 @@ def _set_layerwise_prefetch_device() -> None:
- 
- 
+
+
  class AscendMultiConnector(MultiConnector, SupportsHMA):
 +    supports_weight_version_cache_salt = True
 +
@@ -6048,7 +6116,7 @@ index fd6f359..806777f 100644
 @@ -50,6 +95,14 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
              kv_cache_config=kv_cache_config,
          )
- 
+
 +        cache_config = getattr(vllm_config, "cache_config", None)
 +        if getattr(cache_config, "enable_weight_version_cache_salt", False) is True:
 +            for connector in self._connectors:
@@ -6063,7 +6131,7 @@ index fd6f359..806777f 100644
 @@ -76,6 +129,10 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
              for connector in self._connectors
          )
- 
+
 +        self.requires_mamba_state_copy_after_load = any(
 +            getattr(connector, "requires_mamba_state_copy_after_load", False) for connector in self._connectors
 +        )
@@ -6072,7 +6140,7 @@ index fd6f359..806777f 100644
          for connector in self._non_slot_release_connectors:
              hook = getattr(connector, "on_kv_cache_written", None)
 diff --git a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
-index e31a2e8..0251f2a 100644
+index e31a2e8..6cd844d 100644
 --- a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
 +++ b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
 @@ -23,7 +23,6 @@ import torch
@@ -6084,7 +6152,7 @@ index e31a2e8..0251f2a 100644
  from vllm.distributed import get_pcp_group
  from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 @@ -58,6 +57,13 @@ from vllm.v1.request import RequestStatus
- 
+
  from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
  from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
 +from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_read_lifetime import (
@@ -6099,8 +6167,8 @@ index e31a2e8..0251f2a 100644
      PD_QOS_DEFAULT,
 @@ -174,85 +180,6 @@ class SizedDict(OrderedDict):
              return value
- 
- 
+
+
 -class KVCacheTaskTracker:
 -    def __init__(self):
 -        super().__init__()
@@ -6218,7 +6286,7 @@ index e31a2e8..0251f2a 100644
 @@ -1499,6 +1433,30 @@ class KVCacheRecvingThread(threading.Thread):
                  self._return_remote_socket(sock, remote_host, remote_handshake_port)
                  logger.debug("Returned socket to pool for %s:%d", remote_host, remote_handshake_port)
- 
+
 +    def _send_kv_read_signal(
 +        self,
 +        message: bytes,
@@ -6247,8 +6315,8 @@ index e31a2e8..0251f2a 100644
          self,
          request_id: str,
 @@ -1606,6 +1564,19 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
- 
- 
+
+
  class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 +    # P binds before prefix lookup; D validates and inherits the returned salt
 +    # in InputProcessor before connector admission or local cache lookup.
@@ -6276,7 +6344,7 @@ index e31a2e8..0251f2a 100644
              * vllm_config.parallel_config.pipeline_parallel_size
              * self.pcp_size
 @@ -1901,6 +1872,10 @@ class MooncakeConnectorScheduler:
- 
+
              request._all_token_ids.pop()
              request.num_prompt_tokens -= 1
 +            # Explicit conversation salts already have hashes. Rebuild after
@@ -6285,7 +6353,7 @@ index e31a2e8..0251f2a 100644
 +            request.update_block_hashes()
              request.max_tokens = 1
              params["_p_side_truncated"] = True
- 
+
 @@ -2057,6 +2032,7 @@ class MooncakeConnectorScheduler:
              remote_block_ids=computed_block_ids,
              remote_engine_id=self.engine_id,
@@ -6304,17 +6372,17 @@ index e31a2e8..0251f2a 100644
              * vllm_config.parallel_config.pipeline_parallel_size
              * self.pcp_size
 @@ -2677,6 +2653,7 @@ class MooncakeConnectorWorker:
- 
+
          validate_register_region_count(register_regions)
          global_te.register_buffer(register_regions.ptrs, register_regions.lengths)
 +        self._kv_registration = MooncakeKVCacheRegistration(global_te, register_regions.ptrs, register_regions.lengths)
- 
+
          logger.debug(
              "Mooncake register kv caches metadata: kv_group2layeridx=%s, kv_caches_base_addr=%s, "
 @@ -2753,6 +2730,15 @@ class MooncakeConnectorWorker:
                  raise RuntimeError("Timeout waiting for KV Cache thread to be ready.")
              time.sleep(3)
- 
+
 +    def suspend_kv_cache(self) -> None:
 +        pending = self.kv_recv_thread.request_queue if self.kv_recv_thread is not None else None
 +        tracker = self.kv_send_thread.task_tracker if self.kv_send_thread is not None else None
@@ -6327,6 +6395,29 @@ index e31a2e8..0251f2a 100644
      def get_finished(self) -> tuple[set[str], set[str]]:
          done_sending = (
              self.kv_send_thread.get_and_clear_finished_requests(  # type: ignore[union-attr]
+@@ -3050,6 +3036,22 @@ class MooncakeConnectorWorker:
+         across P workers. Unequal P/D prefix-cache hits reduce the number of
+         remote blocks that still need to be pulled.
+         """
++        if meta.num_external_tokens == 0 and not any(meta.local_block_ids):
++            # Prefix replay can discard a short remote hit entirely. Keep the
++            # normal PCP/DCP/HMA notification routing, but provide empty groups
++            # before any path indexes logical cache IDs. Clear remote IDs too:
++            # Mamba's whole-state path must not request a copy into an empty group.
++            meta = copy.copy(meta)
++            num_groups = (
++                max(
++                    (self._get_kv_cache_group_id(idx, spec) for idx, (spec, _) in self.kv_group2layeridx.items()),
++                    default=-1,
++                )
++                + 1
++            )
++            meta.local_block_ids = tuple([] for _ in range(num_groups))
++            meta.remote_block_ids = tuple([] for _ in range(num_groups))
++
+         prefill_tp_size: int = meta.remote_ptp_size if meta.remote_ptp_size is not None else self._prefill_tp_size
+
+         is_decode_only_dcp = self.dcp_size > 1 and meta.remote_dcp_size == 1
 diff --git a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_d2rh_connector.py b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_d2rh_connector.py
 index c981056..449f73a 100644
 --- a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_d2rh_connector.py
@@ -6334,7 +6425,7 @@ index c981056..449f73a 100644
 @@ -2560,6 +2560,10 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
  class MooncakeConnector(BaseMooncakeConnector):
      """V1 connector interface with D Host staging scheduler/worker extensions."""
- 
+
 +    # D2RH registers both device and host staging buffers without the base
 +    # worker's registration lifecycle.
 +    supports_kv_preserving_sleep = False
@@ -6362,8 +6453,8 @@ index e92a15e..805a41c 100644
      global_te,
 @@ -210,85 +217,6 @@ class SizedDict(OrderedDict):
              return value
- 
- 
+
+
 -class KVCacheTaskTracker:
 -    def __init__(self):
 -        super().__init__()
@@ -6471,7 +6562,7 @@ index e92a15e..805a41c 100644
 @@ -862,7 +796,10 @@ class KVCacheRecvingThread(threading.Thread):
                      dst_list.append(dst)
                      length_list.append(length)
- 
+
 -        ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
 +        if not src_list:
 +            return
@@ -6483,7 +6574,7 @@ index e92a15e..805a41c 100644
 @@ -968,7 +905,10 @@ class KVCacheRecvingThread(threading.Thread):
                  dst_list.append(dst)
                  length_list.append(length)
- 
+
 -        ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
 +        if not src_list:
 +            return
@@ -6495,7 +6586,7 @@ index e92a15e..805a41c 100644
 @@ -1196,6 +1136,30 @@ class KVCacheRecvingThread(threading.Thread):
                  self._return_remote_socket(sock, remote_host, remote_handshake_port)
                  logger.debug("Returned socket to pool for %s:%d", remote_host, remote_handshake_port)
- 
+
 +    def _send_kv_read_signal(
 +        self,
 +        message: bytes,
@@ -6524,8 +6615,8 @@ index e92a15e..805a41c 100644
          self,
          request_id: str,
 @@ -1296,6 +1260,17 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
- 
- 
+
+
  class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 +    supports_weight_version_cache_salt = True
 +    supports_kv_preserving_sleep = True
@@ -6551,7 +6642,7 @@ index e92a15e..805a41c 100644
          )
 @@ -1971,6 +1947,7 @@ class MooncakeConnectorWorker:
              lengths = register_regions.lengths
- 
+
          global_te.register_buffer(ptrs, lengths)
 +        self._kv_registration = MooncakeKVCacheRegistration(global_te, ptrs, lengths)
          # After KV Caches registered, start the sending or receiving thread.
@@ -6560,7 +6651,7 @@ index e92a15e..805a41c 100644
 @@ -2036,6 +2013,15 @@ class MooncakeConnectorWorker:
                  raise RuntimeError("Timeout waiting for KV Cache thread to be ready.")
              time.sleep(3)
- 
+
 +    def suspend_kv_cache(self) -> None:
 +        pending = self.kv_recv_thread.request_queue if self.kv_recv_thread is not None else None
 +        tracker = self.kv_send_thread.task_tracker if self.kv_send_thread is not None else None
@@ -6839,7 +6930,7 @@ index 3580c9b..9dec63e 100644
 @@ -28,7 +35,10 @@ from vllm.v1.outputs import KVConnectorOutput
  from vllm.v1.request import Request
  from vllm.v1.serial_utils import MsgpackDecoder
- 
+
 -from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import AscendStoreKVConnectorWorkerMetadata
 +from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import (
 +    AscendStoreKVConnectorWorkerMetadata,
@@ -6849,8 +6940,8 @@ index 3580c9b..9dec63e 100644
      KVPoolScheduler,
      get_zmq_rpc_path_lookup,
 @@ -71,6 +81,8 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
- 
- 
+
+
  class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 +    supports_weight_version_cache_salt = True
 +
@@ -6859,12 +6950,12 @@ index 3580c9b..9dec63e 100644
          """
 @@ -80,11 +92,18 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
          return extra_config.get("use_layerwise", False)
- 
+
      def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig | None = None):
 +        resolve_cache_prefix(vllm_config)
          super().__init__(vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config)
          self.kv_role = vllm_config.kv_transfer_config.kv_role
- 
+
          extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
 +        self.backend_name = extra_config.get("backend", "mooncake").lower()
          self.use_layerwise = extra_config.get("use_layerwise", False)
@@ -6879,7 +6970,7 @@ index 3580c9b..9dec63e 100644
 @@ -124,6 +143,22 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
      # Scheduler Side Methods
      ############################################################
- 
+
 +    def set_xfer_handshake_metadata_pp_aware(self, metadata) -> None:
 +        """Ignore P/D handshake metadata; pool keys handle rank placement."""
 +        pass
@@ -6902,7 +6993,7 @@ index 3580c9b..9dec63e 100644
 @@ -271,6 +306,16 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
          )
          return done_sending, done_recving
- 
+
 +    def get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorTransferResults:
 +        done_sending, done_recving = self.get_finished(finished_req_ids)
 +        assert self.connector_worker is not None
@@ -6919,7 +7010,7 @@ index 3580c9b..9dec63e 100644
 @@ -292,6 +337,26 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
          assert self.connector_scheduler is not None
          self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
- 
+
 +    def reset_cache(self) -> bool | None:
 +        """Drop external Mooncake KV after a prefix-cache reset.
 +
@@ -6995,15 +7086,15 @@ index 3580c9b..9dec63e 100644
 +                    logger.exception("Error handling AscendStore lookup/reset request")
 +                    response = (0).to_bytes(4, "big") if msg_type == LOOKUP_MSG else RESP_ERR
                  self.socket.send(response)
- 
+
          self.thread = threading.Thread(target=process_request, daemon=True)
 diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
 index 333f02c..14ce434 100644
 --- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
 +++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
 @@ -192,6 +192,12 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
- 
- 
+
+
  class MooncakeBackend(Backend):
 +    def remove_all(self) -> None:
 +        """Delete every object on the Mooncake master. The client stays open."""
@@ -7019,13 +7110,13 @@ index 333f02c..14ce434 100644
          self._store_init_lock = threading.Lock()
          self._layerwise_session_api_validated = False
 +        self._registered_buffer_ptrs: set[int] = set()
- 
+
          if not self._lazy_init:
              self.store = self._setup_store()
 @@ -322,23 +329,38 @@ class MooncakeBackend(Backend):
      def set_device(self):
          torch.npu.set_device(self.device_id)
- 
+
 +    @property
 +    def uses_shared_transfer_engine(self) -> bool:
 +        return not self._use_store_independent_te and not self._use_fabric_mem
@@ -7051,7 +7142,7 @@ index 333f02c..14ce434 100644
              local_hostname = get_ip()
              global_te.get_transfer_engine(local_hostname, device_name=None)
              global_te.register_buffer(ptrs, lengths)
- 
+
 +    def unregister_buffer(self, ptrs: list[int]) -> None:
 +        if self._use_store_independent_te:
 +            assert self.store is not None
@@ -7078,23 +7169,23 @@ index 6511dc5..4fb9969 100644
  from dataclasses import dataclass, field, replace
 -from typing import Any, cast
 +from typing import TYPE_CHECKING, Any, cast
- 
+
  import torch
  from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata, KVConnectorWorkerMetadata
 @@ -12,6 +12,9 @@ from vllm.utils.math_utils import cdiv
  from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList
  from vllm.v1.core.sched.output import NewRequestData
- 
+
 +if TYPE_CHECKING:
 +    from vllm.config import VllmConfig
 +
  _GROUPED_BLOCK_HASH_DOMAIN = b"vllm-ascend-grouped-block-hash-v1\0"
  _GROUPED_BLOCK_HASH_LENGTH_PREFIX_BYTES = 4
- 
+
 @@ -21,6 +24,52 @@ HYBRID_CACHE_C128_TRANSFER_NAMESPACE = "hybrid_c128_chunk_v1"
  HYBRID_CACHE_C128_FAMILY = "c128"
- 
- 
+
+
 +def resolve_cache_prefix(vllm_config: VllmConfig) -> str:
 +    """Validate Store isolation and resolve its training-run namespace.
 +
@@ -7256,11 +7347,11 @@ index 6511dc5..4fb9969 100644
          return addr_list, size_list, block_id
 @@ -1013,6 +1076,7 @@ class LoadSpec:
      can_load: bool
- 
+
      token_len: int = 0
 +    block_hashes: list[BlockHash] | None = None
- 
- 
+
+
  @dataclass(init=False)
 @@ -1202,7 +1266,7 @@ class ReqMeta:
          if block_ids_by_group is None:
@@ -7283,7 +7374,7 @@ index 6511dc5..4fb9969 100644
 +            block_hashes = load_spec.block_hashes
          input_token_len = tracker.token_len
          history_token_len = tracker.num_saved_tokens
- 
+
 diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/coordinator.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/coordinator.py
 index ed1f4b3..8f30af7 100644
 --- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/coordinator.py
@@ -7291,7 +7382,7 @@ index ed1f4b3..8f30af7 100644
 @@ -27,10 +27,11 @@ _MANAGER_CLASS_CACHE_ATTR = "_manager_class_cache"
  class ExternalCachedBlockPool:
      """Duck-typed BlockPool backed by external AscendStore key existence."""
- 
+
 -    def __init__(self, exists: set[tuple[int, bytes]] | None = None) -> None:
 +    def __init__(self, hash_block_size: int, exists: set[tuple[int, bytes]] | None = None) -> None:
          # exists=None is used for load/store masks where hit length has already
@@ -7300,11 +7391,11 @@ index ed1f4b3..8f30af7 100644
 +        self.hash_block_size = hash_block_size
          self.null_block = KVCacheBlock(block_id=0)
          self._present_block = KVCacheBlock(block_id=1)
- 
+
 @@ -46,6 +47,15 @@ class ExternalCachedBlockPool:
              return [self._present_block] * len(group_ids)
          return None
- 
+
 +    def with_hash_block_size(self, hash_block_size: int) -> ExternalCachedBlockPool:
 +        """View pre-grouped external hashes at the requested block size."""
 +        if hash_block_size == self.hash_block_size:
@@ -7314,7 +7405,7 @@ index ed1f4b3..8f30af7 100644
 +        view._present_block = self._present_block
 +        return view
 +
- 
+
  class AscendStoreCoordinator:
      """Hybrid cache-hit/mask coordinator for AscendStore external KV Pool.
 @@ -178,7 +188,7 @@ class AscendStoreCoordinator:
@@ -7347,7 +7438,7 @@ index ed1f4b3..8f30af7 100644
                  blocks_by_group[group_id] = blocks
 -            return tuple(blocks_by_group), len(hit_blocks[0]) * spec.block_size
 +            return tuple(blocks_by_group), hit_length
- 
+
          hit_length = max_length
          hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * len(self.kv_cache_groups)
 @@ -299,17 +309,16 @@ class AscendStoreCoordinator:
@@ -7405,12 +7496,12 @@ index cd74cf8..be778d9 100644
              if req_id not in self.stored_requests:
 -                self.request_queue.task_done()
                  return
- 
+
              store_masks = self._store_mask(req_meta)
 @@ -409,12 +413,16 @@ class KVCacheStoreSendingThread(KVTransferThread):
                      if self._mask_allows_chunk(store_masks, group_id, chunk.raw_start)
                  ]
- 
+
 -                if (
 -                    not self.dcp_size > 1
 +                tp_replicas = (
@@ -7425,7 +7516,7 @@ index cd74cf8..be778d9 100644
 +                shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
 +                shard_size = self.pcp_size * tp_replicas
 +                chunks = chunks[shard_rank::shard_size]
- 
+
                  if not chunks:
                      continue
 @@ -502,10 +510,9 @@ class KVCacheStoreSendingThread(KVTransferThread):
@@ -7438,8 +7529,8 @@ index cd74cf8..be778d9 100644
 -        self.request_queue.task_done()
 +            self.dec_stored_request(req_id)
 +            self.request_queue.task_done()
- 
- 
+
+
  class KVCacheStoreRecvingThread(KVTransferThread):
 @@ -521,6 +528,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
          invalid_block_ids_lock: threading.Lock,
@@ -7465,7 +7556,7 @@ index cd74cf8..be778d9 100644
 +            # The connector also reports these failures as receive completions.
 +            self.finished_requests.difference_update(failed)
 +        return failed
- 
+
      def _handle_request(self, req_meta: ReqMeta):
 +        try:
 +            self._load_request(req_meta)
@@ -7541,7 +7632,7 @@ index cd74cf8..be778d9 100644
          )
 -        self.set_finished_request(req_id)
 -        self.request_queue.task_done()
- 
+
      def _record_load_failures(
          self,
 @@ -640,10 +641,13 @@ class KVCacheStoreRecvingThread(KVTransferThread):
@@ -7561,7 +7652,7 @@ index cd74cf8..be778d9 100644
              with self._invalid_block_ids_lock:
 @@ -662,7 +666,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
          assert transfer_config.chunk_tokens is not None
- 
+
          token_len = req_meta.load_spec.token_len  # type: ignore[union-attr]
 -        req_id = req_meta.req_id
          group_ids = req_meta.kv_cache_group_ids or [0]
@@ -7569,21 +7660,21 @@ index cd74cf8..be778d9 100644
          addr_list: list[list[int]] = []
 @@ -704,8 +707,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                  block_id_list.append(block_id)
- 
+
          if not key_list and not c128_chunks:
 -            self.set_finished_request(req_id)
 -            self.request_queue.task_done()
              return
- 
+
          if key_list:
 @@ -749,9 +750,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
              results = self.m_store.get(page_keys, page_addrs, page_sizes)
              self._record_load_failures(req_meta, page_block_ids, results)
- 
+
 -        self.set_finished_request(req_id)
 -        self.request_queue.task_done()
 -
- 
+
  class KVCacheStoreLayerSendingThread(KVTransferThread):
      def __init__(
 diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
@@ -7642,7 +7733,7 @@ index 5b27f20..030c407 100644
 @@ -256,6 +263,15 @@ class KVPoolScheduler:
          ]
          return tuple(clipped) if isinstance(block_ids, tuple) else clipped
- 
+
 +    def on_request_cache_salt_changed(self, request: "Request") -> None:
 +        """Forget an unstarted request's lookup after any prior load drained."""
 +        req_id = request.request_id
@@ -7658,7 +7749,7 @@ index 5b27f20..030c407 100644
 @@ -276,6 +292,9 @@ class KVPoolScheduler:
          if self.kv_role == "kv_consumer" and not self.consumer_is_to_load:
              return 0, False
- 
+
 +        if request.request_id in self._failed_load_requests:
 +            return 0, False
 +
@@ -7668,7 +7759,7 @@ index 5b27f20..030c407 100644
 @@ -284,6 +303,9 @@ class KVPoolScheduler:
          if token_len < self.cache_transfer_granularity:
              return 0, False
- 
+
 +        if num_computed_tokens >= token_len:
 +            return 0, False
 +
@@ -7685,7 +7776,7 @@ index 5b27f20..030c407 100644
              "KV pool load spec created req=%s vllm_cached=%d kvpool_cached=%d "
 @@ -373,6 +396,8 @@ class KVPoolScheduler:
          )
- 
+
          self.load_specs[request.request_id].can_load = True
 +        if self.load_async and not self.use_layerwise:
 +            self._loading_req_ids.add(request.request_id)
@@ -7694,7 +7785,7 @@ index 5b27f20..030c407 100644
              request.request_id,
 @@ -393,6 +418,7 @@ class KVPoolScheduler:
          force_skip_save = self.kv_role == "kv_consumer" and not self.consumer_is_to_put
- 
+
          for finished_req_id in scheduler_output.finished_req_ids:
 +            self._failed_load_requests.discard(finished_req_id)
              self._request_trackers.pop(finished_req_id, None)
@@ -7705,9 +7796,9 @@ index 5b27f20..030c407 100644
              self._request_trackers.pop(req_id, None)
              self._unfinished_requests.pop(req_id, None)
 +            self._loading_req_ids.discard(req_id)
- 
+
          meta = AscendConnectorMetadata(self._unfinished_request_ids, scheduler_output.preempted_req_ids)
- 
+
 @@ -561,7 +588,8 @@ class KVPoolScheduler:
                      request_tracker,
                      self.cache_transfer_granularity,
@@ -7741,7 +7832,7 @@ index 5b27f20..030c407 100644
 @@ -623,6 +664,10 @@ class KVPoolScheduler:
              else:
                  self.sending_events[event_id] = total
- 
+
 +    def update_finished_recving(self, finished_recving: set[str] | None) -> None:
 +        if finished_recving:
 +            self._loading_req_ids.difference_update(finished_recving)
@@ -7752,7 +7843,7 @@ index 5b27f20..030c407 100644
 @@ -665,6 +710,49 @@ class KVPoolScheduler:
              )
          return delay_free_blocks, None
- 
+
 +    def reset_store(self) -> bool:
 +        """Reset the store after all ranks have drained their transfers.
 +
@@ -7798,14 +7889,14 @@ index 5b27f20..030c407 100644
 +
      def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
          self._block_pool = gpu_block_pool
- 
+
 @@ -680,6 +768,8 @@ class LookupKeyClient:
              zmq.REQ,  # type: ignore[attr-defined]
              bind=False,
          )
 +        self.socket.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
 +        self._closed = False
- 
+
      def lookup(
          self,
 @@ -687,23 +777,51 @@ class LookupKeyClient:
@@ -7837,7 +7928,7 @@ index 5b27f20..030c407 100644
 +            return 0
          result = int.from_bytes(resp, "big")
          return result
- 
+
 +    def reset(self) -> bool:
 +        """Ask rank 0 to drain queued puts, then ``remove_all(force=True)``."""
 +        self.socket.send(RESET_MSG)
@@ -7857,8 +7948,8 @@ index 5b27f20..030c407 100644
 +    @property
 +    def closed(self) -> bool:
 +        return self._closed
- 
- 
+
+
  def get_zmq_rpc_path_lookup(vllm_config: "VllmConfig") -> str:
 -    dp_rank = vllm_config.parallel_config.data_parallel_rank
 +    dp_rank = vllm_config.parallel_config.data_parallel_index
@@ -7871,13 +7962,13 @@ index eb0044f..b118df0 100644
 +++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
 @@ -27,8 +27,8 @@ from vllm.v1.kv_cache_interface import (
  from vllm.v1.worker.utils import extract_layer_index
- 
+
  from vllm_ascend.attention.cache_layout import stable_model_fingerprint
 -
 -from vllm_ascend.attention.cache_layout import stable_model_fingerprint
 +from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import collect_configured_register_regions
 +from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_read_lifetime import MooncakeKVCacheRegistration
- 
+
  from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import (
      AscendConnectorMetadata,
 @@ -44,6 +44,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import
@@ -7933,7 +8024,7 @@ index eb0044f..b118df0 100644
 @@ -248,15 +248,18 @@ class KVPoolWorker:
                      for i in range(2, remaining_layers + 2):
                          partitions[-i] += 1
- 
+
 +        cache_prefix = resolve_cache_prefix(vllm_config)
 +        model_name = model_config.model.rstrip("/").split("/")[-1]
 +        if cache_prefix:
@@ -7962,7 +8053,7 @@ index eb0044f..b118df0 100644
 +        else:
 +            region_len = (self.num_blocks - 1) * block_stride + block_len if self.num_blocks else 0
          return block_len, block_stride, region_len, block_size_scale
- 
+
      @staticmethod
 @@ -641,16 +648,36 @@ class KVPoolWorker:
          group_block_strides: list[int] = []
@@ -8029,7 +8120,7 @@ index eb0044f..b118df0 100644
 +        if request.can_save and request.event_id is not None:
 +            self.kv_send_thread.mark_completed_events(request.event_id)  # type: ignore[union-attr]
 +        request.can_save = False
- 
+
      def _build_sync_load_group_plan(
          self,
 @@ -901,7 +923,11 @@ class KVPoolWorker:
@@ -8043,7 +8134,7 @@ index eb0044f..b118df0 100644
 +            logger.exception("AscendStore synchronous receive failed for request %s", request.req_id)
 +            ret = None
          self._record_sync_load_failures(request, block_id_list_c, ret)
- 
+
      def _load_c128_sync_chunks(
 @@ -972,6 +998,7 @@ class KVPoolWorker:
          self.group_block_stride: dict[int, list[int]] = {}
@@ -8056,7 +8147,7 @@ index eb0044f..b118df0 100644
 @@ -986,25 +1013,35 @@ class KVPoolWorker:
              first_kv_cache.shape,
          )
- 
+
 -        registered_regions: dict[int, tuple[int, int]] = {}
 -        for cache_or_caches in kv_caches.values():
 -            for cache in self._as_cache_tuple(cache_or_caches):
@@ -8105,12 +8196,12 @@ index eb0044f..b118df0 100644
 +            self._align_kv_ptrs(registered_regions)
 +            ptrs = [start for start, _ in registered_regions.values()]
 +            lengths = [end - start for start, end in registered_regions.values()]
- 
+
          if self.kv_cache_config is not None and self.use_hybrid:
              for group_id, group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
 @@ -1027,6 +1064,7 @@ class KVPoolWorker:
              )
- 
+
          self.m_store.register_buffer(ptrs, lengths)
 +        self._kv_sleep_registration = MooncakeKVCacheRegistration(self.m_store, ptrs, lengths)
          if self.use_layerwise_range:
@@ -8122,7 +8213,7 @@ index eb0044f..b118df0 100644
              group_num_layers=self.group_num_layers,
 +            group_cache_entry_segments=self.group_cache_entry_segments,
          )
- 
+
          if self.use_layerwise and not self.use_layerwise_range:
 @@ -1083,6 +1122,8 @@ class KVPoolWorker:
                      ready_event_sending,
@@ -8144,7 +8235,7 @@ index eb0044f..b118df0 100644
 @@ -1348,6 +1390,11 @@ class KVPoolWorker:
              self._invalid_block_ids.clear()
          return invalid_blocks
- 
+
 +    def get_failed_requests(self) -> set[str]:
 +        if isinstance(self.kv_recv_thread, KVCacheStoreRecvingThread):
 +            return self.kv_recv_thread.get_and_clear_failed_requests()
@@ -8154,9 +8245,9 @@ index eb0044f..b118df0 100644
          future: Future[None] = Future()
          future.set_result(None)
 @@ -1864,6 +1911,35 @@ class KVPoolWorker:
- 
+
          return finished_sending
- 
+
 +    def drain_kv_cache(self) -> None:
 +        # The scheduler has paused submission before invoking this worker RPC.
 +        if self.kv_send_thread is None:
@@ -8192,7 +8283,7 @@ index eb0044f..b118df0 100644
 @@ -1979,16 +2055,25 @@ class KVPoolWorker:
                  pass
          return chunk_hash.encode("utf-8")
- 
+
 +    def _expand_lookup_keys_by_rank(self, keys: list[str], group_id: int) -> list[str]:
 +        # PCP replicas share keys; expand only the physical KV partitions.
 +        expanded: list[str] = []
@@ -8219,7 +8310,7 @@ index eb0044f..b118df0 100644
 -                variants.append(self._replace_key_field(tp_key, "pp_rank", pp_rank))
 -        return variants
 +        return self._expand_lookup_keys_by_rank([key], group_id)
- 
+
      def _lookup_with_coordinator(
          self,
 @@ -2042,7 +2127,7 @@ class KVPoolWorker:
@@ -8234,7 +8325,7 @@ index eb0044f..b118df0 100644
 @@ -2112,22 +2197,8 @@ class KVPoolWorker:
                  if not keys:
                      return 0
- 
+
 -                multi_tp_keys = keys[:]
 -                group_tp_size = self.get_group_tp_size(group_id)
 -                for i in range(1, group_tp_size):
@@ -8253,7 +8344,7 @@ index eb0044f..b118df0 100644
 -                        multi_tp_keys.append(new_str)
 +                multi_tp_keys = self._expand_lookup_keys_by_rank(keys, group_id)
 +                num_ranks = len(multi_tp_keys) // len(keys)
- 
+
                  res = self.m_store.exists(multi_tp_keys)  # type: ignore[assignment]
                  num_block = len(keys)
 @@ -2136,7 +2207,7 @@ class KVPoolWorker:
@@ -8305,7 +8396,7 @@ index fe18ed0..2ae9f6d 100644
 +                if ret_value != 0:
 +                    raise RuntimeError(f"Mooncake memory unregistration failed: ptr={ptr}, ret={ret_value}.")
 +                self.registered_buffer_ptrs.remove(ptr)
- 
+
      def register_additional_buffer(self, ptrs: list[int], sizes: list[int]):
          """Register buffers allocated after the initial KV cache registration."""
 diff --git a/vllm_ascend/distributed/parallel_state.py b/vllm_ascend/distributed/parallel_state.py
@@ -8314,26 +8405,26 @@ index fc383f2..24f423c 100644
 +++ b/vllm_ascend/distributed/parallel_state.py
 @@ -10,12 +10,17 @@ from vllm.distributed.parallel_state import (
  )
- 
+
  from vllm_ascend.ascend_config import get_ascend_config
 +from vllm_ascend.utils import (
 +    AscendDeviceType,
 +    get_ascend_device_type,
 +)
- 
+
  if TYPE_CHECKING:
      from vllm.config import EngramConfig
- 
+
  # Currently, mc2 op need their own group coordinator.
  _MC2: GroupCoordinator | None = None
 +_DSV4_ELASTIC: GroupCoordinator | None = None
- 
+
  # Module specific tensor parallel groups
  _MLP_TP: GroupCoordinator | None = None
 @@ -161,8 +166,25 @@ def init_ascend_model_parallel(
      )
      group_ranks = [x.tolist() for x in group_ranks]
- 
+
 +    hf_text_config = get_current_vllm_config().model_config.hf_text_config
 +    use_elastic_buffer = (
 +        get_ascend_device_type() == AscendDeviceType.A5
@@ -8354,13 +8445,13 @@ index fc383f2..24f423c 100644
 +        _MC2 = _DSV4_ELASTIC
 +    else:
 +        _MC2 = init_model_parallel_group(group_ranks, get_world_group().local_rank, backend, group_name="mc2")
- 
+
      if get_ascend_config().eplb_config.dynamic_eplb:
          global _DYNAMIC_EPLB
 @@ -221,6 +243,11 @@ def get_mc2_group() -> GroupCoordinator:
      return _MC2
- 
- 
+
+
 +def get_dsv4_elastic_group() -> GroupCoordinator:
 +    assert _DSV4_ELASTIC is not None, "DeepSeek-V4 ElasticBuffer group is not initialized"
 +    return _DSV4_ELASTIC
@@ -8371,7 +8462,7 @@ index fc383f2..24f423c 100644
      return _MLP_TP
 @@ -267,6 +294,19 @@ def destroy_ascend_model_parallel():
      _KVPP = None
- 
+
      global _MC2
 +    global _DSV4_ELASTIC
 +    dsv4_elastic = _DSV4_ELASTIC
@@ -8396,7 +8487,7 @@ index 827dca0..cf1fc47 100644
 @@ -19,6 +19,7 @@ from vllm.distributed.weight_transfer.base import (
      WeightTransferUpdateInfo,
  )
- 
+
 +from vllm_ascend.device.mxfp_compat import resolve_transfer_dtype
  from vllm_ascend.distributed.weight_transfer.packed_tensor import (
      DEFAULT_PACKED_BUFFER_SIZE_BYTES,
@@ -8408,7 +8499,7 @@ index 827dca0..cf1fc47 100644
 -                    dtype = getattr(torch, dtype_name)
 +                    dtype = resolve_transfer_dtype(dtype_name)
                      yield (name, (shape, dtype))
- 
+
              packed_broadcast_consumer(
 @@ -204,7 +205,7 @@ class HCCLWeightTransferEngine(WeightTransferEngine[HCCLWeightTransferInitInfo,
          else:
@@ -8426,7 +8517,7 @@ index f5e4780..a7f5d98 100644
 @@ -30,6 +30,8 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
      packed_npu_ipc_producer,
  )
- 
+
 +from vllm_ascend.distributed.weight_transfer.vmm_ipc import VMM_HANDLE_TAG, VmmWeightExporter, VmmWeightImport
 +
  if TYPE_CHECKING:
@@ -8437,19 +8528,19 @@ index f5e4780..a7f5d98 100644
          # are only for the (unreachable) receive-before-init case.
          self.packed = False
 +        self._vmm_imports: dict[tuple[int, int], VmmWeightImport] = {}
- 
+
      def init_transfer_engine(self, init_info: NPUIPCWeightTransferInitInfo) -> None:
          """Record the trainer-supplied wire params so the worker decodes
 @@ -168,6 +171,7 @@ class NPUIPCWeightTransferEngine(  # type: ignore[no-redef]
          )
- 
+
          finalize_layerwise_reload(self.model, self.model_config)
 +        self._release_vmm_imports()
- 
+
      def receive_weights(self, update_info: NPUIPCWeightTransferUpdateInfo) -> None:
          """Receive weights from the trainer via NPU IPC handles.
 @@ -203,8 +207,10 @@ class NPUIPCWeightTransferEngine(  # type: ignore[no-redef]
- 
+
              assert isinstance(update_info.ipc_handles, list)
              weights = []
 -            for name, ipc_handle in zip(
@@ -8462,7 +8553,7 @@ index f5e4780..a7f5d98 100644
                  if physical_npu_id not in ipc_handle:
 @@ -216,6 +222,15 @@ class NPUIPCWeightTransferEngine(  # type: ignore[no-redef]
                      )
- 
+
                  args = ipc_handle[physical_npu_id]
 +                if args[0] == VMM_HANDLE_TAG:
 +                    _, key, size, offset = args
@@ -8477,9 +8568,9 @@ index f5e4780..a7f5d98 100644
                  # Index 6 is the device_index parameter in torch's
                  # IPC handle tuple (rebuild_npu_tensor). Update it
 @@ -227,8 +242,17 @@ class NPUIPCWeightTransferEngine(  # type: ignore[no-redef]
- 
+
          self.model.load_weights(weights)
- 
+
 +    def _release_vmm_imports(self) -> None:
 +        imports = getattr(self, "_vmm_imports", None)
 +        if imports:
@@ -8492,15 +8583,15 @@ index f5e4780..a7f5d98 100644
      def shutdown(self) -> None:
 -        pass
 +        self._release_vmm_imports()
- 
- 
+
+
  class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
 @@ -243,6 +267,7 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
      """
- 
+
      init_info_cls = NPUIPCTrainerInitInfo
 +    _vmm_exporter: VmmWeightExporter | None = None
- 
+
      def __init__(  # type: ignore[misc]
          self,
 @@ -252,6 +277,7 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
@@ -8518,19 +8609,19 @@ index f5e4780..a7f5d98 100644
 +        self._vmm_exporter = vmm_exporter
          self.device_index = torch.accelerator.current_device_index()
          self.npu_uuid = npu_generate_uuid()
- 
+
 @@ -355,20 +382,45 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
          shapes: list[list[int]] = []
          ipc_handles: list[dict[str, tuple]] = []
          weight_refs: list[torch.Tensor] = []
 +        has_vmm_weights = False
- 
+
 +        exporter = self._vmm_exporter
          for name, tensor in source:
              names.append(name)
              dtype_names.append(str(tensor.dtype).split(".")[-1])
              shapes.append(list(tensor.shape))
- 
+
              weight = tensor.detach().contiguous()
 +            ipc_args = exporter.export(weight) if exporter is not None else None
 +            if ipc_args is None and (exporter is None or not exporter.torch_ipc_event_failed):
@@ -8562,7 +8653,7 @@ index f5e4780..a7f5d98 100644
 -            # upstream's CUDA IPC engine.
 -            _, ipc_args = reduce_tensor(weight)
              ipc_handles.append({self.npu_uuid: ipc_args})
- 
+
 +        if has_vmm_weights:
 +            # Imported VMM storage carries no producer event.
 +            torch.npu.synchronize()
@@ -8584,7 +8675,7 @@ index a35d9af..fc9794b 100644
 @@ -9,6 +9,8 @@ from typing import Any
  import torch
  from torch.multiprocessing.reductions import reduce_tensor
- 
+
 +from vllm_ascend.distributed.weight_transfer.vmm_ipc import VMM_HANDLE_TAG, VmmWeightExporter, VmmWeightImport
 +
  # Default values for packed tensor configuration.
@@ -8604,7 +8695,7 @@ index a35d9af..fc9794b 100644
 +                tensor = tensor.clone()
 +            unpacked_list.append((name, tensor.contiguous().view(dtype).view(*shape)))
          return unpacked_list
- 
+
      target_packed_tensor_size = buffer_size_bytes
 @@ -203,11 +206,12 @@ def packed_npu_ipc_producer(
      npu_uuid: str,
@@ -8614,13 +8705,13 @@ index a35d9af..fc9794b 100644
 +    use_vmm: bool = False,
  ) -> Iterator[dict[str, Any]]:
      """Pack tensors into a reusable NPU IPC buffer and yield chunks.
- 
+
 -    Allocates a single NPU buffer of ``buffer_size_bytes`` and registers
 -    it for IPC once via ``reduce_tensor``.  Each chunk's packed data is
 +    Allocates and exports a single NPU buffer. Each chunk's packed data is
      copied into this buffer before yielding, so only one IPC-shared
      allocation exists for the lifetime of the transfer.
- 
+
 @@ -216,30 +220,61 @@ def packed_npu_ipc_producer(
          npu_uuid: Physical NPU UUID string for this rank.
          post_iter_func: Applied to each (name, tensor) before packing.
@@ -8675,7 +8766,7 @@ index a35d9af..fc9794b 100644
 +                    f"which exceeds buffer_size_bytes={buffer_size_bytes}. "
 +                    f"Increase buffer_size_bytes to at least {size}."
 +                )
- 
+
 -        if total_bytes and total_bytes + flat.numel() > buffer_size_bytes:
 +            if total_bytes and total_bytes + size > buffer_size_bytes:
 +                torch.npu.current_stream().synchronize()
@@ -8734,12 +8825,12 @@ index a35d9af..fc9794b 100644
 +            if pending_copy:
 +                torch.npu.current_stream().synchronize()
 +            exporter.close()
- 
- 
+
+
  def packed_npu_ipc_consumer(
 @@ -285,8 +308,7 @@ def packed_npu_ipc_consumer(
      IPC buffer across chunks.
- 
+
      Args:
 -        ipc_handle: Mapping of NPU UUID to a ``rebuild_npu_tensor`` args tuple
 -            from ``reduce_tensor``.
@@ -8749,7 +8840,7 @@ index a35d9af..fc9794b 100644
          shapes: Parameter shapes.
 @@ -304,22 +326,36 @@ def packed_npu_ipc_consumer(
          )
- 
+
      args = ipc_handle[physical_npu_id]
 -    list_args = list(args)
 -    # Index 6 of the args from reduce_tensor is the device_index.
@@ -9031,21 +9122,21 @@ index 0000000..024945e
 +        )
 +        return VMM_HANDLE_TAG, shared.value, self._size, 0
 diff --git a/vllm_ascend/models/deepseek_v4/compressor.py b/vllm_ascend/models/deepseek_v4/compressor.py
-index 0aec2bc..d121fa0 100644
+index 0aec2bc..e17d37d 100644
 --- a/vllm_ascend/models/deepseek_v4/compressor.py
 +++ b/vllm_ascend/models/deepseek_v4/compressor.py
 @@ -27,6 +27,7 @@ import typing
  from dataclasses import dataclass
- 
+
  import torch
 +import torch_npu
  from torch import nn
  from transformers import DeepseekV2Config, DeepseekV3Config
  from vllm.config import CacheConfig, VllmConfig
-@@ -58,11 +59,19 @@ class AscendCompressorStateCache(CompressorStateCache):
+@@ -58,18 +59,29 @@ class AscendCompressorStateCache(CompressorStateCache):
      def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
          from vllm_ascend.models.layer.attention.layer import dsv4_block_sizes
- 
+
 -        pads = dsv4_block_sizes(vllm_config)[vllm_config.cache_config.block_size][1]
 +        table = dsv4_block_sizes(vllm_config)[vllm_config.cache_config.block_size]
 +        pads = table[1]
@@ -9066,15 +9157,17 @@ index 0aec2bc..d121fa0 100644
              num_kv_heads=1,
              head_size=self.state_dim,
              dtype=self.dtype,
-@@ -70,6 +79,7 @@ class AscendCompressorStateCache(CompressorStateCache):
+             sliding_window=self.sliding_window,
              alignment=None,
              page_size_padded=page_size_padded,
++            # C4 reads the previous window and writes state in one kernel.
++            same_step_hits=self.compress_ratio != 4,
          )
 +        return spec
- 
+
      def forward(self): ...
- 
-@@ -201,24 +211,34 @@ class Compressor(nn.Module):
+
+@@ -201,24 +213,34 @@ class Compressor(nn.Module):
          assert compressor_metadata is not None
          assert state_metadata is not None
          compress_cos, compress_sin, slot_mapping = self._compute_metadata(compressor_metadata)
@@ -9135,8 +9228,8 @@ index b2af97e..48511e1 100644
      AscendW8A8DynamicLinearMethod,
      AscendW8A8MXFP8DynamicLinearMethod,
 @@ -96,15 +101,9 @@ def _is_mxfp8_dynamic(linear) -> bool:
- 
- 
+
+
  def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
 -    """Resolve the DeepSeek V4 indexer K cache dtype.
 -
@@ -9155,7 +9248,7 @@ index b2af97e..48511e1 100644
      indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(default_kv_dtype)
 @@ -141,20 +140,25 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
          from vllm_ascend.models.layer.attention.layer import DSV4_BLOCK_SIZES
- 
+
          storage_block_size = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]
 +        use_mxfp4 = is_dsv4_mxfp4_indexer(vllm_config)
 +        if use_mxfp4 and self.head_dim != 128:
@@ -9183,27 +9276,27 @@ index b2af97e..48511e1 100644
 +            ),
              **ratio_kwargs,
          )
- 
+
 @@ -188,30 +192,32 @@ class IndexerOverlapPlan:
- 
- 
+
+
  class AscendIndexerOps:
 -    def __init__(self, index_topk: int) -> None:
 +    def __init__(self, index_topk: int, use_mxfp4: bool = False) -> None:
          from vllm_ascend.device.device_op import DeviceOperator
- 
+
          self.device_operator = DeviceOperator
          self.index_topk = index_topk
 +        self.use_mxfp4 = use_mxfp4
- 
+
      def unpack_dsa_indexer_kv_cache(self, kv_cache: tuple[torch.Tensor, ...]):
          return self.device_operator.unpack_dsa_indexer_kv_cache(kv_cache)
- 
+
 -    def quantize_query(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 -        return self.device_operator.indexer_quantize_query(query)
 +    def quantize_query(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
 +        return self.device_operator.indexer_quantize_query(query, self.use_mxfp4)
- 
+
      def quantize_key_and_update_cache(
          self,
          key: torch.Tensor,
@@ -9220,7 +9313,7 @@ index b2af97e..48511e1 100644
              slot_mapping,
 +            self.use_mxfp4,
          )
- 
+
      def update_scale_cache(
 @@ -236,15 +242,9 @@ class AscendIndexerOps:
          metadata: typing.Any,
@@ -9263,7 +9356,7 @@ index b2af97e..48511e1 100644
 +                **common_kwargs,
 +        )
          return topk_idxs
- 
+
      def quantize_update_cache_and_select_topk(
 @@ -268,14 +282,20 @@ class AscendIndexerOps:
          slot_mapping: torch.Tensor,
@@ -9315,7 +9408,7 @@ index b2af97e..48511e1 100644
          )
          if key_scale is not None:
 @@ -541,12 +563,13 @@ class DeepseekV4Indexer(nn.Module):
- 
+
          # Aux: kv_quant + scatter_k_cache (parallel with main matmul + rope)
          if kv is not None:
 +            kv.record_stream(aux_stream)
@@ -9328,10 +9421,10 @@ index b2af97e..48511e1 100644
 +                    indexer_scale_cache,
                      slot_mapping_indexer,
                  )
- 
+
 @@ -569,7 +592,7 @@ class DeepseekV4Indexer(nn.Module):
          q = q.view(-1, self.n_heads, self.head_dim)
- 
+
          # ===== Part2: rope[V] (main only) =====
 -        torch.ops._C_ascend.inplace_partial_rotary_mul(  # rope
 +        torch.ops.cann_ops_transformer.inplace_partial_rotary_mul(  # rope
@@ -9344,12 +9437,12 @@ index b2af97e..48511e1 100644
              weights_proj_output = self.weights_proj(hidden_states)
 +            weights_proj_output.record_stream(main_stream)
              weights_proj_done = torch.npu.current_stream().record_event()
- 
+
          q_quant, q_scale = self.ops.quantize_query(indexer_q)
 @@ -681,7 +705,7 @@ class DeepseekV4Indexer(nn.Module):
              q = self.wq_b(qr)
          q = q.view(-1, self.n_heads, self.head_dim)  # [T, N, D]
- 
+
 -        torch.ops._C_ascend.inplace_partial_rotary_mul(
 +        torch.ops.cann_ops_transformer.inplace_partial_rotary_mul(
              q.unsqueeze(1),
@@ -9361,7 +9454,7 @@ index ffa240b..b939a07 100644
 +++ b/vllm_ascend/models/deepseek_v4/model.py
 @@ -29,6 +29,7 @@ from collections.abc import Callable, Iterable
  from itertools import islice
- 
+
  import torch
 +import torch_npu
  import torch.nn.functional as F
@@ -9369,7 +9462,7 @@ index ffa240b..b939a07 100644
  from torch import nn
 @@ -78,8 +79,11 @@ from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache as Vllm
  from vllm.v1.kv_cache_interface import KVCacheSpec
- 
+
  from vllm_ascend.ascend_config import get_ascend_config
 +from vllm_ascend.batch_invariant import is_ascend_batch_invariant_enabled
 +from vllm_ascend.attention.dsa_attn_kv_plan import is_a5_bf16_kv_enabled
@@ -9381,7 +9474,7 @@ index ffa240b..b939a07 100644
      sp_padding_mask,
 @@ -128,9 +132,20 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
          self.block_size = DSV4_BLOCK_SIZES[cache_config.block_size][0][1]
- 
+
      def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
 -        cached_head_size = self.head_dim + 128 if self.dtype == torch.float8_e4m3fn else self.head_dim
 +        from vllm_ascend.models.layer.attention.layer import dsv4_block_sizes
@@ -9404,8 +9497,8 @@ index ffa240b..b939a07 100644
              dtype=self.dtype,
 @@ -216,6 +231,21 @@ def get_spec_layer_idx_from_weight_name(config: DeepseekV2Config | DeepseekV3Con
      return None
- 
- 
+
+
 +class DeepseekV4SwigluGroup(nn.Module):
 +    def __init__(self, swiglu_limit: float | None):
 +        super().__init__()
@@ -9437,7 +9530,7 @@ index ffa240b..b939a07 100644
              self.act_fn = SiluAndMul()
 @@ -294,9 +326,16 @@ class DeepseekV4MoE(nn.Module):
              raise ValueError(f"Unsupported activation: {config.hidden_act}. Only silu is supported for now.")
- 
+
          self.gate = ReplicatedLinear(
 -            config.hidden_size, config.n_routed_experts, bias=False, quant_config=None, prefix=f"{prefix}.gate"
 +            config.hidden_size,
@@ -9451,7 +9544,7 @@ index ffa240b..b939a07 100644
 +        # vime parity: the router parameter is retained in FP32 directly; no
 +        # FP32 shadow (precast) is needed for this path.
 +        self.gate.precast_fp32_weight = False
- 
+
          # Load balancing settings.
          eplb_config = parallel_config.eplb_config
 @@ -407,38 +446,29 @@ class DeepseekV4MoE(nn.Module):
@@ -9473,14 +9566,14 @@ index ffa240b..b939a07 100644
                  router_logits=router_logits,
                  input_ids=input_ids,
              )
- 
+
 +
          fused_moe_out_is_tuple = isinstance(fused_moe_out, tuple)
          if fused_moe_out_is_tuple:
              shared_output, final_hidden_states = fused_moe_out
              if self.shared_experts is None:
                  assert shared_output is None
- 
+
 -            if hidden_states.dtype != torch.float16:
 -                if not self.is_rocm_aiter_moe_enabled:
 -                    if self.shared_experts is not None:
@@ -9502,7 +9595,7 @@ index ffa240b..b939a07 100644
 +                final_hidden_states = final_hidden_states + shared_output
          else:
              final_hidden_states = fused_moe_out
- 
+
 @@ -566,6 +596,7 @@ class DeepseekV4Attention(nn.Module):
              head_size=self.rope_head_dim,
              rotary_dim=self.rope_head_dim,
@@ -9524,7 +9617,7 @@ index ffa240b..b939a07 100644
              head_dim=self.head_dim,
              window_size=self.window_size,
 @@ -738,6 +774,13 @@ class DeepseekV4DecoderLayer(nn.Module):
- 
+
      def rms_norm_cast(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
          """Normalize once and provide the exact FP32 routing input."""
 +        if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
@@ -9539,7 +9632,7 @@ index ffa240b..b939a07 100644
                  hidden_states,
 @@ -748,17 +791,30 @@ class DeepseekV4DecoderLayer(nn.Module):
          return hidden_states, hidden_states.float()
- 
+
      def hc_pre(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
 -        y = torch.ops._C_ascend.npu_hc_pre_v2(
 -            x, hc_fn, hc_scale, hc_base, self.hc_mult, self.hc_sinkhorn_iters, self.norm_eps, self.hc_eps
@@ -9563,7 +9656,7 @@ index ffa240b..b939a07 100644
 -        return y
 +        comb = comb.unflatten(-1, (self.hc_mult, self.hc_mult))
 +        return y.squeeze(1).type_as(x), post.squeeze(1), comb.squeeze(1)
- 
+
      def hc_post(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor):
 -        y = torch.ops._C_ascend.npu_hc_post(
 -            x.unsqueeze(dim=0), residual.unsqueeze(dim=0), post.unsqueeze(dim=0), comb.unsqueeze(dim=0)
@@ -9577,7 +9670,7 @@ index ffa240b..b939a07 100644
          self,
          positions: torch.Tensor,
 @@ -905,11 +961,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
- 
+
      def hc_head(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
          shape, dtype = x.size(), x.dtype
 -        x = x.flatten(1).float()
@@ -9590,7 +9683,7 @@ index ffa240b..b939a07 100644
 -        y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=1)
 +        y = torch.sum(pre.unsqueeze(-1) * x_flat.view(shape), dim=1)
          return y.to(dtype)
- 
+
      def forward(
 @@ -1227,11 +1283,16 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
                      continue
@@ -9611,10 +9704,10 @@ index ffa240b..b939a07 100644
 +                weight_loader(param, weight_to_load)
                  loaded_params.add(name)
                  continue
- 
+
 @@ -1331,6 +1392,13 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
                              continue
- 
+
                          param = params_dict[name_mapped]
 +                        if param.dtype == torch.uint8 and weight_to_load.dtype in (
 +                            torch.float4_e2m1fn_x2,
@@ -9626,6 +9719,48 @@ index ffa240b..b939a07 100644
                          # We should ask the weight loader to return success or
                          # not here since otherwise we may skip experts with
                          # other available replicas.
+diff --git a/vllm_ascend/models/deepseek_v4/mtp.py b/vllm_ascend/models/deepseek_v4/mtp.py
+index b35d72a..aa009b7 100644
+--- a/vllm_ascend/models/deepseek_v4/mtp.py
++++ b/vllm_ascend/models/deepseek_v4/mtp.py
+@@ -331,12 +331,10 @@ class DeepSeekV4MTP(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts):
+             if "rotary_emb.inv_freq" in name:
+                 continue
+
+-            if self.quant_config is not None and self.quant_config.get_name() == "deepseek_v4_fp8":
+-                if name == "embed.weight":
+-                    name = "mtp.0.emb.tok_emb.weight"
+-
+-                if name == "head.weight":
+-                    name = "mtp.0.head.weight"
++            if name == "embed.weight":
++                name = "mtp.0.emb.tok_emb.weight"
++            elif name == "head.weight":
++                name = "mtp.0.head.weight"
+
+             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
+             if spec_layer is None:
+@@ -381,14 +379,16 @@ class DeepSeekV4MTP(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts):
+             if ".gate.bias" in name:
+                 name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
+
+-            if "sink" in name:
+-                param = params_dict[name]
++            if name.endswith(".attn_sink"):
++                param = params_dict.get(name)
+                 if enable_dsa_cp():
+-                    param.data.copy_(loaded_weight)
++                    weight_to_load = loaded_weight
+                 else:
+                     # Handle attention sinks (distributed across ranks)
+                     narrow_weight = loaded_weight.narrow(0, head_start, heads_per_rank)
+-                    param.data.copy_(narrow_weight)
++                    weight_to_load = narrow_weight
++                weight_loader = getattr(param, "weight_loader", default_weight_loader)
++                weight_loader(param, weight_to_load)
+                 loaded_params.add(name)
+                 continue
+
 diff --git a/vllm_ascend/models/deepseek_v41/engram/layer.py b/vllm_ascend/models/deepseek_v41/engram/layer.py
 index 1d8acdf..b65f7ce 100644
 --- a/vllm_ascend/models/deepseek_v41/engram/layer.py
@@ -9633,13 +9768,13 @@ index 1d8acdf..b65f7ce 100644
 @@ -6,9 +6,6 @@ import torch
  from torch import nn
  from vllm.model_executor.layers.linear import ReplicatedLinear
- 
+
 -from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 -from vllm_ascend.ops.triton.engram_gate import fused_engram_gate
 -
  from .common import engram_gate
- 
- 
+
+
 @@ -39,12 +36,7 @@ class AscendEngram(nn.Module):
          rotation: torch.Tensor | None,
      ) -> torch.Tensor:
@@ -9655,10 +9790,20 @@ index 1d8acdf..b65f7ce 100644
          return engram_gate(
              hidden_states,
 diff --git a/vllm_ascend/models/deepseek_v41/indexer.py b/vllm_ascend/models/deepseek_v41/indexer.py
-index 83a5a01..903ff0f 100644
+index 83a5a01..4cbc7b0 100644
 --- a/vllm_ascend/models/deepseek_v41/indexer.py
 +++ b/vllm_ascend/models/deepseek_v41/indexer.py
-@@ -131,6 +131,7 @@ class DeepseekV41Indexer(nn.Module):
+@@ -63,9 +63,6 @@ class DeepseekV41Indexer(nn.Module):
+         self.rope_width = int(config.qk_rope_head_dim)
+         self.index_topk = int(config.index_topk)
+         self.candidate_block_size = int(getattr(config, "candidate_block_size", INDEX_FOLD_ROWS))
+-        # FP32 copy of the K RMSNorm weight for ``indexer_prologue_k``; stays
+-        # ``None`` until ``process_weights_after_loading`` runs.
+-        self._prologue_norm_weight: torch.Tensor | None = None
+         self.softmax_scale = self.width**-0.5
+         self.weights_scale = self.softmax_scale * self.n_heads**-0.5
+         self.wq_b = ReplicatedLinear(
+@@ -131,10 +128,10 @@ class DeepseekV41Indexer(nn.Module):
                  and torch_npu.get_npu_format(self.wk.weight.data) != ACL_FORMAT_FRACTAL_NZ
              ):
                  self.wk.weight.data = torch_npu.npu_format_cast(self.wk.weight.data, ACL_FORMAT_FRACTAL_NZ)
@@ -9666,8 +9811,63 @@ index 83a5a01..903ff0f 100644
          else:
              # Non-quantized caches keep the eager chain: follow the global policy.
              self.wk.weight.data = maybe_trans_nz(self.wk.weight.data)
+-        self._prologue_norm_weight = self.k_norm.weight.detach().to(torch.float32)
+
+     def update_keys(self, latent, slots, cos, sin):
+         """Publish source-owned index K before latent is RoPE'd as long KV."""
+@@ -153,9 +150,7 @@ class DeepseekV41Indexer(nn.Module):
+             else:
+                 raise ValueError(f"indexer update_keys slot mapping must be [T, 2] or [T], got ndim={slots.ndim}")
+             cache_index = slot_mapping.to(torch.int64)
+-            norm_weight = self._prologue_norm_weight
+-            if norm_weight is None:
+-                norm_weight = self.k_norm.weight.float()
++            norm_weight = self.k_norm.weight.detach().to(torch.float32)
+             prologue_common = dict(
+                 latent=latent,
+                 wk=self.wk.weight.detach(),
+diff --git a/vllm_ascend/models/deepseek_v41/mixed_quant_attention.py b/vllm_ascend/models/deepseek_v41/mixed_quant_attention.py
+index cf82459..964b4cd 100644
+--- a/vllm_ascend/models/deepseek_v41/mixed_quant_attention.py
++++ b/vllm_ascend/models/deepseek_v41/mixed_quant_attention.py
+@@ -34,7 +34,15 @@ def quantize_query_mxfp4(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
+     """
+     n_heads = query.shape[-2]
+     width = query.shape[-1]
+-    quantized, scale = torch_npu.npu_dynamic_mx_quant(query, dst_type=torch_npu.float4_e2m1fn_x2)
++    quantized, scale = torch_npu.npu_dynamic_mx_quant(
++        query.contiguous(),
++        axis=-1,
++        dst_type=torch_npu.float4_e2m1fn_x2,
++        block_size=32,
++        round_mode="rint",
++        scale_alg=2,
++        dst_type_max=0.0,
++    )
+     quantized = quantized.view(torch.uint8).reshape(-1, n_heads, width // 2)
+     scale = scale.contiguous().view(torch.uint8).reshape(quantized.shape[0], n_heads, width // 32)
+     return quantized, scale
+@@ -301,6 +309,9 @@ def qsmla(
+         cmp_lengths = None
+     task_metadata = metadata.swa.smla_metadata
+     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
++    # Q stays BF16 in both modes. Mode 1 stores BF16 RoPE and FP8 NoPE (groups of 64)
++    # in both KV pools (608 B/token). Mode 4 quantizes both NoPE and RoPE using FP8
++    # for ori_kv (groups of 32, 544 B/token) and FP4 for cmp_kv (groups of 16, 320 B/token).
+     output, _ = ops.mixed_quant_sparse_flash_mla(
+         q,
+         ori_kv=ori_kv,
+@@ -316,7 +327,7 @@ def qsmla(
+         cmp_topk_length=cmp_lengths if has_cmp else None,
+         sinks=sinks.detach().float().contiguous(),
+         metadata=task_metadata,
+-        quant_mode=1,
++        quant_mode=4,
+         softmax_scale=softmax_scale,
+         layout_q="TND",
+         layout_kv="PA_BBND",
 diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
-index ae04ea3..9c08347 100644
+index ae04ea3..c388320 100644
 --- a/vllm_ascend/models/deepseek_v41/model.py
 +++ b/vllm_ascend/models/deepseek_v41/model.py
 @@ -68,6 +68,7 @@ from vllm_ascend.ascend_config import get_ascend_config
@@ -9697,9 +9897,89 @@ index ae04ea3..9c08347 100644
              self.act_fn = SiluAndMulWithClamp(swiglu_limit)
          else:
              self.act_fn = SiluAndMul()
-@@ -2045,6 +2049,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
+@@ -186,9 +190,14 @@ class DeepseekV41MoE(nn.Module):
+         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
+
+         self.gate = ReplicatedLinear(
+-            config.hidden_size, config.n_routed_experts, bias=False, quant_config=None, prefix=f"{prefix}.gate"
++            config.hidden_size,
++            config.n_routed_experts,
++            bias=False,
++            params_dtype=torch.float32,
++            quant_config=None,
++            prefix=f"{prefix}.gate",
+         )
+-        self.gate.precast_fp32_weight = True
++        self.gate.precast_fp32_weight = False
+
+         # Load balancing settings.
+         eplb_config = parallel_config.eplb_config
+@@ -881,31 +890,25 @@ class DeepseekV41DecoderLayer(nn.Module):
+         return out
+
+     def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):
+-        if self._ds41_wheel_ops:
+-            out = torch.ops.custom.npu_hc_pre_v2(
+-                x=x,
+-                hc_fn=hc_fn,
+-                hc_scale=hc_scale,
+-                hc_base=hc_base,
+-                pre_mix=pre_mix,
+-                hc_mult=self.hc_mult,
+-                hc_sinkhorn_iters=self.hc_sinkhorn_iters,
+-                norm_eps=self.norm_eps,
+-                hc_eps=self.hc_eps,
+-            )
+-        else:
+-            out = torch.ops._C_ascend.npu_hc_pre_v3(
+-                x,
++        with torch.autocast(x.device.type, enabled=False):
++            hidden, post, comb, pre, *_ = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
++                x.unsqueeze(0),
+                 hc_fn,
+                 hc_scale,
+                 hc_base,
+-                pre_mix,
+-                hc_mult=self.hc_mult,
+-                hc_sinkhorn_iters=self.hc_sinkhorn_iters,
+-                norm_eps=self.norm_eps,
+-                hc_eps=self.hc_eps,
++                self.hc_mult,
++                self.hc_sinkhorn_iters,
++                self.hc_eps,
++                self.norm_eps,
++                True,
++                pre_mix.unsqueeze(0),
+             )
+-        return out
++        return (
++            hidden.squeeze(0).to(x.dtype),
++            post.squeeze(0),
++            comb.reshape(x.shape[0], self.hc_mult, self.hc_mult),
++            pre.squeeze(0),
++        )
+
+     def hc_post(self, x, residual, post, comb):
+         if self._ds41_wheel_ops:
+@@ -1940,12 +1943,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
+                 if is_pp_missing_parameter(name, self):
+                     continue
+                 param = params_dict[name]
+-                if enable_dsa_cp():
+-                    param.data.copy_(loaded_weight)
+-                else:
+-                    # Handle attention sinks (distributed across ranks)
+-                    narrow_weight = loaded_weight.narrow(0, head_start, heads_per_rank)
+-                    param.data.copy_(narrow_weight)
++                shard = loaded_weight if enable_dsa_cp() else loaded_weight.narrow(0, head_start, heads_per_rank)
++                weight_loader = getattr(param, "weight_loader", default_weight_loader)
++                weight_loader(param, shard)
+                 loaded_params.add(name)
+                 continue
+
+@@ -2045,6 +2045,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                              continue
- 
+
                          param = params_dict[name_mapped]
 +                        # HCCL transfers E8M0 scales as raw bytes.
 +                        if weight_to_load.dtype == torch.uint8 and param.dtype == torch.float8_e8m0fnu:
@@ -9726,7 +10006,7 @@ index 3aaabed..552352e 100644
          128: [[128, 128, 8, 16], [16896, 131072]],
 @@ -201,6 +201,12 @@ class DSAAttention(nn.Module, AttentionLayerBase):
          has_compressed_cache = get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
- 
+
          cached_head_size = self.head_size + 128 if has_compressed_cache and not use_bf16_kv else self.head_size
 +        if has_compressed_cache and not use_bf16_kv and not is_turboquant(vllm_config):
 +            kv_cache_dtype = torch.float8_e4m3fn
@@ -9806,12 +10086,12 @@ index fb907e3..b1842ae 100644
 --- a/vllm_ascend/ops/fused_moe/moe_comm_method.py
 +++ b/vllm_ascend/ops/fused_moe/moe_comm_method.py
 @@ -21,6 +21,7 @@ from typing import cast
- 
+
  import torch
  from vllm.logger import logger
 +from vllm.config import get_current_vllm_config
  from vllm.model_executor.layers.fused_moe import FusedMoEConfig
- 
+
  from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 @@ -40,12 +41,14 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import (
      PrepareAndFinalizeWithMC2,
@@ -9825,11 +10105,11 @@ index fb907e3..b1842ae 100644
  )
  from vllm_ascend.quantization.quant_type import QuantType
 +from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
- 
+
  _MoECommMethods: dict[tuple[MoECommType | None, tuple[int, ...]], MoECommMethod] = {}
- 
+
 @@ -67,14 +70,17 @@ def get_moe_comm_method(
- 
+
  def setup_moe_comm_method(moe_config):
      if moe_config.ep_size > 1:
 -        _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
@@ -9846,15 +10126,15 @@ index fb907e3..b1842ae 100644
 +            _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = FusedMC2CommImpl(moe_config)
      else:
          _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
- 
+
 -
  @dataclass
  class FusedExpertsResult:
      routed_out: torch.Tensor
 @@ -260,6 +266,24 @@ class MC2CommImpl(MoECommMethod):
          return PrepareAndFinalizeWithMC2(self.moe_config)
- 
- 
+
+
 +class ElasticBufferCommImpl(MoECommMethod):
 +    """DeepSeek-V4 ElasticBuffer communication on A5."""
 +
@@ -9881,7 +10161,7 @@ index d94265e..5f03a34 100644
 --- a/vllm_ascend/ops/fused_moe/routed_experts.py
 +++ b/vllm_ascend/ops/fused_moe/routed_experts.py
 @@ -801,3 +801,79 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
- 
+
          # The vLLM FusedMoE forward_impl does not return events.
          return routed_out
 +
@@ -9966,7 +10246,7 @@ index a90cfaf..ae5d164 100644
 +++ b/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
 @@ -21,6 +21,7 @@ from vllm.distributed.eplb.eplb_state import EplbLayerState
  from vllm.model_executor.models.utils import sequence_parallel_chunk
- 
+
  from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 +from vllm_ascend.batch_invariant import is_ascend_batch_invariant_enabled
  from vllm_ascend.device.device_op import DeviceOperator
@@ -10035,7 +10315,7 @@ index 871d05a..1754244 100644
  from vllm.logger import logger
  from vllm.model_executor.layers.activation import SituAndMul
 @@ -29,6 +34,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodB
- 
+
  from vllm_ascend.ascend_config import get_ascend_config
  from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 +from vllm_ascend.batch_invariant import is_ascend_batch_invariant_enabled
@@ -10070,7 +10350,7 @@ index 871d05a..1754244 100644
 +        if not is_ascend_batch_invariant_enabled() and has_quantized_shared_without_lora and self.quant_type == QuantType.W4A8MXFP:
              return SharedExpertMLPPath.A8_MXFP_FUSED
          return SharedExpertMLPPath.LINEAR_WRAPPER
- 
+
 diff --git a/vllm_ascend/ops/fused_moe/token_dispatcher.py b/vllm_ascend/ops/fused_moe/token_dispatcher.py
 index 22fc963..4a03550 100644
 --- a/vllm_ascend/ops/fused_moe/token_dispatcher.py
@@ -10081,13 +10361,13 @@ index 22fc963..4a03550 100644
  from abc import ABC, abstractmethod
 +from dataclasses import dataclass
  from typing import Generic
- 
+
  import torch
  import torch_npu
  from vllm.config import get_current_vllm_config
  from vllm.distributed.parallel_state import get_ep_group
 +from vllm.forward_context import get_forward_context
- 
+
  from vllm_ascend.ascend_config import get_ascend_config
  from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity
  from vllm_ascend.device.device_op import DeviceOperator
@@ -10098,7 +10378,7 @@ index 22fc963..4a03550 100644
      all2all_lora_indices,
      has_lora,
 @@ -54,6 +56,32 @@ from vllm_ascend.utils import should_skip_allreduce_across_dp_group
- 
+
  EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
  EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
 +_DSV4_ELASTIC_BUFFER = None
@@ -10127,13 +10407,13 @@ index 22fc963..4a03550 100644
 +    handle: object
 +    topk_weights: torch.Tensor | None
 +    original_tokens: int
- 
- 
+
+
  def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
 @@ -333,6 +361,83 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
          return combined_output
- 
- 
+
+
 +class ElasticBufferTokenDispatcher(MoETokenDispatcher[ElasticCombineMetadata]):
 +    """Token dispatcher backed by the A5 ElasticBuffer API."""
 +
@@ -10233,7 +10513,7 @@ index 03dbef0..6e8daee 100644
          self.bias_loaded = False
 @@ -88,12 +94,15 @@ class AscendRMSNorm(RMSNorm):
          import torch_npu
- 
+
          if residual is not None:
 -            import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401, PLC0415
 -
@@ -10251,7 +10531,7 @@ index 03dbef0..6e8daee 100644
 +                if self.bias is not None:
 +                    x.add_(self.bias)
              return x, residual
- 
+
          x, residual = torch_npu.npu_rms_norm(x, self.weight, self.variance_epsilon)
 diff --git a/vllm_ascend/ops/lightning_indexer_mxfp4.py b/vllm_ascend/ops/lightning_indexer_mxfp4.py
 new file mode 100644
@@ -10296,8 +10576,8 @@ index 14df1d8..cf8db98 100644
          MoECommType.FUSED_MC2,
 +        MoECommType.ElasticBuffer,
      } or (comm == MoECommType.ALLGATHER and is_sequence_parallel)
- 
- 
+
+
 diff --git a/vllm_ascend/ops/rope_dsv4.py b/vllm_ascend/ops/rope_dsv4.py
 index fc213ad..f8a3b75 100644
 --- a/vllm_ascend/ops/rope_dsv4.py
@@ -10312,14 +10592,14 @@ index fc213ad..f8a3b75 100644
          config_key = (
              f"rotary_dim{rotary_dim}_max_position_embeddings{max_position_embeddings}_"
 @@ -368,7 +368,7 @@ class ComplexExpRotaryEmbedding(nn.Module):
- 
+
          pos_freqs = base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim)
          inv_freq_extrapolation = 1.0 / pos_freqs
 -        if not apply_yarn_scaling:
 +        if not apply_yarn_scaling or original_seq_len == 0:
              return inv_freq_extrapolation
          inv_freq_interpolation = 1.0 / (factor * pos_freqs)
- 
+
 diff --git a/vllm_ascend/patch/__init__.py b/vllm_ascend/patch/__init__.py
 index 13b7c7a..fbb236f 100644
 --- a/vllm_ascend/patch/__init__.py
@@ -10444,7 +10724,7 @@ index 3c2349c..891c3b2 100644
 @@ -49,8 +49,13 @@ import vllm_ascend.patch.platform.patch_layerwise_offload_scheduler  # noqa
  if os.getenv("DYNAMIC_EPLB", "false").lower() in ("true", "1") or os.getenv("EXPERT_MAP_RECORD", "false") == "true":
      import vllm_ascend.patch.platform.patch_multiproc_executor  # noqa
- 
+
 +import vllm_ascend.patch.platform.patch_pause_scheduler  # noqa
  import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 +# Engine-core spawn children receive an existing VllmConfig, so install routing
@@ -10452,7 +10732,7 @@ index 3c2349c..891c3b2 100644
 +import vllm_ascend.patch.platform.patch_routed_experts  # noqa
  import vllm_ascend.patch.platform.patch_engine_core  # noqa
 +import vllm_ascend.patch.platform.patch_global_abort  # noqa
- 
+
  import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa
  import vllm_ascend.patch.platform.patch_speculative_config  # noqa
 @@ -140,3 +145,9 @@ if os.getenv("VLLM_ASCEND_TRACE", "0") == "1":
@@ -10483,7 +10763,7 @@ index dd3de6b..31547aa 100644
 @@ -142,6 +146,11 @@ class BalanceScheduler(Scheduler):
                  for _ in range(self.vllm_config.parallel_config.data_parallel_size)
              ]
- 
+
 +    def _supports_weight_version_cache_salt(self) -> bool:
 +        # The disabled balance path delegates to the native schedule().
 +        # Its copied scheduling implementation is rejected in __init__.
@@ -10491,7 +10771,7 @@ index dd3de6b..31547aa 100644
 +
      def balance_gather(self):
          """All-gather per-rank running counts into ``self.balance_queue``.
- 
+
 diff --git a/vllm_ascend/patch/platform/patch_global_abort.py b/vllm_ascend/patch/platform/patch_global_abort.py
 new file mode 100644
 index 0000000..c5e3a40
@@ -11484,10 +11764,10 @@ index c547612..2cf521f 100644
 +++ b/vllm_ascend/patch/worker/__init__.py
 @@ -56,6 +56,7 @@ import vllm_ascend.patch.worker.patch_deepseek_v2  # noqa
  import vllm_ascend.patch.worker.patch_v2.patch_use_v2_model_runner  # noqa
- 
+
  import vllm_ascend.patch.worker.patch_fused_moe  # noqa
 +import vllm_ascend.patch.worker.patch_process_weights_after_loading  # noqa
- 
+
  import vllm_ascend.patch.worker.patch_v2.patch_uva  # noqa
  import vllm_ascend.patch.worker.patch_v2.patch_input_batch  # noqa
 diff --git a/vllm_ascend/patch/worker/patch_distributed.py b/vllm_ascend/patch/worker/patch_distributed.py
@@ -11495,14 +11775,14 @@ index f5dd4d4..60a2c39 100644
 --- a/vllm_ascend/patch/worker/patch_distributed.py
 +++ b/vllm_ascend/patch/worker/patch_distributed.py
 @@ -38,7 +38,7 @@ def _normalize_backend(backend: str | Backend) -> str:
- 
+
  def _resolve_reuse_domain(group_name: str) -> str:
      group_base_name = group_name.split(":")[0]
 -    if "eplb" in group_base_name or group_base_name == "mc2":
 +    if "eplb" in group_base_name or group_base_name in ("mc2", "dsv4_elastic"):
          return group_base_name
      return "shared"
- 
+
 diff --git a/vllm_ascend/patch/worker/patch_process_weights_after_loading.py b/vllm_ascend/patch/worker/patch_process_weights_after_loading.py
 new file mode 100644
 index 0000000..0c0477c
@@ -11593,9 +11873,9 @@ index 0b2958b..3607474 100644
 --- a/vllm_ascend/patch/worker/patch_routed_experts_capture.py
 +++ b/vllm_ascend/patch/worker/patch_routed_experts_capture.py
 @@ -19,17 +19,18 @@
- 
+
  from __future__ import annotations
- 
+
 -import logging
 -
  import torch
@@ -11605,22 +11885,22 @@ index 0b2958b..3607474 100644
  from vllm.model_executor.layers.fused_moe.routed_experts_capturer import RoutedExpertsCapturer
 -
  from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
- 
+
 -logger = logging.getLogger(__name__)
 +# Keep existing manager imports compatible without making platform load worker patches.
 +from vllm_ascend.patch.platform.patch_routed_experts import (  # noqa: F401
 +    AscendRoutedExpertsManager,
 +    _patch_scheduler_routing_lifecycle,
 +)
- 
- 
+
+
  def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
 @@ -85,6 +86,7 @@ def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
          # After all-gather: total_with_padding = 7 * 2 = 14.
          max_tokens = int(num_tokens_dp.max().item())
          total_with_padding = max_tokens * len(num_tokens_dp)
 +        shard_sizes = getattr(ctx.dp_metadata, "local_sizes", None)
- 
+
          if n == total:
              # Naive dispatch: all DP ranks' tokens concatenated
 @@ -99,6 +101,29 @@ def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
@@ -11664,12 +11944,12 @@ index 1a6a9d2..bc89178 100644
 +        "deepseek_v4_mxfp4",
 +        "deepseek_v4_mxfp8",
      ]
- 
+
      @property
 @@ -116,6 +118,11 @@ class NPUPlatform(Platform):
          """
          return COMPILATION_PASS_KEY
- 
+
 +    @classmethod
 +    def get_routed_experts_manager_cls(cls):
 +        from vllm_ascend.patch.platform.patch_routed_experts import AscendRoutedExpertsManager
@@ -11690,7 +11970,7 @@ index 1a6a9d2..bc89178 100644
 @@ -910,10 +919,10 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
              )
              vllm_config.kv_transfer_config.enable_permute_local_kv = False
- 
+
 -        # Validate KV transfer parallelism (tp/dp) and make engine_id unique so
 -        # P/D nodes or restarts never collide; _engine_id_patched keeps it idempotent.
 -        check_kv_extra_config(vllm_config)
@@ -11700,13 +11980,13 @@ index 1a6a9d2..bc89178 100644
 +            check_kv_extra_config(vllm_config)
              vllm_config.kv_transfer_config.engine_id = f"{vllm_config.kv_transfer_config.engine_id}-{uuid4().hex}"
              vllm_config.kv_transfer_config._engine_id_patched = True
- 
+
 diff --git a/vllm_ascend/quantization/__init__.py b/vllm_ascend/quantization/__init__.py
 index d65187d..017564c 100644
 --- a/vllm_ascend/quantization/__init__.py
 +++ b/vllm_ascend/quantization/__init__.py
 @@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any
- 
+
  if TYPE_CHECKING:
      from .configs.compressed_tensors_config import AscendCompressedTensorsConfig
 +    from .dsv4_mxfp4_config import AscendDeepseekV4MXFP4Config
@@ -11721,11 +12001,11 @@ index d65187d..017564c 100644
 +    "AscendDeepseekV4MXFP4Config",
 +    "AscendDeepseekV4MXFP8Config",
  ]
- 
- 
+
+
 @@ -54,4 +58,12 @@ def __getattr__(name: str) -> Any:
          from .configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
- 
+
          return AscendModelOptMxFp8Config
 +    if name == "AscendDeepseekV4MXFP4Config":
 +        from .dsv4_mxfp4_config import AscendDeepseekV4MXFP4Config
@@ -11738,10 +12018,10 @@ index d65187d..017564c 100644
      raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 diff --git a/vllm_ascend/quantization/dsv4_mxfp4_config.py b/vllm_ascend/quantization/dsv4_mxfp4_config.py
 new file mode 100644
-index 0000000..c75e0ab
+index 0000000..7fe5c85
 --- /dev/null
 +++ b/vllm_ascend/quantization/dsv4_mxfp4_config.py
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,84 @@
 +"""DeepSeek V4 mixed MXFP8/MXFP4 quantization configuration for Ascend."""
 +
 +from typing import Any
@@ -11752,9 +12032,10 @@ index 0000000..c75e0ab
 +from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 +
 +from .dsv4_mxfp8_config import (
-+    _is_fused_moe_layer,
 +    AscendDeepseekV4MXFP8Config,
 +    DEEPSEEK_V4_MXFP8_METHOD,
++    _is_dsv4_quant_model,
++    _is_fused_moe_layer,
 +)
 +from .method_adapters import AscendFusedMoEMethod, AscendLinearMethod
 +from .methods.w4a8.w4a8_mxfp4 import (
@@ -11771,7 +12052,7 @@ index 0000000..c75e0ab
 +    """Use MXFP8 for ordinary Linear layers and MXFP4 for routed MoE."""
 +
 +    def _validate_config(self) -> None:
-+        return 
++        return
 +
 +    def __repr__(self) -> str:
 +        return "AscendDeepseekV4MXFP4Config:\n" + object.__repr__(self)
@@ -11797,7 +12078,7 @@ index 0000000..c75e0ab
 +            return DEEPSEEK_V4_MXFP4_METHOD
 +        if hf_quant_cfg.get("quant_method") != "compressed-tensors":
 +            return None
-+        if getattr(hf_config, "model_type", None) != "deepseek_v4":
++        if not _is_dsv4_quant_model(hf_config):
 +            return None
 +        if hf_quant_cfg.get("config_groups", {}).get("group_1", {}).get("weights", {}).get("num_bits") == 4:
 +            return DEEPSEEK_V4_MXFP4_METHOD
@@ -11827,21 +12108,19 @@ index 0000000..c75e0ab
 +        return super().get_quant_method(layer, prefix, tid2eid=tid2eid)
 diff --git a/vllm_ascend/quantization/dsv4_mxfp8_config.py b/vllm_ascend/quantization/dsv4_mxfp8_config.py
 new file mode 100644
-index 0000000..37d65e7
+index 0000000..354edfe
 --- /dev/null
 +++ b/vllm_ascend/quantization/dsv4_mxfp8_config.py
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,103 @@
 +"""DeepSeek V4 full-MXFP8 quantization configuration for Ascend."""
 +
 +from typing import Any
 +
 +import torch
++from vllm.model_executor.layers.fused_moe import MoERunner, RoutedExperts
 +from vllm.model_executor.layers.linear import LinearBase
 +from vllm.model_executor.layers.quantization import register_quantization_config
 +from vllm.model_executor.layers.quantization.base_config import QuantizationConfig, QuantizeMethodBase
-+
-+
-+from vllm.model_executor.layers.fused_moe import MoERunner, RoutedExperts
 +
 +from .method_adapters import AscendFusedMoEMethod, AscendLinearMethod
 +from .methods.w8a8.w8a8_mxfp8 import (
@@ -11854,6 +12133,13 @@ index 0000000..37d65e7
 +
 +def _is_fused_moe_layer(layer: torch.nn.Module) -> bool:
 +    return isinstance(layer, (MoERunner, RoutedExperts))
++
++
++def _is_dsv4_quant_model(hf_config: Any) -> bool:
++    model_type = getattr(hf_config, "model_type", None)
++    return model_type == "deepseek_v4" or (
++        model_type == "deepseek_mtp" and "DeepSeekV4MTPModel" in (getattr(hf_config, "architectures", None) or ())
++    )
 +
 +
 +@register_quantization_config(DEEPSEEK_V4_MXFP8_METHOD)
@@ -11911,8 +12197,7 @@ index 0000000..37d65e7
 +    ) -> str | None:
 +        if not isinstance(hf_quant_cfg, dict) or hf_quant_cfg.get("quant_method") != "mxfp8":
 +            return None
-+        model_type = getattr(hf_config, "model_type", None)
-+        if model_type == "deepseek_v4":
++        if _is_dsv4_quant_model(hf_config):
 +            return DEEPSEEK_V4_MXFP8_METHOD
 +        return None
 +
@@ -11935,7 +12220,7 @@ index d5edef1..53ab546 100644
 --- a/vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py
 +++ b/vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py
 @@ -20,10 +20,11 @@ from typing import Any
- 
+
  import torch
  import torch_npu
 +import cann_ops_nn  # noqa: F401
@@ -12025,7 +12310,7 @@ index 06c1c76..7855d40 100644
 +++ b/vllm_ascend/quantization/methods/w8a8/w8a8_mxfp8.py
 @@ -26,6 +26,7 @@ from vllm.model_executor.layers.linear import RowParallelLinear
  from vllm.utils.math_utils import cdiv
- 
+
  from vllm_ascend.ascend_config import get_ascend_config
 +from vllm_ascend.batch_invariant import is_ascend_batch_invariant_enabled
  from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
@@ -12143,10 +12428,10 @@ index be66075..dbe9030 100644
 +    if os.getenv("VLLM_ASCEND_BATCH_INVARIANT", "0") == "1" or envs.VLLM_BATCH_INVARIANT or not get_current_hardware_profile().supports(HardwareCapability.RUNTIME_CUSTOM_OPS):
          _CUSTOM_OP_ENABLED = False
          return _CUSTOM_OP_ENABLED
- 
+
 @@ -1191,20 +1195,122 @@ def get_hccl_config_for_pg_options(group_name: str) -> dict | None:
          group_name: Name of the communication group
- 
+
      Returns:
 -        HCCL pg_options or None for mc2 group
 +        HCCL pg_options or None for the DeepSeek V4 elastic group
@@ -12270,8 +12555,8 @@ index be66075..dbe9030 100644
 +    # The operator adds epWorldSize * 1024 bytes for its auxiliary window.
 +    required_bytes = (dispatch + combine) * 2 + ep_size * 1024
 +    return max(math.ceil(required_bytes / (1024 * 1024)), _DEFAULT_BUFFER_SIZE)
- 
- 
+
+
  def get_default_buffer_config() -> dict:
 diff --git a/vllm_ascend/weight_switch/linear.py b/vllm_ascend/weight_switch/linear.py
 index a66a100..93a6492 100644
@@ -12280,7 +12565,7 @@ index a66a100..93a6492 100644
 @@ -313,8 +313,9 @@ class WeightSwitchMixin:
                  and hasattr(param, "tp_rank")
              )
- 
+
 +            # vLLM layerwise reload binds the materialized parameter by name.
              def weight_loader(
 -                target_param: torch.nn.Parameter,
@@ -12297,7 +12582,7 @@ index a66a100..93a6492 100644
                  if target_shard_dim is None:
 -                    return _original_loader(target_param, loaded_weight, *args, **kwargs)
 +                    return _original_loader(param, loaded_weight, *args, **kwargs)
- 
+
                  if _is_v2_parameter:
                      # V2 parameters perform their own parallel narrow. Give
                      # that implementation the composed checkpoint rank only for
@@ -12318,7 +12603,7 @@ index a66a100..93a6492 100644
 -                        target_param.tp_size = old_size
 +                        param.tp_rank = old_rank
 +                        param.tp_size = old_size
- 
+
 -                is_sharded_weight = getattr(target_param, "is_sharded_weight", False)
 -                use_bitsandbytes_4bit = getattr(target_param, "use_bitsandbytes_4bit", False)
 +                is_sharded_weight = getattr(param, "is_sharded_weight", False)
@@ -12338,6 +12623,25 @@ index a66a100..93a6492 100644
                      raise RuntimeError(
                          "Direct checkpoint loader produced an unexpected parameter shape: "
                          f"target={tuple(param_data.shape)}, loaded={tuple(loaded_weight.shape)}, "
+diff --git a/vllm_ascend/worker/model_runner_v1.py b/vllm_ascend/worker/model_runner_v1.py
+index 4b09901..3646932 100644
+--- a/vllm_ascend/worker/model_runner_v1.py
++++ b/vllm_ascend/worker/model_runner_v1.py
+@@ -907,6 +907,14 @@ class NPUModelRunner(GPUModelRunner):
+             return self.model.unwrap()
+         return self.model
+
++    def get_draft_model(self) -> nn.Module | None:
++        """Return the raw speculative draft model for weight updates."""
++        drafter = getattr(self, "drafter", None)
++        model = getattr(drafter, "model", None)
++        if isinstance(model, (ACLGraphWrapper, BreakableACLGraphWrapper)):
++            return model.unwrap()
++        return model
++
+     def _is_pd_prefill_worker(self) -> bool:
+         return self.is_kv_producer and not self.is_kv_consumer
+
 diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
 index dc9d2c2..f1b5869 100644
 --- a/vllm_ascend/worker/v2/attn_utils.py
@@ -12424,7 +12728,7 @@ index 4670878..dc1c420 100644
 @@ -430,6 +431,14 @@ class NPUModelRunner(GPUModelRunner):
              self.vllm_config.scheduler_config.max_num_seqs,
          )
- 
+
 +        copy_mamba_state = getattr(self.model_state, "copy_state_after_kv_load", None)
 +        if (
 +            callable(copy_mamba_state)
@@ -12445,7 +12749,7 @@ index 0ef7b47..23c6e4e 100644
          self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
          self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
 +        self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
- 
+
      def _get_layer_state_ranges(self, kv_cache_config: KVCacheConfig) -> dict[str, tuple[int, int]]:
          """Map every mamba layer name to its (start, end) range in the
 @@ -208,7 +209,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
@@ -12476,7 +12780,7 @@ index 0ef7b47..23c6e4e 100644
 @@ -247,6 +257,26 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
              input_batch.idx_mapping,
          )
- 
+
 +    def copy_state_after_kv_load(self) -> None:
 +        """Run bulk pre-copy before eager execution or FULL graph replay."""
 +        pending = self._pending_bulk_copy
@@ -12500,22 +12804,53 @@ index 0ef7b47..23c6e4e 100644
      def prepare_attn(
          self,
          input_batch: AscendInputBatch,
+diff --git a/vllm_ascend/worker/v2/sample/logprob.py b/vllm_ascend/worker/v2/sample/logprob.py
+index b470a79..f04b216 100644
+--- a/vllm_ascend/worker/v2/sample/logprob.py
++++ b/vllm_ascend/worker/v2/sample/logprob.py
+@@ -66,22 +66,9 @@ def _topk_log_softmax_kernel(
+
+
+ def compute_token_logprobs(logits: torch.Tensor, token_ids: torch.Tensor) -> torch.Tensor:
+-    batch_size, vocab_size = logits.shape
+-    token_ids = token_ids.to(torch.int64)
+-    num_logprobs = token_ids.shape[1]
+-    logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
+-    _topk_log_softmax_kernel[(batch_size,)](
+-        logprobs,
+-        logits,
+-        logits.stride(0),
+-        token_ids,
+-        num_logprobs,
+-        vocab_size,
+-        BLOCK_SIZE=12944,
+-        PADDED_TOPK=max(triton.next_power_of_2(num_logprobs), 2),
+-        multibuffer=False,
+-    )
+-    return logprobs
++    # Use the same FP32 reduction as the training dense log-probability path.
++    # Defined before patch_triton binds this function into vLLM core.
++    return torch.log_softmax(logits.float(), dim=-1).gather(-1, token_ids.long())
+
+
+ @triton.jit(do_not_specialize=["batch_size", "rows_per_core"])
 diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
-index f78bea9..f988e41 100644
+index f78bea9..7b2425b 100644
 --- a/vllm_ascend/worker/worker.py
 +++ b/vllm_ascend/worker/worker.py
-@@ -182,6 +182,7 @@ class NPUWorker(WorkerBase):
+@@ -182,6 +182,8 @@ class NPUWorker(WorkerBase):
          # is available, since the engine needs a reference to the model.
          self.weight_transfer_engine = None
          self._weight_update_active = False
 +        self._weight_update_failed = False
- 
++        self._weight_update_is_draft = False
+
          # FixMe: this is a patch to fix the issue cause by https://github.com/vllm-project/vllm/commit/de94289a98d7ec52a5ef02719e01a1db8b505170
          from vllm.model_executor.layers.linear import WEIGHT_LOADER_V2_SUPPORTED
-@@ -243,6 +244,30 @@ class NPUWorker(WorkerBase):
+@@ -243,6 +245,30 @@ class NPUWorker(WorkerBase):
                  except Exception:
                      return
- 
+
 +    def drain_kv_transfer(self) -> None:
 +        """Finish outgoing Store transfers before any worker goes to sleep."""
 +        if has_kv_transfer_group():
@@ -12543,9 +12878,9 @@ index f78bea9..f988e41 100644
      def sleep(self, level: int = 1) -> None:
          free_bytes_before_sleep = torch.npu.mem_get_info()[0]
          # Level-1 only offloads the weights pool. Persistent metadata such as
-@@ -260,7 +285,8 @@ class NPUWorker(WorkerBase):
+@@ -260,7 +286,8 @@ class NPUWorker(WorkerBase):
              self.sleep_wakeup_manager.sleep()
- 
+
          allocator = CaMemAllocator.get_instance()
 -        allocator.sleep(offload_tags=("weights",) if level == 1 else tuple())
 +        offload_tags = {1: ("weights",), 3: ("kv_cache",)}.get(level, ())
@@ -12553,10 +12888,10 @@ index f78bea9..f988e41 100644
          free_bytes_after_sleep, total = torch.npu.mem_get_info()
          freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
          used_bytes = total - free_bytes_after_sleep
-@@ -298,7 +324,12 @@ class NPUWorker(WorkerBase):
+@@ -298,7 +325,12 @@ class NPUWorker(WorkerBase):
          if cleanup_enabled:
              self.sleep_wakeup_manager.wakeup(tags)
- 
+
 +    def _check_weight_update_health(self) -> None:
 +        if self._weight_update_failed:
 +            raise RuntimeError("Weight update failed after model state changed. Restart this serving worker.")
@@ -12566,10 +12901,10 @@ index f78bea9..f988e41 100644
          if self.weight_transfer_engine is None:
              raise RuntimeError(
                  "Weight transfer not configured. Please set weight_transfer_config to enable weight transfer."
-@@ -311,6 +342,15 @@ class NPUWorker(WorkerBase):
+@@ -311,6 +343,15 @@ class NPUWorker(WorkerBase):
          typed_init_info = self.weight_transfer_engine.parse_init_info(init_info)
          self.weight_transfer_engine.init_transfer_engine(typed_init_info)
- 
+
 +    def shutdown_weight_transfer_engine(self) -> None:
 +        """Release a trainer connection without shutting down inference."""
 +        if self._weight_update_active:
@@ -12582,23 +12917,76 @@ index f78bea9..f988e41 100644
      def _check_nz_disabled(self) -> None:
          if get_ascend_config().weight_nz_mode:
              raise ValueError(
-@@ -332,7 +372,12 @@ class NPUWorker(WorkerBase):
+@@ -321,9 +362,45 @@ class NPUWorker(WorkerBase):
+             )
+
+     def start_weight_update(self) -> None:
+-        """Begin a new weight update; prepares the model for layerwise reload."""
++        """Begin a new main-model weight update."""
++        self._start_weight_update()
++
++    def start_draft_weight_update(self) -> None:
++        """Begin a weight update targeting the speculative draft model."""
++        self._start_weight_update(is_draft=True)
++
++    def supports_draft_weight_updates(self) -> bool:
++        """Return whether the configured weight transfer can update the draft."""
++        engine = self.weight_transfer_engine
++        get_draft_model = getattr(self.model_runner, "get_draft_model", None)
++        return bool(
++            engine is not None
++            and engine.supports_draft_weight_update
++            and callable(get_draft_model)
++            and get_draft_model() is not None
++            and self.speculative_config is not None
++            and self.speculative_config.draft_model_config is not None
++        )
++
++    def _set_draft_weight_update_target(self) -> None:
++        self._check_weight_transfer_engine()
++        assert self.weight_transfer_engine is not None
++        draft_model = self.model_runner.get_draft_model()
++        if draft_model is None:
++            raise RuntimeError("Draft model weight update requested, but no draft model is configured.")
++        speculative_config = self.speculative_config
++        if speculative_config is None or speculative_config.draft_model_config is None:
++            raise RuntimeError("Draft model weight update requested, but no draft model config is configured.")
++        self.weight_transfer_engine.set_weight_update_target(draft_model, speculative_config.draft_model_config)
++
++    def _start_weight_update(self, is_draft: bool = False) -> None:
+         self._check_weight_transfer_engine()
++        assert self.weight_transfer_engine is not None
+
++        if is_draft and not self.supports_draft_weight_updates():
++            raise RuntimeError(
++                f"{type(self.weight_transfer_engine).__name__} does not support draft model weight updates."
++            )
+         if self._weight_update_active:
+             raise RuntimeError(
+                 "start_weight_update called while a weight update is already active. Call finish_weight_update first."
+@@ -331,9 +408,17 @@ class NPUWorker(WorkerBase):
+
          self._check_nz_disabled()
- 
-         assert self.weight_transfer_engine is not None
+
+-        assert self.weight_transfer_engine is not None
 -        self.weight_transfer_engine.start_weight_update()
 +        try:
 +            with set_current_vllm_config(self.vllm_config):
++                if is_draft:
++                    self._set_draft_weight_update_target()
 +                self.weight_transfer_engine.start_weight_update()
 +        except BaseException:
 +            self._weight_update_failed = True
++            self.weight_transfer_engine.reset_weight_update_target()
 +            raise
          self._weight_update_active = True
- 
++        self._weight_update_is_draft = is_draft
+
      def update_weights(self, update_info: dict) -> None:
-@@ -345,9 +390,11 @@ class NPUWorker(WorkerBase):
+         """Receive a chunk of weights from the trainer and load them in place."""
+@@ -345,22 +430,34 @@ class NPUWorker(WorkerBase):
              raise RuntimeError("start_weight_update must be called before update_weights.")
- 
+
          try:
 -            self.weight_transfer_engine.update_weights(update_info)
 +            with set_current_vllm_config(self.vllm_config):
@@ -12606,29 +12994,39 @@ index f78bea9..f988e41 100644
          except BaseException:
              self._weight_update_active = False
 +            self._weight_update_failed = True
++            self._weight_update_is_draft = False
++            self.weight_transfer_engine.reset_weight_update_target()
              raise
- 
+
      def finish_weight_update(self) -> None:
-@@ -358,9 +405,15 @@ class NPUWorker(WorkerBase):
+-        """Finish the current weight update; runs layerwise postprocessing."""
++        """Finish the active main or draft model weight update."""
+         self._check_weight_transfer_engine()
+-
++        assert self.weight_transfer_engine is not None
+         if not self._weight_update_active:
              raise RuntimeError("start_weight_update must be called before finish_weight_update.")
- 
-         assert self.weight_transfer_engine is not None
+
+-        assert self.weight_transfer_engine is not None
 -        self.weight_transfer_engine.finish_weight_update()
 -        self.model_runner.reset_lora_state()
 -        self._weight_update_active = False
 +        try:
 +            with set_current_vllm_config(self.vllm_config):
 +                self.weight_transfer_engine.finish_weight_update()
-+            self.model_runner.reset_lora_state()
++            if not self._weight_update_is_draft:
++                self.model_runner.reset_lora_state()
 +        except BaseException:
 +            self._weight_update_failed = True
 +            raise
 +        finally:
 +            self._weight_update_active = False
- 
++            self._weight_update_is_draft = False
++            self.weight_transfer_engine.reset_weight_update_target()
+
      def shutdown(self) -> None:
          if ensure_kv_transfer_shutdown is not None:
-@@ -758,6 +811,7 @@ class NPUWorker(WorkerBase):
+@@ -758,6 +855,7 @@ class NPUWorker(WorkerBase):
          self,
          scheduler_output: "SchedulerOutput",
      ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
@@ -12636,10 +13034,10 @@ index f78bea9..f988e41 100644
          self.log_memory_stats()
          # enable msMonitor to monitor the performance of vllm-ascend
          if get_ascend_config().msmonitor_use_daemon:
-@@ -1311,6 +1365,7 @@ class NPUWorker(WorkerBase):
+@@ -1311,6 +1409,7 @@ class NPUWorker(WorkerBase):
      def check_health(self) -> None:
          import subprocess
- 
+
 +        self._check_weight_update_health()
          logger.debug("check_health starting for rank %s...", self.local_rank)
          try:

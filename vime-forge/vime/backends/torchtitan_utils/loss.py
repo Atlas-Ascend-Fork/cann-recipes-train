@@ -831,11 +831,8 @@ def full_opd_loss_function(args, logits, batch, tp_group, *, vocab_parallel):
 # ---------------------------------------------------------------------------
 
 
-def loss_function(args, logits, batch, tp_group, *, vocab_parallel, divisor, dp_size):
-    """Dispatch by args.loss_type and apply the step-level scaling ``loss * dp_size / divisor``:
-    the dp_size factor cancels FSDP's gradient averaging, leaving a net gradient of
-    ``(1/divisor) * Σ_ranks ∇(reducer_sum)``. The value_loss branch is structure with a todo body.
-    """
+def compute_rl_loss(args, logits, batch, tp_group, *, vocab_parallel):
+    """Compute the unscaled RL/SFT objective."""
     if args.loss_type == "policy_loss":
         func = policy_loss_function
     elif args.loss_type == "value_loss":
@@ -856,10 +853,46 @@ def loss_function(args, logits, batch, tp_group, *, vocab_parallel, divisor, dp_
         )
     else:
         loss, metrics = func(args, logits, batch, tp_group, vocab_parallel=vocab_parallel)
+    return loss, metrics
 
+
+def scale_loss_for_backward(loss, *, divisor, dp_size):
+    """Apply the one shared distributed backward scale."""
     div = divisor if torch.is_tensor(divisor) else float(divisor)
-    scaled = loss * dp_size / div
+    return loss * dp_size / div
+
+
+def loss_function(args, logits, batch, tp_group, *, vocab_parallel, divisor, dp_size):
+    """Dispatch by args.loss_type and apply the step-level scaling ``loss * dp_size / divisor``:
+    the dp_size factor cancels FSDP's gradient averaging, leaving a net gradient of
+    ``(1/divisor) * Σ_ranks ∇(reducer_sum)``. The value_loss branch is structure with a todo body.
+    """
+    loss, metrics = compute_rl_loss(args, logits, batch, tp_group, vocab_parallel=vocab_parallel)
+    scaled = scale_loss_for_backward(loss, divisor=divisor, dp_size=dp_size)
 
     # todo: cp zero-loss guard not yet supported (it needs an all-gather over the cp group)
 
     return scaled, metrics
+
+
+def loss_function_with_mtp(
+    args, main_logits, mtp_logits, batch, tp_group, *, vocab_parallel, divisor, dp_size, mtp_labels
+):
+    """Joint RL + D=1 MTP loss with one shared distributed scale.
+
+    ``mtp_loss_function`` returns an RL-compatible numerator (token sum or sum
+    of per-rollout means), rather than a microbatch mean. Both objectives are
+    therefore accumulated under the same global ``divisor``.
+    """
+    from .mtp import mtp_loss_function
+
+    raw_rl_loss, metrics = compute_rl_loss(args, main_logits, batch, tp_group, vocab_parallel=vocab_parallel)
+    raw_mtp_loss, mtp_metrics = mtp_loss_function(
+        args, mtp_logits, batch, tp_group, vocab_parallel=vocab_parallel, mtp_labels=mtp_labels
+    )
+    raw_total_loss = raw_rl_loss + raw_mtp_loss
+    metrics = dict(metrics)
+    metrics["rl_loss"] = raw_rl_loss.detach()
+    metrics["loss"] = raw_total_loss.detach()
+    metrics.update(mtp_metrics)
+    return scale_loss_for_backward(raw_total_loss, divisor=divisor, dp_size=dp_size), metrics

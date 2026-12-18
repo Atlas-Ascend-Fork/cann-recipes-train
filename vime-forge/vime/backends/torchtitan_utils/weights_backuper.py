@@ -57,8 +57,9 @@ def _live_tensors(model) -> dict[str, torch.Tensor]:
 
 
 class TitanWeightsBackuper:
-    def __init__(self, model_parts):
+    def __init__(self, model_parts, *, enable_mtp_training: bool = False):
         self._model_parts = model_parts
+        self._enable_mtp_training = enable_mtp_training
         self._backups: dict[str, list[dict]] = {}
 
     @property
@@ -72,7 +73,7 @@ class TitanWeightsBackuper:
     def backup(self, tag: str) -> None:
         """Snapshot the current weights. Call between steps, never between a forward and its
         backward: the reshard would throw away an all-gather that backward still needs.
-        
+
         Refreshing an existing tag copies in place into the stored CPU tensor. Rebuilding the
         snapshot and only then replacing the dict entry briefly holds two full per-rank copies,
         and the freed copy's pages are nerver returned by the host allocator, so resident memory
@@ -103,6 +104,15 @@ class TitanWeightsBackuper:
     def restore(self, tag: str) -> None:
         """Write a snapshot back into the live model. Same call-site rule as backup."""
         for m, snapshot in zip(self._model_parts, self._backups[tag], strict=True):
+            if self._enable_mtp_training and isinstance(m, FSDPModule):
+                # With MTP, reusing the backbone's token embedding during a no-grad
+                # forward can trigger an FSDP prefetch of the old tag's weights.
+                # Clear the pending all-gather before restoring the new shards so
+                # the next forward cannot reuse stale weights.
+                reset_iter_state = getattr(m, "reset_iter_state", None)
+                # The initial actor restore can run before FSDP's lazy init.
+                if reset_iter_state is not None and m._get_fsdp_state()._is_root is True:
+                    reset_iter_state()
             _reshard(m)
             live = _live_tensors(m)
             assert live.keys() == snapshot.keys(), (

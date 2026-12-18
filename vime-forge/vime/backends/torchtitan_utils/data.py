@@ -34,6 +34,7 @@ from vime.utils.flops_utils import calculate_fwd_flops
 from vime.observability.metric_utils import compute_pass_rate, compute_rollout_step
 from vime.utils.types import RolloutBatch
 
+
 logger = logging.getLogger(__name__)
 
 
@@ -43,6 +44,54 @@ class CPResponseIndexSpan(NamedTuple):
     local_logit_start: int
     global_target_start: int
     length: int
+
+
+def build_mtp_cp_response_spans(
+    response_offsets,
+    seqlens,
+    seq_len: int,
+    cp_degree: int,
+    cp_rank: int,
+    *,
+    shift: int = 2,
+):
+    """Map packed D=1 MTP source rows to response targets for each sample.
+
+    Without CP, rank zero owns the entire packed sequence. The source of response
+    target ``j`` is ``j - shift``. Source positions are
+    clipped to the containing packed document so a response at the beginning of
+    a document cannot read the preceding document's tail.
+    """
+    seq_len, cp_degree, cp_rank, shift = map(int, (seq_len, cp_degree, cp_rank, shift))
+    if cp_degree < 1 or not 0 <= cp_rank < cp_degree or shift < 1:
+        raise ValueError("invalid CP degree/rank or MTP shift")
+    if seq_len % cp_degree:
+        raise ValueError(f"sequence length {seq_len} must be divisible by CP degree {cp_degree}")
+    if len(response_offsets) > len(seqlens):
+        raise ValueError("response offsets cannot exceed sequence lengths")
+
+    width = seq_len // cp_degree
+    owned_start, owned_end = cp_rank * width, (cp_rank + 1) * width
+    result = []
+    doc_start = 0
+    for (response_start, response_end), length in zip(
+        response_offsets, seqlens[: len(response_offsets)], strict=True
+    ):
+        doc_end = doc_start + int(length)
+        source_start = max(doc_start, int(response_start) - shift, owned_start)
+        source_end = min(doc_end, int(response_end) - shift, owned_end)
+        if source_start >= source_end:
+            result.append(CPResponseIndexSpan(0, int(response_start), 0))
+        else:
+            result.append(
+                CPResponseIndexSpan(
+                    local_logit_start=source_start - owned_start,
+                    global_target_start=source_start + shift,
+                    length=source_end - source_start,
+                )
+            )
+        doc_start = doc_end
+    return result
 
 
 def build_cp_response_index_spans(response_offsets, seq_len: int, cp_degree: int, cp_rank: int):
@@ -357,6 +406,7 @@ def get_batch(
     device,
     keys: Sequence[str] | None = None,
     *,
+    num_mtp_layers: int = 0,
     sequence_padding_multiple: int = 1,
     mm_build=None,
 ) -> dict:
@@ -382,6 +432,7 @@ def get_batch(
     This layout requires context_parallel_load_balancer=None.
     BSHD is not supported.
     """
+    mtp_enabled = num_mtp_layers > 0
     if keys is None:
         keys = [
             "tokens", "loss_masks", "total_lengths", "response_lengths",
@@ -392,6 +443,8 @@ def get_batch(
             # records.
             "sample_indices",
         ]
+        if mtp_enabled and not args.calculate_per_token_loss:
+            keys.append("rollout_mtp_mask_sums")
 
     assert "tokens" in keys
     batch = data_iterator.get_next(keys)
@@ -416,13 +469,21 @@ def get_batch(
         batch["multimodal_kwargs"] = mm_build(
             batch.get("multimodal_train_inputs"), batch["packed_ids"], batch["position_ids"]
         )
+    if mtp_enabled:
+        # Build MTP labels from the full response masks before CP slices the RL fields.
+        batch["mtp_loss_masks"] = batch["loss_masks"]
     # Model inputs are sliced in the engine; response fields are sliced below
     if cp_size > 1:
         padded_length = packed_mb["packed_ids"].numel()
         cp_mesh = parallel_dims.get_mesh("cp")
+        cp_rank = cp_mesh.get_local_rank()
         batch["cp_response_index_spans"] = build_cp_response_index_spans(
-            packed_mb["response_offsets"], padded_length, cp_size, cp_mesh.get_local_rank()
+            packed_mb["response_offsets"], padded_length, cp_size, cp_rank,
         )
+        if mtp_enabled:
+            batch["mtp_cp_response_spans"] = build_mtp_cp_response_spans(
+                packed_mb["response_offsets"], packed_mb["seqlens"], padded_length, cp_size, cp_rank,
+            )
         batch["local_response_lengths"] = [x.length for x in batch["cp_response_index_spans"]]
         batch["cp_group"] = cp_mesh.get_group()
         response_field_keys = (
@@ -442,7 +503,11 @@ def get_batch(
                 )
         sample_count = len(response_lengths or ())
         # These tuples describe intervals/layouts, not per-token response values.
-        metadata_keys = ("response_offsets", "cp_response_index_spans")
+        metadata_keys = ["response_offsets", "cp_response_index_spans"]
+        if mtp_enabled:
+            metadata_keys.extend(
+                ("mtp_cp_response_spans", "mtp_loss_masks", "rollout_mtp_mask_sums")
+            )
         for key, values in batch.items():
             if key in response_field_keys or key in metadata_keys or not isinstance(values, (list, tuple)):
                 continue
@@ -533,6 +598,7 @@ def log_rollout_data(
                 "sample_indices",
                 "rollout_ids",
                 "rollout_mask_sums",
+                "rollout_mtp_mask_sums",
                 "rollout_routed_experts",
                 "max_seq_lens",
                 "global_batch_sizes",

@@ -60,6 +60,7 @@ PER_SAMPLE_TRAIN_DATA_KEYS = (
     "sample_indices",
     "rollout_ids",
     "rollout_mask_sums",
+    "rollout_mtp_mask_sums",
     "rollout_log_probs",
     "rollout_topk_token_ids",
     "rollout_topk_log_probs",

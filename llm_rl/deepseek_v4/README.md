@@ -37,11 +37,11 @@ npu-smi info   # 检查设备、驱动及固件状态
 
 ### 2.1.1 获取镜像
 
-使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchtitan、torchtitan-npu、vllm、vllm-ascend及所有python依赖 和 CANN 运行环境。从[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261216.tar)
+使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchtitan、torchtitan-npu、vllm、vllm-ascend及所有python依赖 和 CANN 运行环境。从[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261218.tar)
 下载 docker 镜像，上传到 950 服务器的每个节点，并在每个节点执行：
 
 ```bash
-docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261216.tar
+docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261218.tar
 ```
 
 ### 2.1.2 从 Dockerfile 构建镜像
@@ -249,7 +249,7 @@ python vime-forge/tools/build_math500_eval_data.py \
 
 ### 4.1 选择推理模式
 
-使用完整 Flash 的 **43 个主干层、256 个路由专家**，关闭 MTP，配方为 `vime_dsv4_flash_43layers_256experts`。训练和推理节点数量由用户根据资源与吞吐需求自行决定，PD 模式不绑定固定的机器数量。
+本章示例使用完整 Flash 的 **43 个主干层、256 个路由专家**，默认关闭 MTP，配方为 `vime_dsv4_flash_43layers_256experts`。如需开启 MTP，请按第 4.10 节修改配置。训练和推理节点数量由用户根据资源与吞吐需求自行决定，PD 模式不绑定固定的机器数量。
 
 | 模式 | 配置方式 | 行为 |
 |---|---|---|
@@ -468,6 +468,20 @@ bash scripts/torchtitan/run-dsv4.sh -- --loss-type full_opd_loss --opd-log-prob-
 训练目标为按有效响应 token 平均的蒸馏损失，权重由 `--opd-kl-coef` 控制，默认 `1.0`。任务 reward 仍可用于监控。`--log-probs-chunk-size` 控制每个分块的响应 token 数，全词表和 Top-K 的默认值为 `64`。使用 CP 时，每个 rank 计算其负责的响应 token 上的蒸馏损失。
 
 全词表和 Top-K 每轮 rollout 执行一次优化器更新。将 `--global-batch-size` 设为 `--rollout-batch-size` 与 `--n-samples-per-prompt` 的乘积，采样使用 `--rollout-temperature 1 --rollout-top-p 1 --rollout-top-k -1`。同步模式在更新权重后启动下一轮采样。异步预取的轨迹可能来自较早的学生权重。
+
+### 4.10 开启 MTP 训练与推理
+
+DeepSeek-V4 Flash 支持多 Token 预测（Multi-Token Prediction，MTP）。`ENABLE_MTP_TRAINING` 默认为 `0`。设为 `1` 后，训练侧会计算 MTP 辅助损失，推理侧的 vLLM 会启用 MTP 投机解码，每次预测 1 个草稿 token。
+
+使用完整的 43 层 Flash 模型时，请确保权重包含 1 层 MTP。在各节点的 `scripts/torchtitan/common/local.sh` 中，将第 4.3 节的 `DSV4_RECIPE` 替换为对应的 MTP 配方，开启训练开关并保持训练与推理分卡部署。
+
+```bash
+export ENABLE_MTP_TRAINING=1
+export DSV4_RECIPE=vime_dsv4_flash_43layers_256experts_mtp_fa_mxfp8
+export COLOCATE=off
+```
+
+按第 4.8 节启动即可。MTP 损失权重默认为 `0.2`，可通过 `MTP_LOSS_SCALING_FACTOR` 调整。在日志或 TensorBoard 中查看 `train/mtp_loss` 和 `train/mtp_weighted_loss`，并通过 `rollout/spec_accept_rate` 和 `rollout/spec_accept_length` 观察草稿 token 的接受率和平均接受长度。
 
 ## 5. 关键训练参数
 

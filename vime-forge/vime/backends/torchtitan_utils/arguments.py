@@ -166,6 +166,15 @@ def torchtitan_parse_args(extra_args_provider=None, skip_hf_validate=False):
     return args
 
 
+def validate_colocated_weight_sync(args):
+    spec = getattr(args, "vllm_speculative_config", None) or {}
+    if getattr(args, "enable_mtp_training", False) or spec.get("method") == "mtp":
+        raise ValueError(
+            "TorchTitan --colocate (UpdateWeightFromTensor) does not support MTP training or rollout. "
+            "Remove --colocate to use distributed weight updates."
+        )
+
+
 def torchtitan_validate_args(args):
     """Reject unimplemented paths that would otherwise fall back silently to dense+GRPO handling.
 
@@ -199,6 +208,9 @@ def torchtitan_validate_args(args):
 
     if getattr(args, "qkv_format", None) == "bshd":  # megatron only
         raise AssertionError("torchtitan backend does not support qkv_format=bshd (megatron only).")
+
+    if getattr(args, "colocate", False):
+        validate_colocated_weight_sync(args)
 
     # Only GRPO is wired in; another estimator would be silently treated as GRPO.
     est = getattr(args, "advantage_estimator", "grpo")
