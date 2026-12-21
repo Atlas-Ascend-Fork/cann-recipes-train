@@ -14,6 +14,7 @@ from .common import BaseHarness, HarnessContext, install_npm_cli, run_agent
 
 class ClaudeCodeHarness(BaseHarness):
     name = "claude_code"
+    version = "2.1.296"
 
     # host paths + CLI knobs, all under the agent-layer VIME_AGENT_* prefix
     node_tarball_env = "VIME_AGENT_NODE_TARBALL"
@@ -39,8 +40,14 @@ class ClaudeCodeHarness(BaseHarness):
     }
 
     async def install_cli(self, sb: Sandbox) -> None:
-        exit_code, _, _ = await sb.exec(
-            "/usr/local/bin/claude --version",
+        expected = f"{self.version} (Claude Code)"
+        check_version = (
+            'version=$(/usr/local/bin/claude --version) && '
+            'printf "%s\\n" "$version" && '
+            f'test "$version" = {shlex.quote(expected)}'
+        )
+        exit_code, installed_version, _ = await sb.exec(
+            check_version,
             user="root",
             timeout=30,
             check=False,
@@ -52,7 +59,7 @@ class ClaudeCodeHarness(BaseHarness):
             await sb.exec(
                 "set -e; mkdir -p /opt/claude-code /usr/local/bin; "
                 "tar xzf /tmp/claude-native.tgz -C /opt/claude-code --strip-components=1; "
-                "ln -sf /opt/claude-code/claude /usr/local/bin/claude; claude --version",
+                "ln -sf /opt/claude-code/claude /usr/local/bin/claude; " + check_version,
                 user="root",
                 timeout=180,
                 check=True,
@@ -61,13 +68,14 @@ class ClaudeCodeHarness(BaseHarness):
         missing = [name for name in (self.node_tarball_env, self.cli_tarball_env) if not os.environ.get(name)]
         if missing:
             raise RuntimeError(
-                "Claude Code is not preinstalled and the fallback tarball settings are missing: " + ", ".join(missing)
+                f"Claude Code {self.version} is required (found {installed_version.strip() or 'no working CLI'}). "
+                f"Set {self.native_tarball_env} or supply the missing archives: {', '.join(missing)}"
             )
         await install_npm_cli(
             sb,
             node_runtime=Path(os.environ[self.node_tarball_env]),
             npm_package=Path(os.environ[self.cli_tarball_env]),
-            check_cmd="ls -la /usr/local/bin/claude && /usr/local/bin/claude --version",
+            check_cmd=check_version,
         )
 
     async def write_config(self, sb: Sandbox, ctx: HarnessContext) -> None:

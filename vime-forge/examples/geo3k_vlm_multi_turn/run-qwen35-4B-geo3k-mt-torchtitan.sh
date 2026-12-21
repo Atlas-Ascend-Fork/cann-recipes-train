@@ -21,7 +21,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." &>/dev/null && pwd)"
 
-source "${REPO_ROOT}/scripts/torchtitan/common/launcher.sh"
+source "${REPO_ROOT}/scripts/launcher/common/launcher.sh"
 configure_run "$@"
 
 # Dataset: VeraIsHere/geo3k_imgurl_processed, including Vime's tool-call prompts.

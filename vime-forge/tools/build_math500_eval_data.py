@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_REPO_ID = "HuggingFaceH4/MATH-500"
 DEFAULT_FILENAME = "test.jsonl"
-DEFAULT_DATA_ROOT = "/tmp/vime/data"  # matches VIME_DATA_ROOT's default in scripts/torchtitan/common/default.sh
+DEFAULT_DATA_ROOT = "/tmp/vime/data"  # matches VIME_DATA_ROOT's default in scripts/launcher/common/default.sh
 
 
 def _download(repo_id: str, filename: str) -> str:

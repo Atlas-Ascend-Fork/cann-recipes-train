@@ -13,107 +13,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Sample external AgenticRL configuration for SWE-Gym and Terminal Agent (including TMax).
-# Copy it outside the repository as agenticrl.local.sh, replace the placeholder paths
-# and addresses, and load it with --local. It needs no second env file to be sourced:
-# this file only declares configuration, it does not activate environments or start services.
-# Select the model with --model on the launch command.
-
-# Load it from the SWE or Terminal AgenticRL entry; the entry declares its task.
-# Single-turn training uses the model entry directly, where the task is singleturn
-# and no AgenticRL arguments are added.
-# Set VIME_RL_TASK to run a different task, either here or on the command line.
+# SWE-Gym and Terminal/TMax settings. Add the settings you need to your one --local file.
+# Machine and launcher defaults: scripts/launcher/common/default.sh.
+# Select the model with --model. The entry script selects the task.
+# export VIME_RL_TASK=terminalbench
 # export VIME_RL_PREPARED_BUNDLE=/path/to/prepared/bundle
 
-# Training host environment: fill in the real installation directories rather than
-# relying on the machine-path defaults of a task entry. When training and rollout
-# share one Python environment, point both variables at the same path.
-export VIME_TRAIN_ENV=/path/to/envs/train
-export VIME_VLLM_ENV=/path/to/envs/rollout
+# Optional task overrides (defaults in agenticrl.default.sh).
+# export VIME_RL_AGENT=codex
+# export VIME_RL_TRIAL_CONCURRENCY=512
+# export VIME_RL_AGENT_TIME_BUDGET_SEC=3600
+# export VIME_RL_EVAL_TIMEOUT_SEC=3600
+# export VIME_RL_ROLLOUT_GUARD_SEC=8400
+# export VIME_RL_KL_COV=off
+# export VIME_RL_KL_COV_RATIO=2e-3
+# export VIME_RL_KL_COV_COEF=1.0
 
-# Executable paths are usually derived; an explicit override must match the
-# corresponding environment above.
-# export TRAIN_PYTHON="$VIME_TRAIN_ENV/bin/python3"
-# export VIME_VLLM_EXECUTABLE="$VIME_VLLM_ENV/bin/vllm"
-export VIME_CANN_HOME=/path/to/cann
-export VIME_NNAL_HOME=/path/to/atb  # ATB install directory, activated by the shared launcher
-export VIME_MODEL_ROOT=/path/to/models
-# export MODEL_PATH=/path/to/model  # Override the selected model's checkpoint directory.
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-export MASTER_ADDR=192.0.2.1  # an address the Ray processes can reach on this host
+# Startup fallbacks when sandboxes.json leaves these unset.
+# export VIME_RL_BOOT_CONCURRENCY=128
+# export VIME_RL_BOOT_RETRIES=3
 
-# Device placement and the training recipe are shell variables of the model entry;
-# they do not use VIME_RL_* names. For Qwen3.5-4B, to reproduce training TP=4, DP=1
-# with four TP=1 inference engines at CP=1, set the group below explicitly.
-# The device count has to agree with ASCEND_RT_VISIBLE_DEVICES.
-# export TRAIN_TP=4 TRAIN_DP=1 TRAIN_CP=1 ROLLOUT_GPUS=4 VLLM_RANKS_PER_ENGINE=1
-# export MAX_TOKENS_PER_GPU=32768
-# Qwen3.5 CP=4 alternative, still using four training devices:
-# export TRAIN_TP=1 TRAIN_DP=1 TRAIN_CP=4
-# Leave TITAN_CONFIG unset to select the recipe from TRAIN_CP automatically.
-# An explicit recipe must match CP; KL-Cov uses CP=1.
-# See docs/rl/qwen35.md for CP configuration and the single-turn validation example.
-
-# Sandbox deployment: both tasks share this entry. To switch to AgentENV, change the
-# backend here and fill in the agentenv section of the JSON file.
+# Sandbox provider and host configuration. Set the matching section in sandboxes.json.
 export VIME_AGENT_SANDBOX_BACKEND=harbor
-
-# Path to VIME_AGENT_SANDBOX_CONFIG; see examples/common/sandboxes.json.example.
 export VIME_AGENT_SANDBOX_CONFIG="$HOME/.config/vime/sandboxes.json"
-# Host addresses, slots, prepare_concurrency and boot_concurrency live only in that JSON.
 
-# Model callback: the example below has the sandboxes reach port 18001 on the training
-# host directly. PUBLIC_HOST must be an address the sandbox containers can reach; with a
-# tunnel, use the forwarded address and port instead. Both the control and the callback
-# connection must already be configured, as the launcher does not create tunnels.
-# If sandboxes can reach dynamically allocated ports on each worker node, set
-# ADAPTER_PUBLIC_HOST=auto and leave ADAPTER_PORT and ADAPTER_PUBLIC_PORT unset.
+# Model callback address reachable from the sandbox.
+# For automatic ports, set ADAPTER_PUBLIC_HOST=auto and leave both ports unset.
 export ADAPTER_PUBLIC_HOST=model-callback.example
 export ADAPTER_PORT=18001
 export ADAPTER_PUBLIC_PORT=18001
-# export ADAPTER_BIND_HOST=127.0.0.1  # only when the chosen forwarding needs a local listener
+# export ADAPTER_BIND_HOST=127.0.0.1  # For a local tunnel listener.
 
-# Codex offline packages: paths on the training host. The package architecture has to
-# match the CPU sandboxes.
+# Agent packages: training-host paths, matching the sandbox CPU architecture.
+# Native packages are recommended and take precedence over the npm settings.
+# export VIME_AGENT_CODEX_NATIVE_TARBALL=/path/to/artifacts/codex-0.162.1-linux-x64.tgz
+# export VIME_AGENT_CODEX_VERSION=0.162.1
+# export VIME_AGENT_CC_NATIVE_TARBALL=/path/to/artifacts/claude-code-2.1.296-linux-x64.tgz
 export VIME_AGENT_NODE_TARBALL=/path/to/artifacts/node-linux-x64.tar.xz
 export VIME_AGENT_CODEX_TARBALL=/path/to/artifacts/vime-codex-offline.tgz
-# With an artifact service the sandboxes can reach, give its URL instead; this setting
-# does not start that service.
+# export VIME_AGENT_CC_TARBALL=/path/to/artifacts/claude-code-2.1.296.tgz
 # export VIME_AGENT_ARTIFACT_BASE_URL=http://artifacts.example:18123
-# With --agent claude_code, point at the matching offline package.
-# export VIME_AGENT_CC_TARBALL=/path/to/artifacts/claude-code.tgz
 
-# SWE-Gym only: uncomment before running the SWE entry and give the evaluator source
-# directory. The training environment must already have the evaluator's Python
-# dependencies installed; this variable only locates the sources.
+# SWE-Gym evaluator source, with dependencies installed in the training environment.
 # export VIME_SWEGYM_SOURCE_PATH=/path/to/SWE-Gym-evaluator
 
-# Output directory and saving are optional; by default a new output directory is derived
-# from the task and a timestamp.
+# Output names, checkpoint interval and trajectory dumps.
 # export RUN_NAME=my-agenticrl-run
 # export OUTPUT_DIR=/path/to/outputs/my-agenticrl-run
-# export VIME_RL_SAVE_INTERVAL=off  # skip checkpoint saving when verifying a single update
-# export VIME_RL_DUMP_MODE=off      # trajectories are dumped by default; turn it off here
+# export VIME_RL_SAVE_INTERVAL=off  # Disable checkpoint saving.
+# export VIME_RL_DUMP_MODE=off      # Disable trajectory dumps.
 
-# Batch size, sample count, training length and temperature are shared with single-turn
-# RL. Prefer passing them after -- on the launch command; their defaults come from the
-# chosen model entry (see examples/README.md). The retired VIME_RL_ROLLOUT_BATCH_SIZE,
-# VIME_RL_NUM_EPOCHS and VIME_RL_LEARNING_RATE variables fail at startup with the
-# replacement to use. Frequently used arguments can also be kept here; the same argument
-# on the command line wins.
-# OVERRIDE_ARGS=(--router-policy consistent_hash --vllm-server-concurrency 8)
-# For example, override the learning rate through the Qwen3.5 recipe's argument path,
-# and set the training length directly:
-# OVERRIDE_ARGS+=(--optimizer.param-groups.0.optimizer-kwargs.lr 2e-6 --num-rollout 18)
-# Final precedence: model TRAIN_ARGS < AGENTIC_ARGS < OVERRIDE_ARGS here < arguments after --.
-
-# The shared launcher reads this file and derives the execution paths; explicit
-# executable settings follow the upstream rules. Python, Ray and vLLM are derived by the
-# shared launcher, and Python/CANN/ATB are activated by the upstream flow. When the
-# environment already resolves shared-library and compiler compatibility, no CC wrapper
-# or extra Python library path is needed. Do not replace the whole PATH, and do not
-# expect the login environment to be cleaned up; verify any compatibility workaround
-# against the environment you selected. Cache directories are derived from
-# VIME_WORKSPACE by default, while TMPDIR is inherited and not set by the launcher.
-# Configure port isolation, proxies and resource limits for the actual deployment
-# instead of copying values from another server.
+# Training overrides. Arguments after -- take precedence over OVERRIDE_ARGS.
+# OVERRIDE_ARGS=(--vllm-server-concurrency 8)
+# More settings: docs/zh/advanced/agentic_rl/configuration.md.

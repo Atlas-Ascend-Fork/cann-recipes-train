@@ -232,10 +232,7 @@ async def install_npm_cli(
     base = _artifact_base_url()
     if not (base and await _fetch_cli_tarball_via_http(sb, base, npm_package)):
         await sb.write_file("/tmp/harness-cli.tgz", npm_package)
-    npm_flags = "--no-audit --no-fund"
-    if os.environ.get("VIME_AGENT_NPM_ONLINE", "").strip() != "1":
-        npm_flags += " --offline --fetch-timeout=5000 --fetch-retries=1"
-    install_cmd = f"npm install -g --prefix=/usr/local {npm_flags} /tmp/harness-cli.tgz && {check_cmd}"
+    install_cmd = f"npm install -g --prefix=/usr/local --no-audit --no-fund /tmp/harness-cli.tgz && {check_cmd}"
     budget = int(os.environ.get("VIME_AGENT_NPM_INSTALL_TIMEOUT_SEC", "300"))
     if budget <= 0:
         raise ValueError("VIME_AGENT_NPM_INSTALL_TIMEOUT_SEC must be positive")

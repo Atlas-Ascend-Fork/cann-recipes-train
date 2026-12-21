@@ -1,6 +1,6 @@
 # Vime-forge
 
-[中文版](./README_zh.md) · [Upstream repository](https://github.com/vllm-project/vime)
+[中文版](README_zh.md) · [Upstream repository](https://github.com/vllm-project/vime)
 
 [![Documentation](https://img.shields.io/badge/docs-latest-brightgreen.svg?style=flat)](https://docs.vllm.ai/projects/vime/en/latest/)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/vllm-project/vime)
@@ -10,7 +10,7 @@
 1. **High-performance training**: Efficient training in various modes by connecting torchtitan with vLLM;
 2. **Flexible data generation**: Arbitrary training data generation workflows through custom data generation interfaces and server-based engines.
 
-> **Maintenance note**: torchtitan is the primary training backend of this repository. The megatron backend currently supports a subset of the Qwen3 series and will no longer be maintained.
+> **Maintenance note**: torchtitan is the primary training backend of this repository. The megatron backend is no longer be maintained and used for upstream reference only.
 
 ## Positioning
 
@@ -47,7 +47,7 @@ Preset configs live in `vime/backends/torchtitan_utils/models/<model family>/con
 
 ## Architecture Overview
 
-![arch](./imgs/arch_torchtitan.svg)
+![arch](imgs/arch_torchtitan.svg)
 
 **Module Descriptions**:
 
@@ -55,18 +55,22 @@ Preset configs live in `vime/backends/torchtitan_utils/models/<model family>/con
 - **rollout (vLLM + router)**: Launches vLLM inference engines and routes generation requests; custom generate functions can wrap them with multi-turn loops, tool calls, environment/sandbox interaction, and verifier-based rewards.
 - **data buffer**: A bridge module that manages prompt initialization, custom data, and rollout generation methods, including agentic workflows that produce samples through the same interface.
 
+## Documentation
+
+[Documentation index](docs/en/index.md) · [中文文档](docs/zh/index.md)
+
 ## Quick Start
 
-For training startup, config overrides, and log troubleshooting, see the [torchtitan launcher](scripts/torchtitan/README.md). For the training backend's run modes, configuration, and data processing flow, see the [torchtitan training backend](docs/torchtitan-backend.md).
+For training startup, config overrides, and log troubleshooting, see the [torchtitan launcher](docs/zh/advanced/torchtitan-launcher.md). For the training backend's run modes, configuration, and data processing flow, see the [torchtitan training backend](docs/zh/training/torchtitan.md).
 
-We also provide examples for some use cases not covered in the quick start guide; please check [examples](examples/).
+We also provide examples for some use cases not covered in the quick start guide; please check [examples](examples).
 
 ### Agentic RL examples
 
 Agentic workloads use the standard rollout / Data Buffer loop through Vime's customization interfaces; they are not a separate framework:
 
-- [SWE-Gym Agentic RL training](docs/agentic-rl/swe-agentic-rl/training.md): Train a coding agent with Claude Code or Codex using sandboxed tools and test-based rewards.
-- [Terminal / TMax Agentic RL training](docs/agentic-rl/terminal-agentic-rl/training.md): Train a terminal agent on a prepared task bundle using Harbor or AgentENV sandboxes.
+- [SWE-Gym Agentic RL training](examples/swe_agent_rl/README.md#启动训练): Train a coding agent with Claude Code or Codex using sandboxed tools and test-based rewards.
+- [Terminal / TMax Agentic RL training](examples/terminal_agent_rl/README.md#启动训练): Train a terminal agent on a prepared task bundle using Harbor or AgentENV sandboxes.
 
 See the [Agentic RL Training Roadmap](https://docs.vllm.ai/projects/vime/en/latest/get_started/agent.html) and [Customization Guide](https://docs.vllm.ai/projects/vime/en/latest/get_started/customization.html). The coding-agent example ships an E2B-compatible backend, while the shared `vime.agent.sandbox.Sandbox` contract can be implemented for Docker, Modal, or local VMs.
 
@@ -74,7 +78,7 @@ See the [Agentic RL Training Roadmap](https://docs.vllm.ai/projects/vime/en/late
 
 Arguments in Vime are divided into three categories:
 
-1. **torchtitan arguments**: `--module` / `--config` selects a preset config function from `config_registry`, which returns a preset config providing baselines such as model specification, optimizer, and precision; dotted arguments of the form `--<field>.<subfield>` override fields in the preset config, for example `--parallelism.tensor_parallel_degree 4`. See Chapter 6 of the [torchtitan training backend](docs/torchtitan-backend.md).
+1. **torchtitan arguments**: `--module` / `--config` selects a preset config function from `config_registry`, which returns a preset config providing baselines such as model specification, optimizer, and precision; dotted arguments of the form `--<field>.<subfield>` override fields in the preset config, for example `--parallelism.tensor_parallel_degree 4`. See Chapter 6 of the [torchtitan training backend](docs/zh/training/torchtitan.md).
 2. **vLLM arguments**: vLLM server and engine options are exposed with a `--vllm-` prefix (for example, `--vllm-gpu-memory-utilization`). vllm-router's own options are passed with `--router-` (for example, `--router-policy round_robin`); Vime-side router orchestration arguments use the `--vllm-router-` prefix, including `--vllm-router-ip`, `--vllm-router-port`, and the effective `--vllm-router-request-timeout-secs`. See [vime/backends/vllm_utils/arguments.py](vime/backends/vllm_utils/arguments.py) for the full surface.
 3. **Framework arguments**: Flags related to Vime orchestration (rollout GPUs, data paths, RL algorithms, etc.), see [vime/utils/arguments.py](vime/utils/arguments.py).
 

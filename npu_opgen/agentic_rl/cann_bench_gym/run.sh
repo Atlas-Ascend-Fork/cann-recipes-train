@@ -37,7 +37,7 @@ while (( $# )); do
                 'Default train_async.py enables TIS; TRAIN_ENTRYPOINT=train.py selects sync without automatic TIS.' \
                 'CANN_ARCHIVE_DIR defaults to OUTPUT_DIR/rollout_jsonl; raw .pt dumps are opt-in.' \
                 '--dry-run only prints argv; it does not load credentials, start Ray/Gym or access NPUs.' \
-                '--local follows the Titan convention: relative names are under vime-forge/scripts/torchtitan/common/.'
+                '--local follows the Titan convention: relative names are under vime-forge/scripts/launcher/common/.'
             exit 0 ;;
         --) shift; EXTRA_ARGS+=("$@"); break ;;
         *) fail "Unknown option: $1; pass training overrides after --" ;;
@@ -47,7 +47,7 @@ OVERRIDE_ARGS=()
 if [[ -n "$LOCAL_NAME" ]]; then
     case "$LOCAL_NAME" in
         /*) LOCAL_SH="$LOCAL_NAME" ;;
-        *) LOCAL_SH="$ROOT/scripts/torchtitan/common/$LOCAL_NAME" ;;
+        *) LOCAL_SH="$ROOT/scripts/launcher/common/$LOCAL_NAME" ;;
     esac
     [[ -f "$LOCAL_SH" ]] || fail "--local file does not exist: $LOCAL_SH"
     source "$LOCAL_SH"
@@ -162,7 +162,7 @@ if [[ "$RAY_ADDRESS" == local ]]; then
     if [[ "$TRAIN_ENTRYPOINT" == train_async.py ]]; then MODE=async; fi
     export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-$(seq -s, 0 "$((TOTAL_NPUS - 1))")}"
     VIME_RAY_TEMP_DIR="${VIME_RAY_TEMP_DIR:-/tmp/vime-cann-ray-s${VIME_SLOT:-0}}"
-    source "$ROOT/scripts/torchtitan/common/launcher.sh"
+    source "$ROOT/scripts/launcher/common/launcher.sh"
     configure_run --
     # An occupied port is not ours to reclaim. Arm cleanup only for our own head.
     trap - EXIT

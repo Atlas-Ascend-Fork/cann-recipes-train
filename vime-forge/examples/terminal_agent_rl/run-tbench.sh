@@ -14,14 +14,20 @@
 # limitations under the License.
 
 
-# Configure the Terminal experiment, then reuse the selected model entry.
+# Launch order: configure_run -> configure_agentic_runtime -> model script -> start_run.
+# configure_run loads one file: --local, or scripts/launcher/common/local.sh by default.
+# Its assignments override inherited environment values; launcher defaults fill gaps.
+# configure_agentic_runtime applies --agent/--bundle, then config.py fills missing
+# task values from agenticrl.default.sh. The model script reuses the configured launcher.
+# start_run appends arguments in order: model args, AGENTIC_ARGS, OVERRIDE_ARGS,
+# then arguments after --. The last occurrence of a scalar argument takes precedence.
 set -euo pipefail
 AGENTIC_ENTRY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$AGENTIC_ENTRY_DIR/../common/agenticrl.runtime.sh"
-source "$AGENTIC_REPO_ROOT/scripts/torchtitan/common/launcher.sh"
+source "$AGENTIC_REPO_ROOT/scripts/launcher/common/launcher.sh"
 VIME_RL_TASK="${VIME_RL_TASK:-terminalbench}"
 configure_run "$@"
 configure_agentic_runtime
 
-source "$AGENTIC_COMMON_DIR/agenticrl.default.sh"
-source "$AGENTIC_REPO_ROOT/scripts/torchtitan/$AGENTIC_MODEL_SCRIPT"
+# Keep the configured launcher functions and argument arrays in this shell.
+source "$AGENTIC_REPO_ROOT/scripts/launcher/$AGENTIC_MODEL_SCRIPT"

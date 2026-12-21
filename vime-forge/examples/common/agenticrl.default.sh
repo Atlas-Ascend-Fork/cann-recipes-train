@@ -12,36 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# AgenticRL argument defaults: only what a multi-turn run adds to the chosen
-# model script. Source after local configuration and task runtime resolution.
-# Shared RL parameters (data path, placement, batch, sampling, context lengths)
-# stay in the model script; configure_agentic_runtime sets the variables it reads.
-AGENTIC_ARGS=(
-    # Task generation: the Agent adapter owns prompting, tools and the reward.
-    --metadata-key metadata
-    --custom-generate-function-path "$GENERATOR_MODULE"
-    --vllm-tool-call-parser "$AGENTIC_TOOL_CALL_PARSER"
-    --vllm-reasoning-parser "$AGENTIC_REASONING_PARSER"
-    --router-policy "$VIME_RL_ROUTER_POLICY"
-    --use-tensorboard --tb-project-name "$TB_PROJECT" --tb-experiment-name "$RUN_NAME"
-)
+# AgenticRL launch defaults shared by SWE-Gym and Terminal/TMax.
+# config.py reads these literal KEY=value assignments without executing Bash.
+# Override them in the external --local file (see agenticrl.local.sh.example).
 
-if [[ "$VIME_RL_ENABLE_PREFIX_CACHING" == 1 ]]; then AGENTIC_ARGS+=(--vllm-enable-prefix-caching); fi
-if [[ "$VIME_RL_KL_COV" == on ]]; then
-    AGENTIC_ARGS+=(--use-kl-cov --kl-cov-ratio "$VIME_RL_KL_COV_RATIO" --kl-cov-coef "$VIME_RL_KL_COV_COEF")
-fi
-# Terminal/TMax can drop zero-variance reward groups and sample replacements.
-if [[ "$VIME_RL_TASK" == terminalbench && "${VIME_RL_DYNAMIC_FILTER:-off}" == on ]]; then
-    AGENTIC_ARGS+=(--dynamic-sampling-filter-path vime.rollout.filter_hub.dynamic_sampling_filters.check_reward_nonzero_std)
-fi
-if [[ "$VIME_RL_SAVE_INTERVAL" != off ]]; then
-    AGENTIC_ARGS+=(--save "$CKPT_DIR" --save-interval "$VIME_RL_SAVE_INTERVAL"
-                  --checkpoint.interval 1 --checkpoint.keep_latest_k 2)
-fi
-# Trajectory dumps are large at AgenticRL context lengths; VIME_RL_DUMP_MODE=off
-# leaves them out. configure_agentic_runtime resolved DUMP_DIR accordingly.
-if [[ -n "$REPLAY_DIR" ]]; then
-    AGENTIC_ARGS+=(--load-debug-rollout-data "$REPLAY_DIR/{rollout_id}.pt")
-elif [[ -n "$DUMP_DIR" ]]; then
-    AGENTIC_ARGS+=(--save-debug-rollout-data "$DUMP_DIR/{rollout_id}.pt")
-fi
+# Agent selection: codex or claude_code. The --agent option takes precedence.
+VIME_RL_AGENT=codex
+
+# Target number of concurrent trajectories. Used to derive per-engine
+# --vllm-server-concurrency unless SERVER_CONCURRENCY or the CLI sets it.
+VIME_RL_TRIAL_CONCURRENCY=512
+
+# Sandbox startup fallbacks. The selected sandboxes.json can override both.
+# Concurrency limits simultaneous sandbox preparations per generation process.
+# Retries count all startup attempts, including the first one.
+VIME_RL_BOOT_CONCURRENCY=128
+VIME_RL_BOOT_RETRIES=3
+
+# Time budgets in seconds: agent execution, task evaluation, and whole trajectory.
+# The trajectory deadline is separate from the sandbox lifetime.
+VIME_RL_AGENT_TIME_BUDGET_SEC=3600
+VIME_RL_EVAL_TIMEOUT_SEC=3600
+VIME_RL_ROLLOUT_GUARD_SEC=8400
+
+# Checkpoint interval in rollouts (off disables automatic save arguments).
+VIME_RL_SAVE_INTERVAL=6
+# Trajectory dumps: rollout enables them; off disables the default dump.
+VIME_RL_DUMP_MODE=rollout
+
+# KL-Cov: on enables the penalty, ratio controls the fraction of eligible tokens
+# selected, and coef weights their absolute log-probability difference.
+VIME_RL_KL_COV=off
+VIME_RL_KL_COV_RATIO=2e-3
+VIME_RL_KL_COV_COEF=1.0

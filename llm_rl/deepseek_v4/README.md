@@ -165,7 +165,7 @@ cd ${HOME_PATH}/cann-recipes-train/vime-forge
 
 训练和推理环境中的 PyTorch、torch_npu、vLLM-Ascend 与 CANN 必须相互兼容，不能分别安装未经验证的版本。镜像提供者应补充实际版本号；在版本确定前，README 不假定具体的 PyTorch、torch_npu、TorchTitan 或 vLLM-Ascend 小版本。
 
-已有预装镜像时无需重新运行 `setup-dsv4-uv-env.sh`。该脚本用于构建环境，会替换目标 `WORKSPACE` 下的四个第三方源码目录，并需要调用者提供匹配的训练/推理 Torch 与 torch-npu wheel。
+使用预构建镜像可直接进入后续配置。需要从源码构建环境时，使用本节的 Dockerfile 构建流程。
 
 ## 3. 准备模型与数据
 
@@ -279,17 +279,17 @@ Ray、Gloo、HCCL 和推理通信所用网络必须互通。在各容器启动 R
 
 ### 4.3 修改 local.sh 和启动参数
 
-单机、多机统一使用 `scripts/torchtitan/run-dsv4.sh`。机器路径、资源及实验覆盖项集中配置在 `scripts/torchtitan/common/local.sh`。该文件不提交到仓库，需要在各节点分别准备，写法参照`local.sh.example`；首次使用时执行：
+单机、多机统一使用 `scripts/launcher/run-dsv4.sh`。机器路径、资源及实验覆盖项集中配置在 `scripts/launcher/common/local.sh`。该文件不提交到仓库，需要在各节点分别准备，写法参照`local.sh.example`；首次使用时执行：
 
 ```bash
 cd "${HOME_PATH}/cann-recipes-train/vime-forge"
-cp scripts/torchtitan/common/local.sh.example scripts/torchtitan/common/local.sh
+cp scripts/launcher/common/local.sh.example scripts/launcher/common/local.sh
 ```
 
 按实际安装路径、模型及数据目录修改，例如：
 
 ```bash
-# scripts/torchtitan/common/local.sh
+# scripts/launcher/common/local.sh
 export VIME_CANN_HOME=/usr/local/Ascend/cann
 export VIME_NNAL_HOME=/usr/local/Ascend/nnal/atb
 export VIME_TRAIN_ENV=/app/uv-train
@@ -342,7 +342,7 @@ GRPO、采样等参数在 `run-dsv4.sh` 中声明，也可通过 `local.sh` 的 
 
 ### 4.4 关闭 PD 分离：PD 混部
 
-在 `scripts/torchtitan/common/local.sh` 中将配置置空：
+在 `scripts/launcher/common/local.sh` 中将配置置空：
 
 ```bash
 export VLLM_CONFIG=""
@@ -354,7 +354,7 @@ export VLLM_CONFIG=""
 
 ### 4.5 开启 PD 分离
 
-在 `scripts/torchtitan/common/local.sh` 中指定 PD YAML：
+在 `scripts/launcher/common/local.sh` 中指定 PD YAML：
 
 ```bash
 export VLLM_CONFIG="${HOME_PATH}/cann-recipes-train/vime-forge/scripts/configs/pd_dsv4_a5.yaml"
@@ -377,7 +377,7 @@ P/D 分离需要镜像内可用的 Mooncake/HIXL 通信栈，以及目标机器�
 
 ### 4.6 量化参数配置
 
-量化参数需要与模型权重和推理侧配置保持一致。在 `scripts/torchtitan/common/local.sh` 中设置下面的变量，由统一入口 `run-dsv4.sh` 读取，并将修改同步到所有相关节点。
+量化参数需要与模型权重和推理侧配置保持一致。在 `scripts/launcher/common/local.sh` 中设置下面的变量，由统一入口 `run-dsv4.sh` 读取，并将修改同步到所有相关节点。
 
 > DSV4 的 LI 统一采用 C4 量化，推理侧 KV cache 统一使用 FP8（`--vllm-kv-cache-dtype fp8`）；`ENABLE_MXFP4` 只控制 MoE 权重是否使用 MXFP4。下面两个场景的差异仅在 MoE 权重的量化格式。模型权重请使用第 3 节转换得到，并按第 4.3 节通过 `VIME_MODEL_ROOT` 或 `OVERRIDE_ARGS` 指向该目录。
 
@@ -434,7 +434,7 @@ OVERRIDE_ARGS+=(
 
 ```bash
 cd "${HOME_PATH}/cann-recipes-train/vime-forge"
-bash scripts/torchtitan/run-dsv4.sh
+bash scripts/launcher/run-dsv4.sh
 ```
 
 先启动 head，再启动其余节点，或由调度器并行启动。Head 提交任务后等待资源就绪；worker 加入 Ray 后保持运行，需要终端或调度器持续托管。多网卡环境可在本节点启动前设置 `LOCAL_NODE_IP=<本节点在列表中的IP>`。
@@ -454,7 +454,7 @@ bash scripts/torchtitan/run-dsv4.sh
 ```bash
 ENABLE_OPD=1 \
 TEACHER_MODEL=/shared/models/DeepSeek-V4-teacher \
-bash scripts/torchtitan/run-dsv4.sh -- --loss-type full_opd_loss --opd-log-prob-top-k -1
+bash scripts/launcher/run-dsv4.sh -- --loss-type full_opd_loss --opd-log-prob-top-k -1
 ```
 
 | `--opd-log-prob-top-k` | 模式 | 蒸馏方式 |
@@ -473,7 +473,7 @@ bash scripts/torchtitan/run-dsv4.sh -- --loss-type full_opd_loss --opd-log-prob-
 
 DeepSeek-V4 Flash 支持多 Token 预测（Multi-Token Prediction，MTP）。`ENABLE_MTP_TRAINING` 默认为 `0`。设为 `1` 后，训练侧会计算 MTP 辅助损失，推理侧的 vLLM 会启用 MTP 投机解码，每次预测 1 个草稿 token。
 
-使用完整的 43 层 Flash 模型时，请确保权重包含 1 层 MTP。在各节点的 `scripts/torchtitan/common/local.sh` 中，将第 4.3 节的 `DSV4_RECIPE` 替换为对应的 MTP 配方，开启训练开关并保持训练与推理分卡部署。
+使用完整的 43 层 Flash 模型时，请确保权重包含 1 层 MTP。在各节点的 `scripts/launcher/common/local.sh` 中，将第 4.3 节的 `DSV4_RECIPE` 替换为对应的 MTP 配方，开启训练开关并保持训练与推理分卡部署。
 
 ```bash
 export ENABLE_MTP_TRAINING=1
@@ -487,7 +487,7 @@ export COLOCATE=off
 
 默认执行同步 GRPO 训练，共 200 个 rollout；每次采样 128 个 prompt，每个生成 8 个回复，`global-batch-size=1024`。vLLM 使用 `dummy` 加载，首次 rollout 前由训练侧推送真实权重。
 
-`--num-rollout` 是整个任务的目标 rollout 数，恢复训练时也按该总数计算。修改 GRPO、采样及脚本显式传入的参数时编辑 `scripts/torchtitan/run-dsv4.sh`；修改节点、资源或 PD 模式时编辑 `scripts/torchtitan/common/local.sh`。精度、梯度裁剪和优化器配置由 [config_registry.py](../../vime-forge/vime/backends/torchtitan_utils/models/deepseek_v4/config_registry.py) 中的 `_vime_rl_config()` 提供。开始新实验时修改 `local.sh` 中的 `RUN_NAME` 或指定新的 `--save` 目录，避免从已有 checkpoint 自动续训。
+`--num-rollout` 是整个任务的目标 rollout 数，恢复训练时也按该总数计算。修改 GRPO、采样及脚本显式传入的参数时编辑 `scripts/launcher/run-dsv4.sh`；修改节点、资源或 PD 模式时编辑 `scripts/launcher/common/local.sh`。精度、梯度裁剪和优化器配置由 [config_registry.py](../../vime-forge/vime/backends/torchtitan_utils/models/deepseek_v4/config_registry.py) 中的 `_vime_rl_config()` 提供。开始新实验时修改 `local.sh` 中的 `RUN_NAME` 或指定新的 `--save` 目录，避免从已有 checkpoint 自动续训。
 
 下表列出当前 shell 启动脚本显式传入的参数。
 
@@ -537,13 +537,13 @@ tensorboard --logdir ${HOME_PATH}/dsv4-rl/tb --host 0.0.0.0 --port 6006
 ```bash
 # 确认 local.sh 中的资源和 PD 配置后，在各节点执行
 cd ${HOME_PATH}/cann-recipes-train/vime-forge
-bash scripts/torchtitan/run-dsv4.sh
+bash scripts/launcher/run-dsv4.sh
 ```
 
 
 ## 7. 多机拉起命令
 
-本例使用 5 个节点、每节点 8 卡，其中训练 4 个节点（32 卡）、推理 1 个节点（8 卡），采用 PD 混部（`VLLM_CONFIG=""`）。先在每个节点的容器中按第 4.3 节配置 `scripts/torchtitan/common/local.sh`：节点列表、卡数、训练配方和环境路径都写在该文件中，启动命令无需重复传入。
+本例使用 5 个节点、每节点 8 卡，其中训练 4 个节点（32 卡）、推理 1 个节点（8 卡），采用 PD 混部（`VLLM_CONFIG=""`）。先在每个节点的容器中按第 4.3 节配置 `scripts/launcher/common/local.sh`：节点列表、卡数、训练配方和环境路径都写在该文件中，启动命令无需重复传入。
 
 确认各节点的任务配置一致，并将示例 IP 和网卡名替换为实际值；模型、数据和共享 checkpoint 路径须在各节点可访问。多网卡环境可在各自的 `local.sh` 中设置 `LOCAL_NODE_IP`，填写本机在节点列表中的 IP。
 
@@ -552,7 +552,7 @@ bash scripts/torchtitan/run-dsv4.sh
 ```bash
 export HOME_PATH=/data
 cd "${HOME_PATH}/cann-recipes-train/vime-forge"
-bash scripts/torchtitan/run-dsv4.sh
+bash scripts/launcher/run-dsv4.sh
 ```
 
 `local.sh` 中的第一个 IP 对应 Ray head，负责提交任务；其余节点加入 Ray 集群并保持运行。各节点必须都执行，不能只在 head 执行。实际训练和推理角色以第 4.2 节的资源分配规则及 placement 日志为准。

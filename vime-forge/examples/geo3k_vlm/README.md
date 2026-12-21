@@ -19,7 +19,7 @@ hf download --repo-type dataset VeraIsHere/geo3k_imgurl_processed \
 
 ## 启动
 
-按照 [本地配置模板](../../scripts/torchtitan/common/local.sh.example) 设置模型、数据与运行环境，从 `vime-forge` 目录执行：
+按照 [本地配置模板](../../scripts/launcher/common/local.sh.example) 设置模型、数据与运行环境，从 `vime-forge` 目录执行：
 
 ```bash
 bash examples/geo3k_vlm/run-qwen35-4B-geo3k-torchtitan.sh --local local.mine.sh

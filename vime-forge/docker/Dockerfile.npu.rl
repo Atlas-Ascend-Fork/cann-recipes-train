@@ -276,7 +276,7 @@ RUN set -eux; \
     rm -rf /tmp/sgl-kernel-npu
 
 # Install the shared 2.13 inference stack. The uv environments use
-# --system-site-packages, matching setup-dsv4-uv-env.sh.
+# --system-site-packages.
 RUN set -eux; \
     source /usr/local/Ascend/cann/set_env.sh; \
     python3 -m pip install --no-cache-dir setuptools-rust; \

@@ -1,6 +1,6 @@
 # Vime-forge
 
-[English](./README.md) · [上游代码仓库](https://github.com/vllm-project/vime)
+[English](README.md) · [上游代码仓库](https://github.com/vllm-project/vime)
 
 [![文档](https://img.shields.io/badge/docs-latest-brightgreen.svg?style=flat)](https://docs.vllm.ai/projects/vime/zh-cn/latest/)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/vllm-project/vime)
@@ -10,7 +10,7 @@
 1. **高性能训练**：通过连接 torchtitan 与 vLLM，支持各种模式的高效训练；
 2. **灵活的数据生成**：通过自定义数据生成接口以及 server based engine，实现任意的训练数据生成流程。
 
-> **维护说明**：torchtitan 是本仓库的主力训练后端。megatron 后端当前支持 Qwen3 系列部分模型，后续不再维护。
+> **维护说明**：torchtitan 是本仓库的主力训练后端。megatron 后端不再维护，仅作上游代码对照用途。
 
 
 ## 定位
@@ -48,7 +48,7 @@ vLLM 社区横向支持许多 LLM post-training 框架，包括（按字母顺�
 
 ## 架构总览
 
-![arch](./imgs/arch_torchtitan.svg)
+![arch](imgs/arch_torchtitan.svg)
 
 **模块说明**：
 
@@ -56,18 +56,22 @@ vLLM 社区横向支持许多 LLM post-training 框架，包括（按字母顺�
 - **rollout (vLLM + router)**：启动 vLLM 推理引擎并路由生成请求；自定义生成函数可以在其上封装多轮循环、工具调用、环境/沙盒交互和基于 verifier 的奖励；
 - **data buffer**：桥梁模块，管理 prompt 初始化、自定义数据与 rollout 生成方法，包括通过同一接口产出样本的 agent 工作流。
 
+## 文档
+
+[文档目录](docs/zh/index.md) · [English overview](docs/en/index.md)
+
 ## 快速开始
 
-有关训练启动、配置覆盖与日志排障，请参考 [torchtitan 启动器](scripts/torchtitan/README.md)。训练后端的运行模式、配置和数据处理流程，请参考 [torchtitan 训练后端](docs/torchtitan-backend.md)。
+有关训练启动、配置覆盖与日志排障，请参考 [torchtitan 启动器](docs/zh/advanced/torchtitan-launcher.md)。训练后端的运行模式、配置和数据处理流程，请参考 [torchtitan 训练后端](docs/zh/training/torchtitan.md)。
 
-我们还提供了一些未在快速开始中覆盖的使用示例，请查看 [examples](examples/)。
+我们还提供了一些未在快速开始中覆盖的使用示例，请查看 [examples](examples)。
 
 ### Agentic RL 示例
 
 Agent 工作负载通过 Vime 的定制接口接入标准 rollout / Data Buffer 循环，并不是独立框架：
 
-- [SWE-Gym AgenticRL 训练](docs/agentic-rl/swe-agentic-rl/training.md)：使用 Claude Code 或 Codex 在沙箱中执行工具命令，根据测试结果计算奖励。
-- [Terminal／TMax AgenticRL 训练](docs/agentic-rl/terminal-agentic-rl/training.md)：使用准备好的任务 bundle，在 Harbor 或 AgentENV 沙箱中训练终端智能体。
+- [SWE-Gym AgenticRL 训练](examples/swe_agent_rl/README.md#启动训练)：使用 Claude Code 或 Codex 在沙箱中执行工具命令，根据测试结果计算奖励。
+- [Terminal／TMax AgenticRL 训练](examples/terminal_agent_rl/README.md#启动训练)：使用准备好的任务 bundle，在 Harbor 或 AgentENV 沙箱中训练终端智能体。
 
 请参阅 [Agentic RL 训练路线图](https://docs.vllm.ai/projects/vime/zh-cn/latest/get_started/agent.html)和[定制化指南](https://docs.vllm.ai/projects/vime/zh-cn/latest/get_started/customization.html)。Coding-agent 示例内置 E2B 兼容后端；共享的 `vime.agent.sandbox.Sandbox` 协议也可以由 Docker、Modal 或本地虚拟机实现。
 
@@ -75,7 +79,7 @@ Agent 工作负载通过 Vime 的定制接口接入标准 rollout / Data Buffer 
 
 Vime 的参数分为三类：
 
-1. **torchtitan 参数**：`--module` / `--config` 指定 `config_registry` 中的预置配置函数，由它返回预置配置，给出模型规格、优化器、精度等基线；`--<字段>.<子字段>` 形式的点分参数覆盖预置配置中的字段，例如 `--parallelism.tensor_parallel_degree 4`。详见 [torchtitan 训练后端](docs/torchtitan-backend.md) 第 6 章；
+1. **torchtitan 参数**：`--module` / `--config` 指定 `config_registry` 中的预置配置函数，由它返回预置配置，给出模型规格、优化器、精度等基线；`--<字段>.<子字段>` 形式的点分参数覆盖预置配置中的字段，例如 `--parallelism.tensor_parallel_degree 4`。详见 [torchtitan 训练后端](docs/zh/training/torchtitan.md) 第 6 章；
 2. **vLLM 参数**：vLLM server 与 engine 相关选项以 `--vllm-` 为前缀（例如 `--vllm-gpu-memory-utilization`）。vllm-router 自身的选项以 `--router-` 传入（例如 `--router-policy round_robin`）；Vime 侧的 router 编排参数使用 `--vllm-router-` 前缀，包括 `--vllm-router-ip`、`--vllm-router-port` 和实际生效的 `--vllm-router-request-timeout-secs`。完整参数见 [vime/backends/vllm_utils/arguments.py](vime/backends/vllm_utils/arguments.py)。
 3. **框架参数**：与 Vime 编排相关的开关（rollout GPU、数据路径、RL 算法等），见 [vime/utils/arguments.py](vime/utils/arguments.py)。
 
@@ -102,7 +106,7 @@ RL bug 可能不会立即报错。Vime 保持显式数据流，支持 rollout-on
 - [Debugging](https://docs.vllm.ai/projects/vime/zh-cn/latest/developer_guide/debug.html)
 - [Reproducibility](https://docs.vllm.ai/projects/vime/zh-cn/latest/advanced/reproducibility.html)
 - [Fault Tolerance](https://docs.vllm.ai/projects/vime/zh-cn/latest/advanced/fault-tolerance.html)
-- [Trace Viewer](docs/zh/developer_guide/trace.md)
+- [Trace Viewer](docs/zh/operations/trace.md)
 - [Profiling](https://docs.vllm.ai/projects/vime/zh-cn/latest/developer_guide/profiling.html)
 
 ## 代码阅读路径

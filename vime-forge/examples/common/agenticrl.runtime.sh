@@ -88,7 +88,7 @@ configure_task_options() {
     done
     case "$VIME_RL_TASK" in
         swegym|terminalbench) ;;
-        singleturn) fail 'This entry runs AgenticRL; single-turn runs use scripts/torchtitan/<model>.sh' ;;
+        singleturn) fail 'This entry runs AgenticRL; single-turn runs use scripts/launcher/<model>.sh' ;;
         *) fail "Unknown task: $VIME_RL_TASK" ;;
     esac
     MODEL="$model"
@@ -126,7 +126,7 @@ configure_task_options() {
 configure_agentic_runtime() {
     # All three launcher modes are accepted (sync: train.py, async: train_async.py
     # with one-step prefetch, fully-async: train.py with the background rollout
-    # pool, see agenticrl.default.sh); the launcher validates MODE itself.
+    # pool); the launcher validates MODE itself.
     [[ -z "$TASK_BUNDLE" ]] || export VIME_RL_PREPARED_BUNDLE="$TASK_BUNDLE"
     [[ -z "$TASK_AGENT" ]] || export VIME_RL_AGENT="$TASK_AGENT"
     load_agentic_config "$VIME_RL_TASK" || return $?
@@ -146,7 +146,7 @@ configure_agentic_runtime() {
         swegym) GENERATOR_MODULE=examples.swe_agent_rl.generate.generate ;;
         terminalbench) GENERATOR_MODULE=examples.terminal_agent_rl.generate.generate ;;
     esac
-    # Resolved before agenticrl.default.sh reads it; a model script supplies a
+    # Resolved before preparing AgenticRL arguments; the model script supplies a
     # dump path for single-turn runs only. VIME_RL_DUMP_MODE=off keeps it unset.
     if [[ -n "$REPLAY_DIR" || "$VIME_RL_DUMP_MODE" == off ]]; then DUMP_DIR=''
     else DUMP_DIR="${DUMP_DIR:-$OUTPUT_DIR/rollout_dumps}"; fi
@@ -158,6 +158,38 @@ configure_agentic_runtime() {
     export MULTI_STREAM_MEMORY_RESERVE="${MULTI_STREAM_MEMORY_RESERVE:-0}"
     export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1}" OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
     export PYTHONDONTWRITEBYTECODE=1
+    configure_agentic_args
+}
+
+# Add AgenticRL arguments after resolving local configuration and task defaults.
+configure_agentic_args() {
+    AGENTIC_ARGS=(
+        # Task generation: the Agent adapter owns prompting, tools and the reward.
+        --metadata-key metadata
+        --custom-generate-function-path "$GENERATOR_MODULE"
+        --vllm-tool-call-parser "$AGENTIC_TOOL_CALL_PARSER"
+        --vllm-reasoning-parser "$AGENTIC_REASONING_PARSER"
+        --use-tensorboard --tb-project-name "$TB_PROJECT" --tb-experiment-name "$RUN_NAME"
+    )
+
+    if [[ "$VIME_RL_KL_COV" == on ]]; then
+        AGENTIC_ARGS+=(--use-kl-cov --kl-cov-ratio "$VIME_RL_KL_COV_RATIO" --kl-cov-coef "$VIME_RL_KL_COV_COEF")
+    fi
+    # Terminal/TMax can drop zero-variance reward groups and sample replacements.
+    if [[ "$VIME_RL_TASK" == terminalbench && "${VIME_RL_DYNAMIC_FILTER:-off}" == on ]]; then
+        AGENTIC_ARGS+=(--dynamic-sampling-filter-path vime.rollout.filter_hub.dynamic_sampling_filters.check_reward_nonzero_std)
+    fi
+    if [[ "$VIME_RL_SAVE_INTERVAL" != off ]]; then
+        AGENTIC_ARGS+=(--save "$CKPT_DIR" --save-interval "$VIME_RL_SAVE_INTERVAL"
+                      --checkpoint.interval 1 --checkpoint.keep_latest_k 2)
+    fi
+    # Trajectory dumps are large at AgenticRL context lengths; VIME_RL_DUMP_MODE=off
+    # leaves them out. configure_agentic_runtime resolved DUMP_DIR accordingly.
+    if [[ -n "$REPLAY_DIR" ]]; then
+        AGENTIC_ARGS+=(--load-debug-rollout-data "$REPLAY_DIR/{rollout_id}.pt")
+    elif [[ -n "$DUMP_DIR" ]]; then
+        AGENTIC_ARGS+=(--save-debug-rollout-data "$DUMP_DIR/{rollout_id}.pt")
+    fi
 }
 
 # Derives inference concurrency from the final device placement, then verifies

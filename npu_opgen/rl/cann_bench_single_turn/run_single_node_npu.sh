@@ -36,7 +36,7 @@ if [[ -n "$LOCAL_NAME" ]]; then
     # Match the generic Titan launcher: bare/relative names live under common/.
     case "$LOCAL_NAME" in
         /*|[A-Za-z]:/*) LOCAL_SH="$LOCAL_NAME" ;;
-        *) LOCAL_SH="$ROOT/scripts/torchtitan/common/$LOCAL_NAME" ;;
+        *) LOCAL_SH="$ROOT/scripts/launcher/common/$LOCAL_NAME" ;;
     esac
     [[ -f "$LOCAL_SH" ]] || { echo "--local names a file that does not exist: $LOCAL_SH" >&2; exit 2; }
     source "$LOCAL_SH"
@@ -181,7 +181,7 @@ export VIME_JSON_PYTHON="$TRAIN_PYTHON"
 MODE=sync
 if [[ "$TRAIN_ENTRYPOINT" == train_async.py && "${RUN_MODE:-train}" != rollout ]]; then MODE=async; fi
 VIME_RAY_TEMP_DIR="${VIME_RAY_TEMP_DIR:-/tmp/vime-cann-ray-s${VIME_SLOT:-0}}"
-source "$ROOT/scripts/torchtitan/common/launcher.sh"
+source "$ROOT/scripts/launcher/common/launcher.sh"
 configure_run --
 ARCHIVE_DIR="$OUTPUT_DIR"
 TMPDIR="${TMPDIR:-$VIME_WORKSPACE/tmp}"

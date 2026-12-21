@@ -9,7 +9,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "scripts" / "torchtitan"
+SCRIPTS = ROOT / "scripts" / "launcher"
 
 
 @pytest.fixture(scope="module")

@@ -25,6 +25,7 @@ import argparse
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import shlex
 from collections.abc import Mapping
@@ -34,15 +35,12 @@ logger = logging.getLogger(__name__)
 
 TASK_PREFIXES = {"swegym": "SWE", "terminalbench": "TB"}
 SNAPSHOT_KEY = "VIME_INTERNAL_SANDBOX_CONFIG"
-RL_DEFAULTS = {
-    "AGENT": "codex",
-    "ROUTER_POLICY": "cache_aware", "ENABLE_PREFIX_CACHING": "1",
-    "TRIAL_CONCURRENCY": "512", "BOOT_CONCURRENCY": "128", "BOOT_RETRIES": "3",
-    "AGENT_TIME_BUDGET_SEC": "3600", "EVAL_TIMEOUT_SEC": "3600",
-    "ROLLOUT_GUARD_SEC": "8400",
-    "SAVE_INTERVAL": "6", "DUMP_MODE": "rollout",
-    "KL_COV": "off", "KL_COV_RATIO": "2e-3", "KL_COV_COEF": "1.0",
-}
+RL_FIELDS = (
+    "AGENT",
+    "TRIAL_CONCURRENCY", "BOOT_CONCURRENCY", "BOOT_RETRIES",
+    "AGENT_TIME_BUDGET_SEC", "EVAL_TIMEOUT_SEC", "ROLLOUT_GUARD_SEC",
+    "SAVE_INTERVAL", "DUMP_MODE", "KL_COV", "KL_COV_RATIO", "KL_COV_COEF",
+)
 # Parameters shared with single-turn RL belong to the model script and the launch
 # command, so the task resolver no longer carries them. Each retired field names
 # its replacement: an existing local file fails loudly instead of being ignored.
@@ -102,10 +100,10 @@ AGENT_FIELDS = (
     "VIME_AGENT_NODE_TARBALL", "VIME_AGENT_CODEX_TARBALL", "VIME_AGENT_CODEX_VERSION",
     "VIME_AGENT_CODEX_NATIVE_TARBALL", "VIME_AGENT_CODEX_EXTRA_ARGS", "VIME_AGENT_CODEX_EXTRA_ENVS",
     "VIME_AGENT_CODEX_CONTEXT_RESERVE_TOKENS", "VIME_AGENT_CODEX_AUTO_COMPACT_TOKENS",
-    "VIME_AGENT_CC_TARBALL", "VIME_AGENT_CC_EXTRA_ARGS", "VIME_AGENT_CC_EXTRA_ENVS",
+    "VIME_AGENT_CC_TARBALL", "VIME_AGENT_CC_NATIVE_TARBALL", "VIME_AGENT_CC_EXTRA_ARGS", "VIME_AGENT_CC_EXTRA_ENVS",
     "VIME_AGENT_CC_TOOLS", "VIME_AGENT_CC_MAX_OUTPUT_TOKENS",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
-    "VIME_AGENT_ARTIFACT_BASE_URL", "VIME_AGENT_NPM_ONLINE", "VIME_AGENT_NPM_INSTALL_TIMEOUT_SEC",
+    "VIME_AGENT_ARTIFACT_BASE_URL", "VIME_AGENT_NPM_INSTALL_TIMEOUT_SEC",
     "VIME_AGENT_WORKSPACE_PREP_TIMEOUT_SEC", "VIME_AGENT_MARKER_TIMEOUT_SEC",
     "VIME_AGENT_MARKER_TIMEOUT_RETRIES", "VIME_FORK_MERGE_MAX_RESPONSE_TOKENS",
     "VIME_AGENT_DEBUG_TRACE_DIR", "VIME_AGENT_TRACE_WRITER",
@@ -129,7 +127,7 @@ def _alias(task: str, name: str) -> str:
 
 def _legacy_aliases(task: str) -> dict[str, str]:
     fields = (
-        *RL_DEFAULTS, *RETIRED_FIELDS, "PREPARED_BUNDLE", "PROMPT", "TRAIN_PROTOCOL", "EVAL_PROTOCOL",
+        *RL_FIELDS, *RETIRED_FIELDS, "PREPARED_BUNDLE", "PROMPT", "TRAIN_PROTOCOL", "EVAL_PROTOCOL",
         *(item[0] for item in BUNDLE_FIELDS.values()),
     )
     return {_alias(task, name): f"VIME_RL_{name}" for name in fields}
@@ -275,6 +273,31 @@ def validate_sandbox_config() -> None:
         HarborConfig.from_env()
 
 
+def _load_launch_defaults() -> dict[str, str]:
+    path = Path(__file__).resolve().parents[2] / "examples/common/agenticrl.default.sh"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as error:
+        raise ValueError(f"Cannot read AgenticRL defaults: {path}") from error
+
+    defaults = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(r"VIME_RL_([A-Z0-9_]+)=([A-Za-z0-9_.+-]+)", line)
+        if match is None:
+            raise ValueError(f"Invalid AgenticRL default assignment in {path}: {line}")
+        field, value = match.groups()
+        if field not in RL_FIELDS or field in defaults:
+            raise ValueError(f"Unknown or duplicate AgenticRL default in {path}: {field}")
+        defaults[field] = value
+    missing = set(RL_FIELDS) - defaults.keys()
+    if missing:
+        raise ValueError(f"Missing AgenticRL defaults in {path}: {', '.join(sorted(missing))}")
+    return defaults
+
+
 def resolve_launch_config(
     task: str, repo_root: str | Path, env: Mapping[str, str] | None = None, *, warn: bool = False,
 ) -> dict[str, str]:
@@ -289,12 +312,10 @@ def resolve_launch_config(
     root = Path(repo_root)
     # Resolve the external sandbox file only once, below; BOOT values here
     # are legacy fallbacks until the selected provider snapshot is available.
-    result = {f"VIME_RL_{key}": _read_alias(source, f"VIME_RL_{key}", _alias(task, key), value)
-              for key, value in RL_DEFAULTS.items()}
-    # Historically :- treated empty values as unset.
-    for key, value in RL_DEFAULTS.items():
-        if result[f"VIME_RL_{key}"] == "":
-            result[f"VIME_RL_{key}"] = value
+    result = {
+        f"VIME_RL_{key}": _read_alias(source, f"VIME_RL_{key}", _alias(task, key)) or default
+        for key, default in _load_launch_defaults().items()
+    }
     result["VIME_RL_TASK"] = task
     result["VIME_RL_TRAIN_PROTOCOL"] = rl_value(
         task, "TRAIN_PROTOCOL", "swebench" if task == "swegym" else "terminalbench", source,
@@ -380,7 +401,7 @@ def worker_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
         "ADAPTER_BIND_HOST", "ADAPTER_PORT", "ADAPTER_PUBLIC_HOST", "ADAPTER_PUBLIC_PORT",
     }
     fields = (
-        *RL_DEFAULTS, "TASK", "PREPARED_BUNDLE", "PROMPT", "TRAIN_PROTOCOL", "EVAL_PROTOCOL",
+        *RL_FIELDS, "TASK", "PREPARED_BUNDLE", "PROMPT", "TRAIN_PROTOCOL", "EVAL_PROTOCOL",
         *(item[0] for item in BUNDLE_FIELDS.values()),
     )
     keys.update(f"VIME_RL_{key}" for key in fields)

@@ -1,16 +1,21 @@
+# Copyright 2026 Zhipu AI
+# Copyright 2026 Huawei Technologies Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Sphinx configuration for the vime-forge documentation."""
+
+__version__ = "0.4.0"
+
 import os
-import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-__version__ = "0.3.2"
-
-project = "Vime"
-copyright = f"2025-{datetime.now().year}, Vime"
-author = "Vime Team"
+project = "vime-forge"
+copyright = f"2025-{datetime.now().year}, vime-forge contributors"
+author = "vime-forge contributors"
 
 version = __version__
 release = __version__
@@ -47,7 +52,7 @@ myst_enable_extensions = [
     "substitution",
 ]
 
-myst_heading_anchors = 3
+myst_heading_anchors = 5
 
 nbsphinx_kernel_name = "python3"
 nbsphinx_execute_arguments = [
@@ -70,20 +75,7 @@ nb_render_priority = {
     )
 }
 
-myst_enable_extensions = [
-    "dollarmath",
-    "amsmath",
-    "deflist",
-    "colon_fence",
-    "html_image",
-    "linkify",
-    "substitution",
-]
-
-myst_heading_anchors = 3
 myst_ref_domains = ["std", "py"]
-
-templates_path = ["_templates"]
 
 source_suffix = {
     ".rst": "restructuredtext",
@@ -102,123 +94,40 @@ html_theme = "sphinx_book_theme"
 html_title = project
 html_copy_source = True
 html_last_updated_fmt = ""
-html_baseurl = os.environ.get("READTHEDOCS_CANONICAL_URL")
+html_baseurl = os.environ.get("READTHEDOCS_CANONICAL_URL", "")
 
 html_theme_options = {
-    "repository_url": "https://github.com/vllm-project/vime",
-    "repository_branch": "main",
-    "show_navbar_depth": 3,
+    "show_navbar_depth": 1,
     "max_navbar_depth": 4,
     "collapse_navbar": True,
-    "use_edit_page_button": True,
-    "use_source_button": True,
-    "use_issues_button": True,
-    "use_repository_button": True,
     "use_download_button": True,
     "use_sidenotes": True,
     "show_toc_level": 2,
 }
 
-html_context = {
-    "display_github": True,
-    "github_user": "vllm-project",
-    "github_repo": "vime",
-    "github_version": "main",
-    "conf_py_path": "/docs/",
-}
-
 html_static_path = ["_static"]
-html_css_files = ["css/custom_log.css"]
-# Add custom javascript for language toggle (en <-> zh)
-html_js_files = [
-    "js/lang-toggle.js",
-]
+# Forge keeps one English overview and the full Chinese guides. Landing pages
+# cross-link to the other language instead of assuming matched page trees.
 
 
-def _sync_examples(app):
-    """Sync top-level examples into language-specific doc trees.
-
-    Policy:
-      - README.md -> English docs/en/_examples_synced/<example>/README.md
-      - README_zh.md -> Chinese docs/zh/_examples_synced/<example>/README_zh.md
-      - If a language-specific README missing, that example is simply skipped for that language.
-    """
-    docs_root = Path(__file__).resolve().parent
-    src_dir = docs_root.parent / "examples"
-    if not src_dir.exists():
-        return
-
-    lang_cfgs = {
-        "en": {
-            "dir": docs_root / "en",
-            "readme_name": "README.md",
-        },
-        "zh": {
-            "dir": docs_root / "zh",
-            # primary preferred name; will fallback to README.md
-            "readme_name": "README_zh.md",
-        },
-    }
-
-    for lang, cfg in lang_cfgs.items():
-        lang_dir = cfg["dir"]
-        if not lang_dir.exists():
-            continue
-        out_dir = lang_dir / "_examples_synced"
-        if out_dir.exists():
-            shutil.rmtree(out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        entries = []  # (example_name, readme_rel_path)
-        for d in sorted(src_dir.iterdir()):
-            if not d.is_dir():
-                continue
-            # language-specific selection with fallback for zh
-            if lang == "zh":
-                primary = d / cfg["readme_name"]  # README_zh.md
-                fallback = d / "README.md"
-                candidate = primary if primary.exists() else fallback
-            else:
-                candidate = d / cfg["readme_name"]
-            if not candidate.exists():
-                continue  # skip entirely if nothing suitable
-            target_dir = out_dir / d.name
-            shutil.copytree(d, target_dir, ignore=shutil.ignore_patterns("README.md", "README_zh.md"))
-            shutil.copy2(candidate, target_dir / "README.md")
-            entries.append((d.name, f"_examples_synced/{d.name}/README.md"))
-
-
-def setup(app):
-    # ensure examples are synced before reading source files
-    app.connect("builder-inited", _sync_examples)
-
-
-myst_enable_extensions = [
-    "dollarmath",
-    "amsmath",
-    "deflist",
-    "colon_fence",
-]
-myst_heading_anchors = 5
-
-htmlhelp_basename = "vimedoc"
+htmlhelp_basename = "vime-forge"
 
 latex_elements = {}
 
 latex_documents = [
-    (master_doc, "vime.tex", "Vime Documentation", "Vime Team", "manual"),
+    (master_doc, "vime-forge.tex", "vime-forge Documentation", author, "manual"),
 ]
 
-man_pages = [(master_doc, "vime", "Vime Documentation", [author], 1)]
+man_pages = [(master_doc, "vime-forge", "vime-forge Documentation", [author], 1)]
 
 texinfo_documents = [
     (
         master_doc,
-        "vime",
-        "Vime Documentation",
+        "vime-forge",
+        "vime-forge Documentation",
         author,
-        "vime",
-        "One line description of project.",
+        "vime-forge",
+        "An LLM post-training framework for RL scaling.",
         "Miscellaneous",
     ),
 ]
@@ -244,11 +153,8 @@ intersphinx_mapping = {
     "typing_extensions": ("https://typing-extensions.readthedocs.io/en/latest", None),
     "pillow": ("https://pillow.readthedocs.io/en/stable", None),
     "numpy": ("https://numpy.org/doc/stable", None),
-    "torch": ("https://pytorch.org/docs/stable", None),
+    "torch": ("https://docs.pytorch.org/docs/stable", None),
 }
-
-html_theme = "sphinx_book_theme"
-
 
 nbsphinx_prolog = """
 .. raw:: html

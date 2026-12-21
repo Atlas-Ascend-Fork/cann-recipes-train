@@ -113,7 +113,7 @@ export VLLM_CONFIG=/app/cann-recipes-train/vime-forge/scripts/configs/pd_dsv4_a5
 然后启动对应的 vime-forge 脚本，例如：
 
 ```bash
-bash scripts/torchtitan/run-dsv4.sh
+bash scripts/launcher/run-dsv4.sh
 ```
 
 ## 配置边界
