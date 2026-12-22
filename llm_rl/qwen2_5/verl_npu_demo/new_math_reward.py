@@ -71,7 +71,7 @@ def compute_accuracy_score(solution_str, ground_truth) -> float:
             ],
             extraction_mode="first_match",
         )
-        math_verify_score = float(verify(answer_parsed, gold_parsed))
+        math_verify_score = float(verify(gold_parsed, answer_parsed))
     else:
         math_verify_score = 0.0
 
