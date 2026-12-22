@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import shlex
+import sys
 from dataclasses import replace
 from pathlib import Path
 import tempfile
@@ -33,6 +34,7 @@ from vime.agent.sandbox import (
     _MARKER_RPC,
     _await_done_marker,
     exec_and_wait,
+    harness_volume_mount,
 )
 from vime.agent.config import sandbox_backend, validate_sandbox_config
 from examples.swe_agent_rl.sandbox import create_sandbox as swe_create_sandbox
@@ -120,6 +122,48 @@ class BackendTests(unittest.TestCase):
             second = acquire_slot(Path(tmp), 1)
             self.assertIsNotNone(second)
             second.close()
+
+
+class HarnessVolumeTests(unittest.TestCase):
+    def test_harness_volume_mount_parses_path_and_name(self):
+        with patch.dict(os.environ, {"VIME_AGENT_HARNESS_VOLUME": "/opt/harness=codex-base"}, clear=True):
+            self.assertEqual(harness_volume_mount(), ("/opt/harness", "codex-base"))
+
+    def test_malformed_volume_fails_validation_at_startup(self):
+        for raw in ("no-equals", "relative/path=name", "=name", "/path="):
+            env = {"VIME_AGENT_SANDBOX_BACKEND": "agentenv", "VIME_AGENT_HARNESS_VOLUME": raw}
+            with self.subTest(raw=raw), patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(ValueError):
+                    validate_sandbox_config()
+
+    def test_harness_volume_only_stored_on_agentenv_backend(self):
+        with patch.dict(os.environ, {"VIME_AGENT_HARNESS_VOLUME": "/opt/harness=codex-base"}, clear=True):
+            self.assertEqual(E2BSandbox(IMAGE).harness_volume, ("/opt/harness", "codex-base"))
+        with patch.dict(os.environ, ENV, clear=True):
+            self.assertIsNone(getattr(HarborSandbox(IMAGE), "harness_volume", None))
+
+
+class HarnessVolumeMountTests(unittest.IsolatedAsyncioTestCase):
+    async def test_volume_mounts_injected_into_create(self):
+        env = {"VIME_AGENT_E2B_SELECTOR_MODE": "template", "VIME_AGENT_HARNESS_VOLUME": "/opt/harness=codex-base"}
+        with patch.dict(os.environ, env, clear=True):
+            sb = E2BSandbox(IMAGE)
+
+        async def call_through(op_name, coro_factory, **kw):
+            return await coro_factory()
+
+        fake = SimpleNamespace(sandbox_id="sb", kill=AsyncMock())
+        create = AsyncMock(return_value=fake)
+        fake_e2b = SimpleNamespace(AsyncSandbox=SimpleNamespace(create=create))
+        with patch("vime.agent.sandbox.apply_agentenv_config"), \
+             patch("vime.agent.sandbox._append_optional_sdk_path"), \
+             patch.object(sb, "_rpc_retry", call_through), \
+             patch.dict(sys.modules, {"e2b": fake_e2b}):
+            async with sb:
+                pass
+        create.assert_awaited_once_with(
+            template=IMAGE, timeout=sb.timeout, volume_mounts={"/opt/harness": "codex-base"}
+        )
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):

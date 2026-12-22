@@ -8,6 +8,7 @@ SWE-Gym 和 Terminal／TMax 默认使用 Codex。通过 `--agent claude_code` �
 
 | 方式 | 所需制品 | 沙箱内的操作 |
 | --- | --- | --- |
+| [共享卷（仅 AgentENV）](#使用预装-harness-的卷) | 一个预先制作的只读卷 | 挂载卷并创建 CLI 链接，不传输安装包 |
 | 原生包（推荐） | 一个与沙箱 CPU 架构匹配的官方平台包 | 解压并创建 CLI 链接，无需 Node.js |
 | npm 安装 | 匹配沙箱 CPU 架构的 Node.js 包和本地 CLI `.tgz` | 从本地 `.tgz` 安装 CLI，按需从沙箱配置的 npm registry 获取依赖 |
 
@@ -46,6 +47,18 @@ export VIME_AGENT_CC_NATIVE_TARBALL=/path/on/npu/agent-artifacts/claude-code-2.1
 ```
 
 使用 npm 安装时，去掉所选 Agent 的原生包配置，设置 `VIME_AGENT_NODE_TARBALL` 和表中对应的 CLI 包变量。与上游 Vime 一样，CLI 从本地 `.tgz` 安装，npm 默认允许从 registry 获取缺失的依赖。Node.js 可使用 [v22.20.0 官方归档](https://nodejs.org/dist/v22.20.0/)中的对应架构包，按 [SHASUMS256.txt](https://nodejs.org/dist/v22.20.0/SHASUMS256.txt) 校验并保留原始 `.tar.xz`。预装正确版本的镜像可以省略安装包路径。完整参数见[安装包与准备过程](configuration.md#52-安装包与准备过程)。
+
+## 使用预装 harness 的卷
+
+AgentENV 支持为沙箱挂载 volume，可把 Codex（或 Claude Code）预先放进只读卷，运行时沙箱直接使用，不再逐个传输安装包；仅支持 AgentENV 后端（其他后端下设置该变量会在启动时告警并被忽略）。任务镜像需能以 root 执行命令、未预装 `codex` 或 `claude`、挂载路径未被占用，并能创建普通用户、提供 `python3`。制作卷用[准备制品并配置](#准备制品并配置)一节中的平台包，在能访问 AgentENV 的机器执行（先按[沙箱部署与配置](sandboxes.md#21-agentenv)完成 `aenv auth`）：
+
+```bash
+export VIME_AGENT_CODEX_NATIVE_TARBALL=/path/on/cpu/agent-artifacts/codex-0.162.1-linux-x64.tgz
+export TASKS=/path/to/bundle/environment/agentenv_templates.jsonl
+./scripts/agentenv/harness_volume.sh all
+```
+
+训练侧在 `.local.sh` 设 `VIME_AGENT_HARNESS_VOLUME=/opt/harness=codex-base`（`挂载路径=卷名`）和 `VIME_AGENT_CODEX_VERSION=0.162.1`，与原生包二选一，未设版本时接受卷内任意可用版本；卷内 CLI 缺失或与设定版本不符时直接报错，不回退到安装包安装；如需 Claude Code，再设 `VIME_AGENT_CC_NATIVE_TARBALL`。
 
 ## 分发到沙箱
 

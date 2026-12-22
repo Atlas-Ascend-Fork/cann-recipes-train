@@ -147,12 +147,13 @@ Conda 两项指向的是**沙箱内部路径**，与 NPU 服务器上的 Python 
 | 变量 | 默认值 | 含义 |
 | --- | --- | --- |
 | `VIME_AGENT_NODE_TARBALL` | `/mnt/workspace/agentenv-artifacts/node-v22.20.0-linux-x64.tar.xz` | NPU 服务器上的 Node 安装包路径；架构应与沙箱 CPU 一致 |
-| `VIME_AGENT_CODEX_NATIVE_TARBALL` | 空 | Codex 官方原生包路径（如 `@openai/codex@0.162.1-linux-arm64` 的 tgz）。沙箱内解到 `/opt/codex`，无需 Node |
+| `VIME_AGENT_CODEX_NATIVE_TARBALL` | 空 | Codex 官方原生包路径（如 `@openai/codex@0.162.1-linux-arm64` 的 tgz）。沙箱内解到 `/opt/codex`，无需 Node。与 `VIME_AGENT_HARNESS_VOLUME` 二选一，同时设置时以 `VIME_AGENT_HARNESS_VOLUME` 为准，本变量不生效 |
 | `VIME_AGENT_CODEX_TARBALL` | 空 | Codex 的 npm CLI 包路径，与 `VIME_AGENT_NODE_TARBALL` 配套 |
 | `VIME_AGENT_CC_NATIVE_TARBALL` | 无 | Claude Code 2.1.296 原生包路径，匹配沙箱 CPU 架构，无需 Node |
 | `VIME_AGENT_CC_TARBALL` | 无 | Claude Code 2.1.296 的 npm CLI 包路径，与 `VIME_AGENT_NODE_TARBALL` 配套 |
 | `VIME_AGENT_CODEX_VERSION` | 从 `VIME_AGENT_CODEX_TARBALL` 文件名的 `-版本号.tgz` 后缀推导，无法推导时不固定版本 | 预装 Codex 复用和安装后检查所要求的版本；自定义包名建议显式填写 |
 | `VIME_AGENT_ARTIFACT_BASE_URL` | 空 | 沙箱可访问的制品服务地址。支持 Codex 原生包与两种 Agent 的 npm 安装制品，下载 URL 由该地址和制品文件名拼接。Claude Code 原生包走沙箱文件接口 |
+| `VIME_AGENT_HARNESS_VOLUME` | 空 | 预装 harness 的只读卷，格式为 `沙箱内挂载路径=卷名`。设置后每个沙箱挂载该卷并跳过安装包安装，卷内 CLI 缺失或版本不符时直接报错、不回退；仅 AgentENV 后端支持（其他后端启动时告警并忽略），制作与使用方法见[使用预装 harness 的卷](harness.md#使用预装-harness-的卷) |
 | `VIME_AGENT_NPM_INSTALL_TIMEOUT_SEC` | `300` | 每次 npm 安装尝试的执行预算，不包含准备队列等待时间 |
 | `VIME_AGENT_WORKSPACE_PREP_TIMEOUT_SEC` | `60` | 创建 Agent 用户、设置工作区所有权等操作的超时；整个沙箱准备阶段另有总预算 |
 | `VIME_AGENT_MARKER_TIMEOUT_SEC` | `15` | 单次查询后台命令完成标记的超时 |

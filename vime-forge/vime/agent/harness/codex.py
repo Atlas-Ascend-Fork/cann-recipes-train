@@ -65,48 +65,36 @@ class CodexHarness(BaseHarness):
     )
 
     async def install_cli(self, sb: Sandbox) -> None:
+        harness_bin = await self._link_harness_volume(sb)
         expected = os.environ.get("VIME_AGENT_CODEX_VERSION", "").strip()
-        if not expected:
+        if not expected and not harness_bin:
+            # Without a volume the npm package name stays the version contract:
+            # a preinstalled CLI that already matches it is reused, not reinstalled.
             match = re.search(r"-(\d+\.\d+\.\d+)\.tgz$", os.environ.get(self.cli_tarball_env, ""))
             expected = match.group(1) if match else ""
-        if expected:
+        if expected or harness_bin:
             code, out, _ = await sb.exec(
                 "command -v codex >/dev/null 2>&1 && codex --version",
                 user="root", timeout=30, check=False,
             )
-            if code == 0 and out.strip().split()[-1:] == [expected]:
+            if code == 0 and (not expected or out.strip().split()[-1:] == [expected]):
                 return
+            if harness_bin:
+                # The volume is the configured source of the CLI: do not fall
+                # back to tarballs that this deployment does not ship.
+                raise RuntimeError(
+                    f"codex from the harness volume is unusable ({harness_bin}): codex --version "
+                    f"returned exit={code}, output={out.strip()!r}; expected {expected or 'any version'}. "
+                    "Check VIME_AGENT_HARNESS_VOLUME and VIME_AGENT_CODEX_VERSION."
+                )
         check_cmd = "codex --version"
         if expected:
             check_cmd += f" | grep -Eq {shlex.quote('(^| )' + re.escape(expected) + '$')}"
-        if archive := os.environ.get(self.native_tarball_env):
-            # Official @openai/codex platform npm archive: keep the sibling
-            # resources/tools beside bin/codex. This is an offline install and
-            # needs neither Node nor an npm optional-dependency download.
-            archive_path = Path(archive)
-            base_url = _artifact_base_url()
-            destination = "/tmp/codex-native.tgz"
-            if not (base_url and await _fetch_cli_tarball_via_http(sb, base_url, archive_path, destination)):
-                await sb.write_file(destination, archive_path)
-            await sb.exec(
-                "mkdir -p /opt/codex /usr/local/bin && "
-                "tar xzf /tmp/codex-native.tgz -C /opt/codex --strip-components=3 && "
-                "ln -sf /opt/codex/bin/codex /usr/local/bin/codex && "
-                "ln -sf /opt/codex/codex-path/rg /usr/local/bin/rg && " + check_cmd,
-                user="root",
-                timeout=180,
-                check=True,
-            )
+        archive = os.environ.get(self.native_tarball_env)
+        if archive:
+            await self._install_native_cli(sb, archive, check_cmd)
             return
-        missing = [key for key in (self.node_tarball_env, self.cli_tarball_env) if not os.environ.get(key)]
-        if missing:
-            raise RuntimeError("Codex installation requires: " + ", ".join(missing))
-        await install_npm_cli(
-            sb,
-            node_runtime=Path(os.environ[self.node_tarball_env]),
-            npm_package=Path(os.environ[self.cli_tarball_env]),
-            check_cmd=check_cmd,
-        )
+        await self._install_npm_cli(sb, check_cmd)
 
     async def write_config(self, sb: Sandbox, ctx: HarnessContext) -> None:
         limit = int(os.environ.get(self.max_compactions_env, "-1"))
@@ -211,3 +199,73 @@ class CodexHarness(BaseHarness):
             "compact_attempts": int(state.get("attempts", 0)),
             "compact_limit_reached": int(state.get("limit_reached", False)),
         }
+
+    async def _link_harness_volume(self, sb: Sandbox) -> str | None:
+        # Only the E2B/AgentENV backend mounts the volume: read the per-sandbox
+        # state so a Harbor sandbox still falls back to the tarball path.
+        mount = getattr(sb, "harness_volume", None)
+        if not mount:
+            return None
+        harness_bin = f"{mount[0]}/bin"
+        # The volume is the only source of the CLI: fail rather than fall back
+        # to the image's own codex or to the tarball installation.
+        code, out, _ = await sb.exec(
+            "found=$(command -v codex || true); "
+            f'if [ -n "$found" ] && ! [ "$found" -ef {shlex.quote(harness_bin)}/codex ]; then echo preinstalled; '
+            f"elif [ ! -e {shlex.quote(harness_bin)}/codex ]; then echo missing; "
+            "else echo ok; fi",
+            user="root", timeout=30, check=False,
+        )
+        state = out.strip().splitlines()[-1] if out.strip() else ""
+        if state == "preinstalled":
+            raise RuntimeError(
+                "the sandbox image already provides codex; unset VIME_AGENT_HARNESS_VOLUME "
+                f"instead of mounting the harness volume at {mount[0]}"
+            )
+        if state != "ok":
+            raise RuntimeError(
+                f"harness volume mounted at {mount[0]} has no bin/codex "
+                f"(check returned {state or 'no output'}); build it with scripts/agentenv/harness_volume.sh"
+            )
+        # Link only what the volume ships: a dangling link would shadow the image's own tool.
+        await sb.exec(
+            "mkdir -p /usr/local/bin && for tool in node npm npx codex rg; do "
+            f"if [ -e {shlex.quote(harness_bin)}/$tool ]; then "
+            f"ln -sf {shlex.quote(harness_bin)}/$tool /usr/local/bin/$tool; fi; done",
+            user="root", check=True, timeout=30,
+        )
+        return harness_bin
+
+    async def _install_native_cli(self, sb: Sandbox, archive: str, check_cmd: str) -> None:
+        # Official @openai/codex platform npm archive: keep the sibling
+        # resources/tools beside bin/codex. This is an offline install and
+        # needs neither Node nor an npm optional-dependency download.
+        archive_path = Path(archive)
+        base_url = _artifact_base_url()
+        destination = "/tmp/codex-native.tgz"
+        if not (base_url and await _fetch_cli_tarball_via_http(sb, base_url, archive_path, destination)):
+            await sb.write_file(destination, archive_path)
+        await sb.exec(
+            "mkdir -p /opt/codex /usr/local/bin && "
+            "tar xzf /tmp/codex-native.tgz -C /opt/codex --strip-components=3 && "
+            "ln -sf /opt/codex/bin/codex /usr/local/bin/codex && "
+            "ln -sf /opt/codex/codex-path/rg /usr/local/bin/rg && " + check_cmd,
+            user="root",
+            timeout=180,
+            check=True,
+        )
+
+    async def _install_npm_cli(self, sb: Sandbox, check_cmd: str) -> None:
+        missing = [key for key in (self.node_tarball_env, self.cli_tarball_env) if not os.environ.get(key)]
+        if missing:
+            raise RuntimeError(
+                "Codex installation requires VIME_AGENT_CODEX_NATIVE_TARBALL, "
+                "or VIME_AGENT_HARNESS_VOLUME with a prebuilt harness volume, "
+                "or the npm offline package: " + ", ".join(missing)
+            )
+        await install_npm_cli(
+            sb,
+            node_runtime=Path(os.environ[self.node_tarball_env]),
+            npm_package=Path(os.environ[self.cli_tarball_env]),
+            check_cmd=check_cmd,
+        )

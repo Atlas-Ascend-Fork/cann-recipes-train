@@ -104,6 +104,7 @@ export ADAPTER_PUBLIC_PORT=18080            # Agent 和 model 的通信端口
 export VIME_AGENT_ARTIFACT_BASE_URL=http://172.17.0.1:18123 # CPU 服务器内加载 agent 安装包的本地服务
 export VIME_AGENT_CODEX_NATIVE_TARBALL=/data/agenticrl/artifacts/codex-0.162.1-linux-arm64.tgz # Codex 官方平台包，版本与上游 vime 一致
 export VIME_AGENT_CODEX_VERSION=0.162.1      # CODEX CLI 版本
+# 使用 AgentENV 时可改用预装 harness 的卷，见 docs/zh/advanced/agentic_rl/harness.md 的“使用预装 harness 的卷”一节
 export VIME_AGENT_WORKSPACE_PREP_TIMEOUT_SEC=300 # 工作区准备超时，秒
 export VIME_AGENT_MARKER_TIMEOUT_SEC=15     # 单次完成状态查询超时，秒
 export VIME_AGENT_MARKER_TIMEOUT_RETRIES=3  # 状态查询超时后的重试配置

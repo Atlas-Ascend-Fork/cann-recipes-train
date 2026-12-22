@@ -40,6 +40,7 @@ class ClaudeCodeHarness(BaseHarness):
     }
 
     async def install_cli(self, sb: Sandbox) -> None:
+        harness_bin = await self._link_harness_volume(sb)
         expected = f"{self.version} (Claude Code)"
         check_version = (
             'version=$(/usr/local/bin/claude --version) && '
@@ -54,6 +55,12 @@ class ClaudeCodeHarness(BaseHarness):
         )
         if exit_code == 0:
             return
+        if harness_bin:
+            raise RuntimeError(
+                f"claude from the harness volume is unusable ({harness_bin}): "
+                f"/usr/local/bin/claude --version returned exit={exit_code}; expected {expected}. "
+                "Check VIME_AGENT_HARNESS_VOLUME and the volume contents."
+            )
         if archive := os.environ.get(self.native_tarball_env):
             await sb.write_file("/tmp/claude-native.tgz", Path(archive))
             await sb.exec(
@@ -160,3 +167,37 @@ class ClaudeCodeHarness(BaseHarness):
             "compact_attempts": int(state.get("attempts", 0)),
             "compact_limit_reached": int(state.get("limit_reached", False)),
         }
+
+    async def _link_harness_volume(self, sb: Sandbox) -> str | None:
+        # Only the E2B/AgentENV backend mounts the volume: read the per-sandbox
+        # state so a Harbor sandbox still falls back to the tarball path.
+        mount = getattr(sb, "harness_volume", None)
+        if not mount:
+            return None
+        harness_bin = f"{mount[0]}/bin"
+        # The volume is the only source of the CLI: fail rather than fall back
+        # to the image's own claude or to the tarball installation.
+        code, out, _ = await sb.exec(
+            "found=$(command -v claude || true); "
+            f'if [ -n "$found" ] && ! [ "$found" -ef {shlex.quote(harness_bin)}/claude ]; then echo preinstalled; '
+            f"elif [ ! -e {shlex.quote(harness_bin)}/claude ]; then echo missing; "
+            "else echo ok; fi",
+            user="root", timeout=30, check=False,
+        )
+        state = out.strip().splitlines()[-1] if out.strip() else ""
+        if state == "preinstalled":
+            raise RuntimeError(
+                "the sandbox image already provides claude; unset VIME_AGENT_HARNESS_VOLUME "
+                f"instead of mounting the harness volume at {mount[0]}"
+            )
+        if state != "ok":
+            raise RuntimeError(
+                f"harness volume mounted at {mount[0]} has no bin/claude "
+                f"(check returned {state or 'no output'}); build it with scripts/agentenv/harness_volume.sh"
+            )
+        await sb.exec(
+            "mkdir -p /usr/local/bin && "
+            f"ln -sf {shlex.quote(harness_bin)}/claude /usr/local/bin/claude",
+            user="root", check=True, timeout=30,
+        )
+        return harness_bin

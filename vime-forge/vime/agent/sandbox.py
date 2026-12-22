@@ -333,6 +333,30 @@ def _append_optional_sdk_path(env_name: str) -> None:
         sys.path.append(resolved)
 
 
+HARNESS_VOLUME_ENV = "VIME_AGENT_HARNESS_VOLUME"
+
+
+def harness_volume_mount(env: Mapping[str, str] | None = None) -> tuple[str, str] | None:
+    """Parse ``VIME_AGENT_HARNESS_VOLUME=/guest/path=volume-name``.
+
+    When set, every sandbox of the run mounts that named volume at the guest
+    path, so they all share one harness toolchain: ``<path>/bin`` holds the
+    ``codex`` entry point, plus ``node``/``npm``/``npx`` when the harness needs
+    a Node runtime, and nothing is uploaded or installed per sandbox. Unset
+    keeps the tarball installation path.
+    """
+    raw = _getenv(HARNESS_VOLUME_ENV, env=env).strip()
+    if not raw:
+        return None
+    path, sep, name = raw.partition("=")
+    path, name = path.strip(), name.strip()
+    if not sep or not path.startswith("/") or not name:
+        raise ValueError(
+            f"{HARNESS_VOLUME_ENV} must look like /guest/path=volume-name, got {raw!r}"
+        )
+    return path, name
+
+
 class E2BSandbox:
     """Async context manager around e2b.AsyncSandbox."""
 
@@ -377,6 +401,7 @@ class E2BSandbox:
             )
         self.rpc_retries = rpc_retries if rpc_retries is not None else self._rpc_retries_from_env(env)
         self.size = size if size is not None else self._size_from_env(env)
+        self.harness_volume = harness_volume_mount(env)
         self._sb = None
         self.sandbox_id = ""
 
@@ -501,11 +526,17 @@ class E2BSandbox:
         _append_optional_sdk_path("VIME_AGENT_E2B_SDK_PATH")
         from e2b import AsyncSandbox  # type: ignore
 
+        # Only pass volume_mounts when a harness volume is configured, so SDKs
+        # without that keyword keep working.
+        mount = (
+            {"volume_mounts": {self.harness_volume[0]: self.harness_volume[1]}} if self.harness_volume else {}
+        )
         if self.selector_mode == "template":
             # AgentENV's E2B-compatible API selects a prebuilt sandbox template
             # through the standard ``template`` argument instead of provider-
             # specific image-routing metadata.
-            create = lambda: AsyncSandbox.create(template=self.image, timeout=self.timeout)
+            def create():
+                return AsyncSandbox.create(template=self.image, timeout=self.timeout, **mount)
         else:
             assert self.image_metadata_key is not None
             md = {self.image_metadata_key: self.image}
@@ -513,7 +544,9 @@ class E2BSandbox:
                 prefix = self.image_metadata_key.rsplit("/", 1)[0] if "/" in self.image_metadata_key else ""
                 size_key = f"{prefix}/size" if prefix else "size"
                 md[size_key] = self.size
-            create = lambda: AsyncSandbox.create(timeout=self.timeout, metadata=md)
+
+            def create():
+                return AsyncSandbox.create(timeout=self.timeout, metadata=md, **mount)
 
         self._sb = await self._rpc_retry("create", create)
         self.sandbox_id = self._sb.sandbox_id

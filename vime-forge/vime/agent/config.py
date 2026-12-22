@@ -98,6 +98,7 @@ AGENT_FIELDS = (
     "VIME_AGENT_MAX_CONTEXT_TOKENS", "VIME_AGENT_MAX_TURNS_PER_SESSION",
     "VIME_AGENT_TASK_CONDA_SH", "VIME_AGENT_TASK_CONDA_PREFIX",
     "VIME_AGENT_NODE_TARBALL", "VIME_AGENT_CODEX_TARBALL", "VIME_AGENT_CODEX_VERSION",
+    "VIME_AGENT_HARNESS_VOLUME",
     "VIME_AGENT_CODEX_NATIVE_TARBALL", "VIME_AGENT_CODEX_EXTRA_ARGS", "VIME_AGENT_CODEX_EXTRA_ENVS",
     "VIME_AGENT_CODEX_CONTEXT_RESERVE_TOKENS", "VIME_AGENT_CODEX_AUTO_COMPACT_TOKENS",
     "VIME_AGENT_CC_TARBALL", "VIME_AGENT_CC_NATIVE_TARBALL", "VIME_AGENT_CC_EXTRA_ARGS", "VIME_AGENT_CC_EXTRA_ENVS",
@@ -267,10 +268,23 @@ def validate_sandbox_config() -> None:
     The provider module is imported lazily: it imports this one, and a task only
     needs the provider it selected.
     """
-    if sandbox_backend() == "harbor":
+    backend = sandbox_backend()
+    if backend == "harbor":
         from .harbor_sandbox import HarborConfig
 
         HarborConfig.from_env()
+    elif backend == "agentenv":
+        # A malformed VIME_AGENT_HARNESS_VOLUME would otherwise surface only
+        # when the first sandbox is created, deep inside the rollout.
+        from vime.agent.sandbox import harness_volume_mount
+
+        harness_volume_mount(effective_sandbox_env())
+    if backend != "agentenv" and effective_sandbox_env().get("VIME_AGENT_HARNESS_VOLUME", "").strip():
+        logger.warning(
+            "VIME_AGENT_HARNESS_VOLUME is set but the %s backend cannot mount harness "
+            "volumes; it is ignored and the CLI is installed per sandbox instead",
+            backend,
+        )
 
 
 def _load_launch_defaults() -> dict[str, str]:
