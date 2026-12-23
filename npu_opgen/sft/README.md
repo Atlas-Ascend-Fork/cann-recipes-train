@@ -34,7 +34,7 @@
 | TorchTitan-NPU | 仅开放数据 | 55.2 / 30.7 | 7.2 / 3.3 |
 | MindSpeed-MM | 仅开放数据 | 51.4 / 24.8 | 8.0 / 2.2 |
 
-详见 [SFT 实践报告](https://gitcode.com/cann/cann-recipes-docs/blob/master/train/llm_sft/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md)第 4 章、5.6 节和 8.1 节。
+详见 [SFT 实践报告](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md)第 4 章、5.6 节和 8.1 节。
 
 ## LoRA-SFT
 
@@ -53,7 +53,7 @@
 | 128 | 仅开放数据 | 50.0 / 24.7 | 4.9 / 2.2 |
 | 64 | 仅开放数据 | 38.8 / 30.8 | 7.7 / 2.8 |
 
-详见 [SFT 实践报告](https://gitcode.com/cann/cann-recipes-docs/blob/master/train/llm_sft/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md)第 5 章和 8.2 节。
+详见 [SFT 实践报告](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md)第 5 章和 8.2 节。
 
 ## 评测
 

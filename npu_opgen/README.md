@@ -27,7 +27,7 @@
 
 ### 单轮 SFT（Qwen3.6-27B）
 
-以下结果引自 [SFT 实践报告 1.2 节](https://gitcode.com/cann/cann-recipes-docs/blob/master/train/llm_sft/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md#12-输入输出评测)：在 cann-bench 上单轮生成 AscendC 算子，每个算子生成 5 次，统计 PASS@5 和 AVG@5。
+以下结果引自 [SFT 实践报告 1.2 节](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md#12-输入输出评测)：在 cann-bench 上单轮生成 AscendC 算子，每个算子生成 5 次，统计 PASS@5 和 AVG@5。
 
 | 对比模型 | Level 1 PASS@5 | Level 1 AVG@5 | Level 2 PASS@5 | Level 2 AVG@5 |
 | --- | ---: | ---: | ---: | ---: |
@@ -39,11 +39,11 @@
 | Qwen3.6-27B | 12.7 | 4.1 | - | - |
 | **Qwen3.6-27B-SFT** | **67.3** | **45.5** | **28.2** | **10.2** |
 
-Qwen3.6-27B-SFT 为全参数 SFT 后的模型。LoRA-SFT 以及仅使用开放数据训练的结果见 [sft/README.md](sft/README.md)，完整实验见 [SFT 实践报告](https://gitcode.com/cann/cann-recipes-docs/blob/master/train/llm_sft/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md)。
+Qwen3.6-27B-SFT 为全参数 SFT 后的模型。LoRA-SFT 以及仅使用开放数据训练的结果见 [sft/README.md](sft/README.md)，完整实验见 [SFT 实践报告](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md)。
 
 ### 多轮 Agentic SFT（Qwen3.8-27B）
 
-以下结果引自 [Agentic SFT 实践报告（PR #130）](https://gitcode.com/cann/cann-recipes-docs/pull/130)：在 cann-bench Season 1 Micro16（KernelRelay，pass@2）与 Season 2 Official A3 58 题（Timebox-only）上的多轮真机评测结果：
+以下结果引自 [Agentic SFT 实践报告（PR #130）](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen38_ascendc/zh/qwen38_ascendc_agentic_sft_report.md)：在 cann-bench Season 1 Micro16（KernelRelay，pass@2）与 Season 2 Official A3 58 题（Timebox-only）上的多轮真机评测结果：
 
 | 对比模型 | 评测集 / Harness | 全用例通过率（20/20） | 均分 | 平均加速比 |
 | --- | --- | ---: | ---: | ---: |
@@ -66,8 +66,8 @@ Qwen3.6-27B-SFT 为全参数 SFT 后的模型。LoRA-SFT 以及仅使用开放�
 
 ## 实践报告与数据
 
-- [面向 cann-bench 的 AscendC 算子生成 SFT 训练实践](https://gitcode.com/cann/cann-recipes-docs/blob/master/train/llm_sft/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md)
-- [面向 cann-bench 的 Ascend C 算子生成 Agentic SFT 训练实践（PR #130）](https://gitcode.com/cann/cann-recipes-docs/pull/130)
+- [面向 cann-bench 的 AscendC 算子生成 SFT 训练实践](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md)
+- [面向 cann-bench 的 Ascend C 算子生成 Agentic SFT 训练实践（PR #130）](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen38_ascendc/zh/qwen38_ascendc_agentic_sft_report.md)
 - [开放 SFT 数据集](https://gitcode.com/cann/cann-recipes-train/discussions/2)：550 条样本。
 
 ## 目录结构

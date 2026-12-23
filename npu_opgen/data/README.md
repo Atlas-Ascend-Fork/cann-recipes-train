@@ -37,7 +37,7 @@ JSONL 训练集
 
 ## 第 1 步：合成算子样本
 
-将开源算子仓中 `aclnn` 交付形式的算子转换为 cann-bench 题集格式的规格和 kernel 直调形式的代码，并经过 anti-hack 检查和上板精度测试。流程与质量要求见 [SFT 实践报告第 3 章](https://gitcode.com/cann/cann-recipes-docs/blob/master/train/llm_sft/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md#3-任务型数据构造)，代码转换基于 [cannbot-skills 的转换 skill](https://gitcode.com/cann/cannbot-skills/tree/master/ops/ascendc-registry-invoke-to-direct-invoke)。
+将开源算子仓中 `aclnn` 交付形式的算子转换为 cann-bench 题集格式的规格和 kernel 直调形式的代码，并经过 anti-hack 检查和上板精度测试。流程与质量要求见 [SFT 实践报告第 3 章](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md#3-任务型数据构造)，代码转换基于 [cannbot-skills 的转换 skill](https://gitcode.com/cann/cannbot-skills/tree/master/ops/ascendc-registry-invoke-to-direct-invoke)。
 
 ## 第 2 步：格式化为训练数据
 

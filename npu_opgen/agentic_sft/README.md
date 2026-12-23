@@ -2,8 +2,8 @@
 
 本目录属于 [NPU 算子生成 Agent 全流程训练（`npu_opgen`）](../README.md) 的 **Agentic SFT** 阶段，是 [Qwen3.6-27B 单轮 Ascend C 算子生成 SFT](../sft/torchtitan/README.md) 的演进版本：从“算子规格 → 单轮直出完整代码”升级为**多轮工具交互与真机反馈驱动的 Agentic SFT**，让模型能够基于真实 Ascend NPU 的编译日志、逐用例精度回执和性能分析数据，持续完成算子首版实现、编译/精度修复与性能优化。
 
-- 上一版单轮 SFT 报告：[qwen36_ascendc_sft_report.md](https://gitcode.com/cann/cann-recipes-docs/blob/master/train/llm_sft/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md)
-- 本版 Agentic SFT 实践报告：[qwen38_ascendc_agentic_sft_report.md](https://gitcode.com/cann/cann-recipes-docs/pull/130)
+- 上一版单轮 SFT 报告：[qwen36_ascendc_sft_report.md](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md)
+- 本版 Agentic SFT 实践报告：[qwen38_ascendc_agentic_sft_report.md](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen38_ascendc/zh/qwen38_ascendc_agentic_sft_report.md)
 
 ---
 
@@ -58,4 +58,4 @@ flowchart LR
 
 - **单机 64K 训练链路验证**：16 die 40 步验证通过（0 Traceback，loss `0.66239 → 0.59293`，`16.87 s/step`，显存 `49.48 / 61.6 GiB`，MFU `31.1%`，FLA 与内置 GDN 数值差 `2.2e-4`），详见 [`torchtitan/README.md`](torchtitan/README.md)。
 - **双机 256K 完整训练**：2 × 16 die（CP8 × FSDP4）、GBS 4、256K、3 epoch = **4,221 步**；25,891 条多轮轨迹（1.474 B tokens / 监督 45.08% / 5,628 packs）→ 末步 **loss 0.48717 / grad_norm 0.3819**，单步均值 **76.1 s**（≈13.8k tokens/s，MFU 54–69%），显存 54.82 / 61.6 GiB，总耗时约 4.4 天。训练结束后导出 **31 文件 / 18 shards / 51.77 GiB BF16 / 1,199 张量（含 15 个 `mtp.*`）**，可直接 `from_pretrained`。
-- **真机多轮评测结果**：终版 27B 模型在 MicroSeason1 16 题（Relay 口径）取得 **16/16（100%）全用例通过、均分 76.55、平均加速比 1.31×（11 题 > 1.0×）**；在 `cann-bench` 2.1.1 Official A3 58 题（Timebox-only 口径）取得 **52/58（89.7%）全用例通过、均分 57.77、平均加速比 0.573×（11 题 > 1.0×）**。完整曲线与逐题分析见 [实践报告](https://gitcode.com/cann/cann-recipes-docs/pull/130)。
+- **真机多轮评测结果**：终版 27B 模型在 MicroSeason1 16 题（Relay 口径）取得 **16/16（100%）全用例通过、均分 76.55、平均加速比 1.31×（11 题 > 1.0×）**；在 `cann-bench` 2.1.1 Official A3 58 题（Timebox-only 口径）取得 **52/58（89.7%）全用例通过、均分 57.77、平均加速比 0.573×（11 题 > 1.0×）**。完整曲线与逐题分析见 [实践报告](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen38_ascendc/zh/qwen38_ascendc_agentic_sft_report.md)。

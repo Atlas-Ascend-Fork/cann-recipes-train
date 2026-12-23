@@ -8,4 +8,4 @@
 | `llm_sft/qwen36_ascendc/mindspeed-mm/` | [`npu_opgen/sft/mindspeed-mm/`](../../npu_opgen/sft/mindspeed-mm/README.md) |
 | `llm_sft/qwen36_ascendc/data_generator/` | [`npu_opgen/data/formatting/data_generator/`](../../npu_opgen/data/formatting/data_generator/README.md) |
 | `llm_sft/qwen36_ascendc/prompt_generator/` | [`npu_opgen/data/formatting/prompt_generator/`](../../npu_opgen/data/formatting/prompt_generator/README.md) |
-| 实践报告 | [`cann-recipes-docs/train/llm_sft/qwen36_ascendc/`](https://gitcode.com/cann/cann-recipes-docs/blob/master/train/llm_sft/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md) |
+| 实践报告 | [`cann-recipes-docs/train/npu_opgen/qwen36_ascendc/`](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen36_ascendc/zh/qwen36_ascendc_sft_report.md) |

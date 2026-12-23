@@ -2,7 +2,7 @@
 
 本样例基于 **TorchTitan-NPU** 与 **FLA 0.6.0**，对 **Qwen3.8-27B** 进行 256K 长上下文多轮工具调用（Agentic）全参数监督微调。训练支持单机 16 die（CP8 × FSDP2）与双机 32 die（CP8 × FSDP4），支持断点续训与训练结束后的 BF16 Hugging Face 权重导出。
 
-完整数据管线、采集 Harness 与配套仓入口见 [上层 README](../README.md)；完整技术实践报告见 [实践报告](https://gitcode.com/cann/cann-recipes-docs/pull/130)。
+完整数据管线、采集 Harness 与配套仓入口见 [上层 README](../README.md)；完整技术实践报告见 [实践报告](https://atomgit.com/org/cann/recipes#/blog/train/npu_opgen/qwen38_ascendc/zh/qwen38_ascendc_agentic_sft_report.md)。
 
 ---
 
