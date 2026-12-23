@@ -18,7 +18,7 @@ The vLLM community horizontally supports many LLM post-training frameworks, incl
 
 ## Table of Contents
 
-- [Vime](#vime)
+- [Vime-forge](#vime-forge)
   - [Positioning](#positioning)
   - [Table of Contents](#table-of-contents)
   - [Supported Models and Hardware](#supported-models-and-hardware)
