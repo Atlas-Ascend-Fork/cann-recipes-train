@@ -292,6 +292,7 @@ flowchart TB
 | DeepSeek-V3 MXFP8 / HiF8 低精度训练 | [查看文档](https://atomgit.com/org/cann/recipes#/blog/train/llm_pretrain/deepseek_v3/zh/deepseek-v3_pre_train_hif8_mxfp8.md) |
 | Qwen3-235B 32K 长序列 RL 训练优化 | [查看文档](https://atomgit.com/org/cann/recipes#/blog/train/llm_rl/qwen3/qwen3_235B/zh/qwen3_235B_32k_longseq_rl_train_optimization.md) |
 | DeepSeek-R1 RL 训练优化 | [查看文档](https://atomgit.com/org/cann/recipes#/blog/train/llm_rl/deepseek/zh/deepseek_rl_train_optimization.md) |
+| openPangu 92B / 505B 多机强化学习训练部署（release_1.8.0） | [查看文档](llm_rl/openPangu_2/README.md) |
 | CANN 原子化特性能力总览 | [查看文档](docs/cann_capability_overview.md) |
 | SAM 无损投机推理 | [查看文档](https://atomgit.com/org/cann/recipes#/blog/train/features/zh/sam_speculative_decoding.md) |
 | RL On-Policy 序列级均衡调度 | [查看文档](https://atomgit.com/org/cann/recipes#/blog/train/features/zh/rollout_rebalance.md) |
@@ -318,6 +319,7 @@ cann-recipes-train/
 │   └── qwen3_30b_a3b/             # Qwen3-30B-A3B 医学 SFT
 ├── llm_rl/                        # 强化学习训练样例
 │   ├── deepseek/                  # DeepSeek-R1 RL
+│   ├── openPangu_2/               # openPangu 92B / 505B 多机强化学习样例中英文索引
 │   ├── qwen3/                     # Qwen3 veRL + MindSpeed / TorchTitan 训练
 │   └── qwen2_5/                   # Qwen2.5 veRL 入门样例
 ├── multimodal_rl/                 # 多模态强化学习样例
