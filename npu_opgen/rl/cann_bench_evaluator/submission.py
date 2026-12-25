@@ -21,6 +21,18 @@ from collections.abc import Mapping
 from typing import Any
 
 SUBMISSION_FORMAT_FIELDS = {"4string": ("kernel_src", "launch_h_src", "plugin_src", "cmake_src")}
+MAX_SUBMISSION_BYTES = 1024 * 1024
+
+
+def submission_size_error(text: str) -> str | None:
+    """Reject an oversized or non-UTF-8 final TXT before any HTTP request."""
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return "submission is not valid UTF-8 text"
+    if size > MAX_SUBMISSION_BYTES:
+        return f"submission exceeds {MAX_SUBMISSION_BYTES} UTF-8 bytes: {size}"
+    return None
 
 
 def get_submission_fields(format_name: str) -> tuple[str, ...]:

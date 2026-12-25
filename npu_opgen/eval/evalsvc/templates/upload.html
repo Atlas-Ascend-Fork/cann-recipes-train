@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}提交算子 · AscendC 评测{% endblock %}
+{% block content %}
+<h1>提交算子</h1>
+<p>上传一个四段式 AscendC 文本文件，最大 1 MiB。<a href="/help">查看格式要求</a></p>
+{% if error %}<p class="notice" role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="/upload" enctype="multipart/form-data">
+  <label>源码 <input name="files" type="file" accept=".txt,text/plain" required></label>
+  <label>实验标识 <input name="alias" type="text" maxlength="160"></label>
+  <button type="submit">提交评测</button>
+</form>
+{% endblock %}

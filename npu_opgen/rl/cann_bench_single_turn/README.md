@@ -129,6 +129,9 @@ RUN_MODE=rollout NUM_ROLLOUT=1 MODEL_DIR=/models/Qwen3.8-27B \
 | `CANN_EVAL_ALIAS` | 评测实验名，默认 `vime-cann-single-turn-<时间戳>` |
 | `OUTPUT_DIR` | 默认 `vime-forge/outputs/cann_single_turn/<时间戳>/` |
 
+`cann_evaluator.queue_timeout` 默认 1800 秒，`cann_evaluator.execution_timeout` 默认 4800 秒，
+分别约束编译/等待设备排队与编译、运行及终态结果获取；可在 [config.yaml](config.yaml) 中显式覆盖。
+
 训练样本的评测默认在本轮完成。设 `CANN_ASYNC_EVALUATION=1`，可将本轮评测与下一轮生成重叠；
 训练更新仍等待本轮奖励。此模式要求单步异步、训推分卡、每轮更新权重，且不启用 partial rollout 或额外超采。
 独立评测集仍按同步方式评测。

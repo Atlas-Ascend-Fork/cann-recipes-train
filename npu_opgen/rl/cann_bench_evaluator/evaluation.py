@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 
 from .client import EvaluatorClient, HTTPError, ServiceUnavailable, SubmissionUnknown
 from .protocol import EvaluationResult, EvaluatorConfig, ProtocolError, active_stage, normalize_result, submitted_job
-from .submission import validate_submission
+from .submission import submission_size_error, validate_submission
 
 logger = logging.getLogger(__name__)
 
@@ -251,6 +251,10 @@ async def evaluate_submission(
     config: EvaluatorConfig, *, op: str, submission: str, alias: str, filename: str | None = None, on_submitted=None
 ) -> EvaluationResult:
     """Await one result; optionally notify locally when POST returns a known job id."""
+    size_error = submission_size_error(submission)
+    if size_error is not None:
+        logger.warning("CANN submission rejected locally: op=%s, error=%s", op, size_error)
+        return EvaluationResult(op=op, verdict="parse_fail", score=0.0, error=size_error)
     valid, info = validate_submission(submission)
     if not valid:
         error = f"invalid four-file submission: {info['format_parse_error']}"

@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}任务历史 · AscendC 评测{% endblock %}
+{% block content %}
+<h1>任务历史</h1>
+{% if rows %}
+<div class="table-scroll" tabindex="0" aria-label="任务历史表">
+<table>
+  <thead><tr><th>算子</th><th>实验</th><th>提交时间</th><th>状态</th><th>板卡</th><th>通过</th><th>总分</th></tr></thead>
+  <tbody>
+    {% for row in rows %}
+    <tr>
+      <td><a href="/report/{{ row.job_id }}">{{ row.op if row.op != 'unknown' else row.filename }}</a></td>
+      <td>{{ row.alias or '—' }}</td>
+      <td>{{ row.created_at | utc }}</td>
+      <td>{{ row.verdict or row.phase }}</td>
+      <td>{{ row.device_id if row.device_id is not none else '—' }}</td>
+      <td>{% if row.total is not none %}{{ row.passed }}/{{ row.total }}{% else %}—{% endif %}</td>
+      <td>{{ '%.4f' | format(row.score) if row.score is not none else '—' }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p>这一页没有任务。</p>
+{% endif %}
+<nav class="pagination" aria-label="任务历史分页">
+  {% if page > 1 %}<a href="?page={{ page - 1 }}">上一页</a>{% endif %}
+  <span>第 {{ page }} 页</span>
+  {% if has_more %}<a href="?page={{ page + 1 }}">下一页</a>{% endif %}
+</nav>
+{% endblock %}

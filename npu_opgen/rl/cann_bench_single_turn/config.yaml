@@ -24,7 +24,7 @@ cann_evaluator:
   url: null  # Set here or export CANN_EVAL_URL; run.py snapshots it for workers.
   poll_interval: 5.0
   queue_timeout: 1800.0
-  execution_timeout: 900.0
+  execution_timeout: 4800.0
   request_timeout: 30.0
   request_retries: 2  # GET and submit: at most 3 attempts; submit retries may create duplicates.
   delete_retries: 5

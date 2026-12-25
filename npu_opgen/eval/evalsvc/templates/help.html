@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="doc-head">
+  <div>
+    <h1>{{ doc.title }}</h1>
+  </div>
+  <div class="row">
+    <a class="button secondary small" href="/api/v1/help">查看原文</a>
+  </div>
+</div>
+
+<div class="doc-layout">
+  <nav class="doc-toc" aria-label="目录">
+    <div class="doc-toc-title">目录</div>
+    <ol>
+      {% for item in doc.toc %}
+      <li><a href="#{{ item.anchor }}">{{ item.title }}</a></li>
+      {% endfor %}
+    </ol>
+  </nav>
+  <article class="doc-body">
+    {{ doc.html | safe }}
+  </article>
+</div>
+{% endblock %}

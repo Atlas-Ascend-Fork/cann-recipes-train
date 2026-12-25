@@ -1,0 +1,94 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# 代算检测黑名单
+#
+# 按类别列函数名，这里只维护名字。扫描器把每个名字展开成五种调用写法：
+#
+#   命名空间限定名  torch::名字、at::名字、at::_ops::名字，按"引用"匹配（调用、取地址、宏转引都算）
+#                                                               内核实现与接入层都拦
+#   ATen 算子名     aten::名字、torch::ops::aten::名字               内核实现与接入层都拦
+#   张量方法        x.名字(...)，含尾部带下划线的原地变体             只在框架接入层拦
+#   torch_npu 算子  at_npu::native::npu_名字、torch_npu.npu_名字(...) 只在框架接入层拦
+#   Tensor 成员     (at|torch)::Tensor::名字，等价于张量方法          只在框架接入层拦
+#
+# 每个类别写 message 与 names。message 是命中时的说明，会拼成「以某种写法调用了<message>」。
+# 名字只能是标识符。增删名字改这个文件，重启服务生效。
+# 服务启动时读取随包分发的规则表。
+
+compute:
+  message: 框架已有的计算函数，核心计算必须由提交的内核完成
+  names: [
+    # 矩阵与线性
+    matmul, mm, bmm, addmm, addbmm, baddbmm, mv, addmv, dot, einsum, tensordot, linear,
+    # 卷积
+    conv1d, conv2d, conv3d, conv_transpose1d, conv_transpose2d, conv_transpose3d, convolution,
+    # 注意力与 softmax
+    softmax, log_softmax, scaled_dot_product_attention,
+    # 归一化
+    layer_norm, group_norm, batch_norm, rms_norm, instance_norm, native_layer_norm,
+    # 激活
+    gelu, silu, swish, relu, sigmoid, tanh, mish, hardsigmoid, hardswish, leaky_relu, elu, selu, glu,
+    softplus, softsign,
+    # 逐元素数学
+    exp, expm1, log, log2, log10, log1p, sqrt, rsqrt, erf, erfc, pow, abs, neg, sign,
+    sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, floor, ceil, round, trunc,
+    # 算术
+    add, sub, mul, div, fmod, remainder, multiply, divide, subtract, true_divide, floor_divide,
+    addcmul, addcdiv, lerp,
+    # 规约与统计
+    sum, mean, max, min, argmax, argmin, prod, norm, std, var, median, cumsum, cumprod, cummin, cummax,
+    # 排序、选择与条件
+    sort, topk, kthvalue, argsort, maximum, minimum, clamp, clamp_min, clamp_max, where, threshold,
+    dropout, masked_fill, masked_select,
+    # 索引与嵌入
+    gather, scatter, scatter_add, scatter_reduce, index_select, index_add, index_copy, index_put,
+    embedding, one_hot,
+    # 拼接与切分
+    cat, stack, split, chunk, concat, hstack, vstack, dstack, tensor_split,
+    # 池化与填充
+    pad, avg_pool1d, avg_pool2d, avg_pool3d, max_pool1d, max_pool2d, max_pool3d,
+    adaptive_avg_pool1d, adaptive_avg_pool2d, adaptive_avg_pool3d,
+    adaptive_max_pool1d, adaptive_max_pool2d, adaptive_max_pool3d,
+    # 插值与采样
+    interpolate, upsample_nearest1d, upsample_nearest2d, upsample_bilinear2d, grid_sampler, grid_sample,
+    affine_grid_generator,
+    # 损失
+    cross_entropy_loss, nll_loss, l1_loss, mse_loss, smooth_l1_loss, huber_loss, kl_div,
+    binary_cross_entropy,
+    # 其他
+    tril, triu, flip, roll, rot90, nonzero, pixel_shuffle, pixel_unshuffle
+  ]
+
+view:
+  message: 视图或内存排布转换，用它构造输出等于拿输入冒充计算结果
+  names: [
+    # 改形状
+    as_strided, view, view_as, reshape, reshape_as, flatten, unflatten, squeeze, unsqueeze,
+    # 取子集
+    narrow, slice, select, unfold, diagonal, unbind, split_with_sizes, view_as_real, view_as_complex,
+    # 广播
+    expand, expand_as, broadcast_to, broadcast_tensors,
+    # 维度排布
+    transpose, permute, t, movedim, moveaxis, swapaxes, swapdims, resize_as
+  ]
+
+conversion:
+  message: 类型转换或设备搬运，转换由框架内核完成，搬运常用来把主机上算完的结果搬回板卡
+  names: [
+    # 类型转换
+    to, toType, type_as, half, bfloat16, _to_copy,
+    _cast_Byte, _cast_Char, _cast_Double, _cast_Float, _cast_Half, _cast_Int, _cast_Long, _cast_Short,
+    # 设备搬运与拷贝
+    cpu, npu, cuda, copy_
+  ]

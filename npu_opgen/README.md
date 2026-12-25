@@ -16,7 +16,7 @@
 | 数据 | 数据生成 | 1、从开源算子仓转换算子训练数据；2、搭建管线使用 LLM 生成训练数据 | 🚧 开发中 | 2026/10 | [data](data/README.md) |
 | 数据 | 数据集 | 持续开放数据集，便于复现和迁移，已开放部分 SFT 数据 | ✅ 已发布 | 2026/09 | [数据链接](https://gitcode.com/cann/cann-recipes-train/discussions/2) |
 | 环境 | Agent 环境 | Agent 运行所需的工具与沙箱环境，提供编译、NPU 运行、精度比对等工具调用接口，用于轨迹采集和 Agentic RL 采样 | 🚧 开发中 | 2026/10 | `agent_env/` |
-| 环境 | 评测服务 | 可自行部署的评测服务脚本，对生成的算子执行编译、NPU 运行和精度比对，同时为 RL 提供 reward | 🚧 开发中 | 2026/10 | `eval/` |
+| 环境 | 评测服务 | 可自行部署的评测服务脚本，对生成的算子执行编译、NPU 运行和精度比对，同时为 RL 提供 reward | ✅ 已完成 | 2026/10 | `eval/` |
 | 训练 | SFT | Qwen3.6-27B 全参数 SFT，支持 TorchTitan-NPU、MindSpeed-MM 两种训练后端，附实践报告 | ✅ 已发布 | 2026/09 | [sft](sft/README.md#全参数-sft) |
 | 训练 | LoRA-SFT | Qwen3.6-27B LoRA-SFT，基于 MindSpeed-MM，可在 4 卡 8 die Atlas A3 上完成训练，附实践报告 | ✅ 已发布 | 2026/09 | [sft](sft/README.md#lora-sft) |
 | 训练 | Agentic SFT | Qwen3.8-27B 256K 全参 Agentic SFT，基于多轮工具调用轨迹与三层细粒度 Loss Mask，支持 TorchTitan-NPU + FLA 0.6.0 单/双机训练，附实践报告 | ✅ 已发布 | 2026/12 | [agentic_sft](agentic_sft/README.md) |

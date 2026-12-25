@@ -35,7 +35,7 @@ class EvaluatorConfig:
     url: str
     poll_interval: float = 5.0
     queue_timeout: float = 1800.0
-    execution_timeout: float = 900.0
+    execution_timeout: float = 4800.0
     request_timeout: float = 30.0
     request_retries: int = 2
     delete_retries: int = 5
@@ -183,10 +183,10 @@ def _normalize_score(raw_score):
             pass
     if score is None:
         return None
-    message = f"score must be null or a finite number in [0,100]: value={raw_score!r}, type={type(raw_score).__name__}"
+    message = f"score must be null or a finite number in [0,120]: value={raw_score!r}, type={type(raw_score).__name__}"
     if isinstance(score, bool) or not isinstance(score, (int, float)):
         raise ProtocolError(message)
-    if not math.isfinite(score) or not 0 <= score <= 100:
+    if not math.isfinite(score) or not 0 <= score <= 120:
         raise ProtocolError(message)
     return score
 

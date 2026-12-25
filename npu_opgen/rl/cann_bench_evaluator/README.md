@@ -20,7 +20,7 @@
 | `verdict` | 评测结论，例如 `passed`、`compile_fail`、`accuracy_fail` |
 | `compiled` | 是否编译成功；`None` 表示没有得到该信息 |
 | `case_pass / case_total` | 精度通过的 case 数与总数 |
-| `score` | 服务原始分数，不等于训练 reward；`None` 表示未获得分数 |
+| `score` | 服务原始分数（0–120），不等于训练 reward；`None` 表示未获得分数 |
 | `speedup`、`case_details` | 汇总加速比及逐 case 结果；缺测不能当作加速比 0 |
 | `infrastructure_failure`、`retryable` | 是否存在基础设施故障或需由调用方处理的重试状态 |
 | `timing` | 排队、执行和查询等阶段的耗时记录 |
@@ -101,7 +101,7 @@
 | --- | --- | --- |
 | `poll_interval` | 5 | 状态轮询间隔 |
 | `queue_timeout` | 1800 | 编译排队及等待设备的预算 |
-| `execution_timeout` | 900 | 编译、运行及终态结果获取的预算 |
+| `execution_timeout` | 4800 | 编译、运行及终态结果获取的预算 |
 | `request_timeout` | 30 | 单次 HTTP 请求超时 |
 | `request_retries` | 2 | 请求失败后的重试次数，最多请求 3 次 |
 | `delete_retries` | 5 | 取消请求的重试次数，最多请求 6 次 |

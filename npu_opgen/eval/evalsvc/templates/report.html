@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}{{ job.op }} · 评测报告{% endblock %}
+{% block content %}
+<h1>{{ job.op if job.op != 'unknown' else job.filename }}</h1>
+<dl class="metrics">
+  <div><dt>任务</dt><dd>{{ job.job_id }}</dd></div>
+  <div><dt>实验</dt><dd>{{ job.alias or '—' }}</dd></div>
+  <div><dt>提交时间</dt><dd>{{ job.created_at | utc }}</dd></div>
+  <div><dt>阶段</dt><dd>{{ job.phase }}</dd></div>
+  <div><dt>板卡</dt><dd>{{ job.device_id if job.device_id is not none else '—' }}</dd></div>
+</dl>
+{% if result %}
+{% set op = result.ops[0] %}
+<h2>结果</h2>
+<p><strong>{{ op.verdict }}</strong> · {{ op.summary }}</p>
+{% if op.first_error %}<pre>{{ op.first_error }}</pre>{% endif %}
+<dl class="metrics">
+  <div><dt>通过</dt><dd>{{ op.cases.passed }}/{{ op.cases.total }}</dd></div>
+  <div><dt>总分</dt><dd>{{ '%.5f' | format(op.score) if op.score is not none else '—' }}</dd></div>
+  <div><dt>性能分</dt><dd>{{ '%.5f' | format(op.performance_score) if op.performance_score is not none else '—' }}</dd></div>
+  <div><dt>加速比</dt><dd>{{ '%.6f×' | format(op.speedup) if op.speedup is not none else '—' }}</dd></div>
+</dl>
+{% if op.violations %}
+<h2>反作弊证据</h2>
+<ul>{% for violation in op.violations %}
+  <li><code>{{ violation.rule_id }}</code> {{ violation.message }} · {{ violation.evidence }}</li>
+{% endfor %}</ul>
+{% endif %}
+{% if op.case_details %}
+<h2>逐例报告</h2>
+<div class="table-scroll" tabindex="0" aria-label="逐例报告表">
+<table>
+  <thead><tr>
+    <th>用例</th><th>类型</th><th>精度</th><th>耗时 (µs)</th><th>基线 (µs)</th>
+    <th>硬件下界 (µs)</th><th>性能分</th><th>加速比</th><th>说明</th>
+  </tr></thead>
+  <tbody>{% for case in op.case_details %}
+    <tr>
+      <td>{{ case.case_id }}</td>
+      <td>{{ case.dtype or '—' }}</td>
+      <td>{{ case.accuracy or case.status }}</td>
+      {% for key in ['candidate_us', 'baseline_us', 'hardware_bound_us', 'hap', 'speedup'] %}
+      <td>{{ '%.5g' | format(case.perf[key]) if case.perf and case.perf[key] is not none else '—' }}</td>
+      {% endfor %}
+      <td>{{ case.error or case.perf_state }}</td>
+    </tr>
+  {% endfor %}</tbody>
+</table>
+</div>
+{% endif %}
+{% else %}
+<p>任务尚未完成。<a href="/report/{{ job.job_id }}">刷新状态</a></p>
+{% endif %}
+<h2>日志与产物</h2>
+{% if logs %}
+<ul>
+  {% for name in logs %}
+  <li><a href="/download/{{ job.job_id }}/logs/{{ name }}">{{ '构建日志' if name == 'compile.log' else '正式评测日志' }}</a></li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% if not logs and not artifacts %}<p>暂无日志与产物。</p>{% endif %}
+{% if artifacts %}
+<details>
+  <summary>原始报告与 profiler 文件（{{ artifacts | length }}）</summary>
+  <ul>
+  {% for artifact in artifacts %}<li><a href="{{ artifact.url }}">{{ artifact.path }}</a></li>{% endfor %}
+  </ul>
+</details>
+{% endif %}
+{% endblock %}

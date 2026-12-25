@@ -1,0 +1,110 @@
+/* Copyright (c) 2026 Huawei Technologies Co., Ltd. Licensed under Apache-2.0. */
+:root {
+  color: #172333;
+  background: #f2f5f7;
+  font: 15px/1.55 system-ui, "Microsoft YaHei", sans-serif;
+  --surface: #fff;
+  --accent: #145187;
+  --border: #d6dee6;
+  --muted: #415269;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+header { background: #182c44; }
+header nav {
+  max-width: 1216px;
+  margin: auto;
+  padding: 15px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 26px;
+}
+header a { color: #f2f7fb; }
+.brand { font-weight: 700; }
+main { max-width: 1216px; margin: auto; padding: 22px 20px 64px; min-width: 0; }
+h1 { margin: 0 0 16px; font-size: 1.75rem; }
+h2 { margin: 28px 0 10px; font-size: 1.15rem; }
+a { color: var(--accent); text-underline-offset: .18em; }
+a:focus-visible, button:focus-visible, input:focus-visible, .table-scroll:focus-visible {
+  outline: 2px solid #1686bc;
+  outline-offset: 3px;
+}
+p, dd, li, td { overflow-wrap: anywhere; }
+.table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+table { border-collapse: collapse; width: 100%; min-width: 560px; }
+th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+th { background: #e9eff4; }
+tbody tr:last-child > * { border-bottom: 0; }
+td a { font-weight: 600; }
+.pagination, .doc-head, form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  align-items: center;
+}
+.pagination { margin-top: 18px; }
+form { margin-bottom: 16px; align-items: end; }
+label, label input { display: block; max-width: 100%; }
+input, button, .button {
+  border: 1px solid #a7bbce;
+  border-radius: 5px;
+  padding: 6px 9px;
+  background: #fff;
+  color: #12263a;
+  font: inherit;
+}
+button { background: #145187; color: #fff; cursor: pointer; }
+.metrics {
+  padding: 14px 16px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+dt { color: var(--muted); }
+dd { margin: 0; font-weight: 600; }
+.doc-head { justify-content: space-between; margin-bottom: 12px; }
+.doc-head h1 { margin: 0; }
+.doc-layout {
+  display: grid;
+  grid-template-columns: 205px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+.doc-toc, .doc-body {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+  min-width: 0;
+}
+.doc-toc { position: sticky; top: 12px; }
+.doc-toc-title { font-weight: 600; }
+.doc-toc ol { list-style: none; margin: 8px 0 0; padding: 0; }
+.doc-toc li + li { margin-top: 6px; }
+.doc-body h2:first-child { margin-top: 0; }
+.doc-body h2 { scroll-margin-top: 16px; }
+.doc-body th, .doc-body td:first-child { white-space: nowrap; }
+.doc-body th { overflow-wrap: normal; }
+code { background: #edf2f7; color: #18334d; padding: 1px 4px; }
+pre {
+  background: #182c44;
+  color: #e8f3fb;
+  padding: 12px;
+  border-radius: 6px;
+  overflow: auto;
+}
+pre code { background: none; color: inherit; padding: 0; }
+@media (max-width: 720px) {
+  .doc-layout { grid-template-columns: minmax(0, 1fr); }
+  .doc-toc { position: static; }
+  main { padding: 16px 12px 40px; }
+}

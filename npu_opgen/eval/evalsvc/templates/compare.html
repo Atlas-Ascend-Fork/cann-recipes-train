@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}实验对比 · AscendC 评测{% endblock %}
+{% block content %}
+<h1>实验对比</h1>
+<form action="/experiments/compare" method="get">
+  <label>实验 A <input type="text" name="left" value="{{ left }}" maxlength="160" required></label>
+  <label>实验 B <input type="text" name="right" value="{{ right }}" maxlength="160" required></label>
+  <button>比较</button>
+</form>
+{% if pairs %}
+<p>按同名算子对齐。每组展示最近一次终结结果。</p>
+<div class="table-scroll" tabindex="0" aria-label="实验对比表">
+<table>
+  <thead>
+    <tr><th rowspan="2">算子</th><th colspan="3">{{ left }}</th><th colspan="3">{{ right }}</th></tr>
+    <tr><th>通过</th><th>总分</th><th>加速比</th><th>通过</th><th>总分</th><th>加速比</th></tr>
+  </thead>
+  <tbody>
+    {% for pair in pairs %}
+    <tr>
+      <th>{{ pair.op }}</th>
+      {% for row in [pair.left, pair.right] %}
+        {% if row %}
+        <td><a href="/report/{{ row.job_id }}">{{ row.passed }}/{{ row.total }} · {{ row.verdict }}</a></td>
+        <td>{{ '%.4f' | format(row.score) if row.score is not none else '—' }}</td>
+        <td>{{ '%.4f×' | format(row.speedup) if row.speedup is not none else '—' }}</td>
+        {% else %}
+        <td colspan="3">没有结果</td>
+        {% endif %}
+      {% endfor %}
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% elif left and right %}
+<p>这两个实验暂无终结结果。</p>
+{% endif %}
+{% endblock %}
