@@ -26,6 +26,7 @@
 
 ## 🚀 最新动态
 
+- [2026/12] 新增 [openPangu-RL-system 多机强化学习样例](llm_rl/openPangu_2/README.md)，涵盖 Atlas A3 上 92B 和 505B 模型的 GSPO 训练
 - [2026/12] 新增 [openPangu-training-system 低精度训练样例](llm_pretrain/openPangu_2.1/README.md), 在Ascend 950 上完成 4K 序列低精度训练复现
 - [2026/12] 新增 [NPU 算子生成 Agent 全流程训练](npu_opgen/README.md)专区，以 Ascend C 算子生成为任务覆盖从数据生成、SFT / Agentic SFT 到 RL / Agentic RL 的完整后训练流程，当前已发布数据生成、Qwen3.6-27B SFT / LoRA-SFT 与 [Qwen3.8-27B Agentic SFT](npu_opgen/agentic_sft/README.md)
 - [2026/10] 新增 [speculators DSpark 草稿模型训练样例](llm_spec/speculators/README.md)，在 Atlas A2 上完成 Qwen3.8-27B（BF16）与 GLM5.2（W4A8C8）DSpark 草稿模型训练，接受长度在同一评测框架下与 DeepSeek 官方模型并列参考
