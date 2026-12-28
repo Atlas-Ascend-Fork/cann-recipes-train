@@ -26,7 +26,7 @@ from pathlib import Path
 
 import math_verify
 
-OFFICIAL_REWARD_SHA256 = "de28300c7a6b99924a2231acac0fbc3c90351f504f2b5435b390211245753cda"
+OFFICIAL_REWARD_SHA256 = "9084a9da9cb80488dca15afd0152014c5910451180af636dee628fc57e81cd18"
 
 
 def _locate_official_reward() -> Path:

@@ -95,8 +95,9 @@ def _calculate_basic_format_score(solution_str: str) -> float:
     format_score = 0.0
 
     think_open_count = solution_str.count("<think>\n")
-    think_close_count = solution_str.count("\n</think>\n")
-    answer_open_count = solution_str.count("\n<answer>\n")
+    # Overlapping matches: adjacent duplicate tags share a newline, so str.count() undercounts them.
+    think_close_count = len(re.findall(r"\n</think>(?=\n)", solution_str))
+    answer_open_count = len(re.findall(r"\n<answer>(?=\n)", solution_str))
     answer_close_count = solution_str.count("\n</answer>")
 
     if think_open_count == 1:
