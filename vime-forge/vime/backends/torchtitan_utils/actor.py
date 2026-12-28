@@ -96,8 +96,8 @@ class TorchTitanTrainRayActor(TrainRayActor):
             self.args = args
             return 0
 
-        super().init(args, role, with_ref, with_opd_teacher)
-
+        is_npu = accelerator.device_type() == "npu"
+        super().init(args, role, with_ref, with_opd_teacher, defer_cpu_affinity=is_npu)
         if accelerator.device_type() == "npu":
             # Disable torch.compile on the TRAIN side only: ppo_utils (compute_policy_loss / entropy /
             # kl) is @torch.compile and miscompiles on torch_npu inductor. Set it here (in the train
@@ -157,6 +157,9 @@ class TorchTitanTrainRayActor(TrainRayActor):
         if role == "critic":
             if args.offload_train:
                 self.sleep()
+            if is_npu:
+                # Include the worker threads created during critic initialization.
+                accelerator.configure_cpu_binding(args.num_gpus_per_node)
             return start_rollout_id
 
         # Weight backuper: one CPU copy of this rank's shards per tag. It works on the tensors
@@ -225,17 +228,10 @@ class TorchTitanTrainRayActor(TrainRayActor):
             self.rollout_data_postprocess = load_function(args.rollout_data_postprocess_path)
 
         self.prof.on_init_end()
-
+        if is_npu:
+            # Include the worker threads created during actor or critic initialization.
+            accelerator.configure_cpu_binding(args.num_gpus_per_node)
         return start_rollout_id
-
-    def _resolve_vocab_size(self):
-        args = self.args
-        if getattr(args, "vocab_size", None) is None:
-            # Prefer HF config vocab_size, which may include model-native padding.
-            hf_vocab = getattr(self.hf_config, "vocab_size", None)
-            args.vocab_size = hf_vocab if hf_vocab is not None else self.tokenizer.vocab_size
-        if args.loss_type == "full_opd_loss":
-            validate_opd_vocab_size(args.opd_log_prob_top_k, args.vocab_size)
 
     @timer
     def sleep(self) -> None:
@@ -845,3 +841,12 @@ class TorchTitanTrainRayActor(TrainRayActor):
 
     def connect_actor_critic(self, critic_group) -> None:
         raise NotImplementedError  # todo: critic not supported
+
+    def _resolve_vocab_size(self):
+        args = self.args
+        if getattr(args, "vocab_size", None) is None:
+            # Prefer HF config vocab_size, which may include model-native padding.
+            hf_vocab = getattr(self.hf_config, "vocab_size", None)
+            args.vocab_size = hf_vocab if hf_vocab is not None else self.tokenizer.vocab_size
+        if args.loss_type == "full_opd_loss":
+            validate_opd_vocab_size(args.opd_log_prob_top_k, args.vocab_size)

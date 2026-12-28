@@ -134,7 +134,7 @@ VLLM_ARGS=(
    --vllm-kv-cache-dtype fp8
    --vllm-attention-config '{"indexer_kv_dtype":"mxfp4"}'
    --vllm-enable-expert-parallel
-   --no-vllm-async-scheduling
+   --vllm-async-scheduling
    --vllm-load-format dummy
 )
 
@@ -204,7 +204,9 @@ RECIPE_ARGS=(
    --extension.quantization.enable-quantized-training
    --extension.quantization.li-quantization mxfp4
 )
-add_when ENABLE_MXFP4 1 RECIPE_ARGS -- --extension.quantization.enable-mxfp4-qat
+add_when ENABLE_MXFP4 1 RECIPE_ARGS -- \
+   --extension.quantization.enable-mxfp4-qat \
+   --extension.quantization.fsdp-prequantize-dtype mxfp4
 
 GRPO_ARGS=(
    --advantage-estimator grpo

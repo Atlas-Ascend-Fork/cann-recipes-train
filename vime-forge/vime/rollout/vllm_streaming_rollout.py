@@ -36,6 +36,7 @@ import logging
 from argparse import Namespace
 from typing import Any
 
+from vime.observability import vllm_metrics
 from vime.observability.trace_utils import build_vllm_meta_trace_attrs, trace_span
 from vime.rollout.vllm_rollout import (
     GenerateState,
@@ -165,7 +166,7 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
             async for raw_line in response.aiter_lines():
                 if not raw_line or not raw_line.startswith("data:"):
                     continue
-                data_str = raw_line[len("data:") :].strip()
+                data_str = raw_line[len("data:"):].strip()
                 if not data_str or data_str == "[DONE]":
                     continue
                 try:
@@ -243,7 +244,9 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
                     break
 
         if finish_reason and last_choice is not None:
-            span.update(build_vllm_meta_trace_attrs({**trace_metadata, "choices": [last_choice], "usage": last_usage}))
+            response = {**trace_metadata, "choices": [last_choice], "usage": last_usage}
+            span.update(build_vllm_meta_trace_attrs(response))
+            sample.vllm_metrics = vllm_metrics.extract(response)
 
     if finish_reason and last_choice is not None:
         meta = _inference_generate_meta_info(

@@ -88,6 +88,7 @@ export HCCL_ASYNC_ERROR_HANDLING="${HCCL_ASYNC_ERROR_HANDLING:-0}"
 # ── Environment handed to ray workers ─────────────────────────────────
 # The launcher appends the computed ones (TENSORBOARD_DIR, PYTHONPATH,
 RT_ENV=(
+   VIME_TRAIN_CPU_BINDING="${VIME_TRAIN_CPU_BINDING:-1}"
    RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1  # ray assigns NPUs per worker itself
    RAY_memory_usage_threshold="${RAY_memory_usage_threshold:-0.95}"
    PYTORCH_NPU_ALLOC_CONF=expandable_segments:True     # ⚠ torchtitan needs it; incompatible

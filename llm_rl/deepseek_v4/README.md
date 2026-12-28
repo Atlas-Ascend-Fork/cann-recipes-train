@@ -249,7 +249,7 @@ python vime-forge/tools/build_math500_eval_data.py \
 
 ### 4.1 选择推理模式
 
-本章示例使用完整 Flash 的 **43 个主干层、256 个路由专家**，默认关闭 MTP，配方为 `vime_dsv4_flash_43layers_256experts`。如需开启 MTP，请按第 4.10 节修改配置。训练和推理节点数量由用户根据资源与吞吐需求自行决定，PD 模式不绑定固定的机器数量。
+本章示例使用完整 Flash 的 **43 个主干层、256 个路由专家**，默认关闭 MTP，配方为 `vime_dsv4_flash_43layers_256experts_fa_mxfp8`。如需开启 MTP，请按第 4.10 节修改配置。训练和推理节点数量由用户根据资源与吞吐需求自行决定，PD 模式不绑定固定的机器数量。
 
 | 模式 | 配置方式 | 行为 |
 |---|---|---|
@@ -304,7 +304,7 @@ export RUN_NAME=dsv4-flash
 export MODE=sync
 export COLOCATE=off
 export SAVE_ON=off
-export DSV4_RECIPE=vime_dsv4_flash_43layers_256experts
+export DSV4_RECIPE=vime_dsv4_flash_43layers_256experts_fa_mxfp8
 export NODE_IP_LIST="10.0.0.1 10.0.0.2 10.0.0.3 10.0.0.4 10.0.0.5"
 export NPUS_PER_NODE=8
 export ROLLOUT_NODE_NUM=1

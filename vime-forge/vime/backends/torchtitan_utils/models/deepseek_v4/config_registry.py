@@ -47,22 +47,32 @@ _VIME_OVERRIDES = [
     "torchtitan_npu.override.common.optimizer.swap_optimizer",
 ]
 
+# Keep the four projections validated by the known 32/64/128-way FSDP layouts.  This is a
+# temporary fixed list because config_registry is evaluated before the runtime
+# world size and effective FSDP shard degree are known.  Remove this workaround
+# once torchtitan-npu selects pre-quantization FQNs from the actual local shape.
+_DSV4_PREQUANTIZE_FQNS = [
+    ".attention.wq_b",
+    ".attention.wo_a",
+    ".attention.indexer.wq_b",
+    ".moe.routed_experts.inner_experts",
+]
 
-def _vime_rl_config(model_spec, *, lr: float = 1e-6, fa_mxfp8: bool = False, **config_kwargs) -> TrainerEx.Config:
-    quantization = QuantizationExtensionConfig()
-    if fa_mxfp8:
-        quantization = QuantizationExtensionConfig(
-            enable_quantized_training=True,
-            recipe="all_block_fp8",
-            # VIME's rollout weight exporter does not support FSDP prequantization.
-            enable_fsdp_prequantize=False,
-            li_quantization="fp8",
-            kv_norm_quantization=KVNormQuantizationConfig(
-                format="mxfp8",
-                block_size=64,
-                fqns=[".attention.kv_norm", ".attention.compressor.norm"],
-            ),
-        )
+
+def _vime_rl_config(model_spec, *, lr: float = 1e-6, **config_kwargs) -> TrainerEx.Config:
+    quantization = QuantizationExtensionConfig(
+        enable_quantized_training=True,
+        recipe="all_block_fp8",
+        enable_fsdp_prequantize=True,
+        fsdp_prequantize_dtype="fp8",
+        fsdp_prequantize_fqns=list(_DSV4_PREQUANTIZE_FQNS),
+        li_quantization="fp8",
+        kv_norm_quantization=KVNormQuantizationConfig(
+            format="mxfp8",
+            block_size=64,
+            fqns=[".attention.kv_norm", ".attention.compressor.norm"],
+        ),
+    )
     return TrainerEx.Config(
         **config_kwargs,
         model_spec=model_spec,
@@ -129,19 +139,17 @@ def _derived_spec(*, n_layers: int, num_experts: int, compress_ratios: tuple[int
     return replace(spec, model=model, flavor=flavor)
 
 
-def vime_dsv4_flash_4layers_256experts() -> TrainerEx.Config:
-    return _vime_rl_config(_derived_spec(n_layers=4, num_experts=256, compress_ratios=(1, 1, 4, 128)))
-
-
-def vime_dsv4_flash_43layers_256experts() -> TrainerEx.Config:
-    return _vime_rl_config(_derived_spec(n_layers=43, num_experts=256, compress_ratios=(1, 1, 4) + 20 * (128, 4)))
+def vime_dsv4_flash_43layers_16experts_fa_mxfp8() -> TrainerEx.Config:
+    """43-layer 16-expert recipe with block-FP8 weights, MXFP8 KV fake quantization and FP8 LI."""
+    return _vime_rl_config(
+        _derived_spec(n_layers=43, num_experts=16, compress_ratios=(1, 1, 4) + 20 * (128, 4)),
+    )
 
 
 def vime_dsv4_flash_4layers_256experts_fa_mxfp8() -> TrainerEx.Config:
     """Four-layer RL recipe with block-FP8 weights, MXFP8 KV fake quantization and FP8 LI."""
     return _vime_rl_config(
         _derived_spec(n_layers=4, num_experts=256, compress_ratios=(1, 1, 4, 128)),
-        fa_mxfp8=True,
     )
 
 
@@ -149,7 +157,6 @@ def vime_dsv4_flash_43layers_256experts_fa_mxfp8() -> TrainerEx.Config:
     """43-layer RL recipe with block-FP8 weights, MXFP8 KV fake quantization and FP8 LI."""
     return _vime_rl_config(
         _derived_spec(n_layers=43, num_experts=256, compress_ratios=(1, 1, 4) + 20 * (128, 4)),
-        fa_mxfp8=True,
     )
 
 
@@ -165,7 +172,6 @@ def vime_dsv4_flash_3layers_256experts_mtp_fa_mxfp8() -> TrainerEx.Config:
             compress_ratios=(1, 1, 4),
             num_mtp_layers=1,
         ),
-        fa_mxfp8=True,
         loss=MTPChunkedLossWrapper.Config(mtp_isolate_gradients=True),
     )
 
@@ -181,6 +187,5 @@ def vime_dsv4_flash_43layers_256experts_mtp_fa_mxfp8() -> TrainerEx.Config:
             compress_ratios=(1, 1, 4) + 20 * (128, 4),
             num_mtp_layers=1,
         ),
-        fa_mxfp8=True,
         loss=MTPChunkedLossWrapper.Config(mtp_isolate_gradients=True),
     )

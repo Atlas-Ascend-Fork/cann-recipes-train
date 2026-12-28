@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from vime.data.tensor import TensorRef
-from vime.observability import logging_utils
+from vime.observability import logging_utils, vllm_metrics
 from vime.observability.metric_utils import (
     compute_pass_rate,
     compute_rollout_step,
@@ -109,8 +109,50 @@ def compute_perf_metrics_from_samples(args, samples, rollout_time):
     token_perf([sample.response_length for sample in samples], non_generation_time, key="")
     token_perf([sample.effective_response_length for sample in samples], non_generation_time, key="effective_")
     log_dict |= _compute_vllm_request_perf_metrics(samples)
+    log_dict |= _compute_vllm_latency_metrics(samples)
 
     return log_dict
+
+
+
+def _compute_vllm_latency_metrics(all_samples: list[Sample]) -> dict[str, float]:
+    """Aggregate server-side vLLM latency metrics captured per sample."""
+    values_by_metric: dict[str, list[float]] = {}
+    for sample in all_samples:
+        # Prefer the response-side metrics, then fill only missing fields from
+        # this same sample's trace. This keeps mixed old/new samples in one RL
+        # step while preventing a trace fallback from double-counting a sample.
+        sample_metrics = _valid_vllm_metrics(getattr(sample, "vllm_metrics", None))
+        trace_metrics = _extract_trace_latency_metrics(sample)
+        for name, value in trace_metrics.items():
+            sample_metrics.setdefault(name, value)
+        vllm_metrics.collect(values_by_metric, sample_metrics)
+    return vllm_metrics.summarize(values_by_metric)
+
+
+def _valid_vllm_metrics(metrics: dict | None) -> dict[str, float]:
+    if not isinstance(metrics, dict):
+        return {}
+    return {
+        name: float(value)
+        for name, value in metrics.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and np.isfinite(value)
+    }
+
+
+def _extract_trace_latency_metrics(sample: Sample) -> dict[str, float]:
+    mapped: dict[str, float] = {}
+    for attrs in _iter_vllm_generate_attrs([sample]):
+        for source, target in (
+            ("e2e_latency", "e2e_s"),
+            ("queue_time", "queue_s"),
+            ("ttft_duration", "ttft_s"),
+            ("decode_throughput", "tokens_s"),
+        ):
+            value = attrs.get(source)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and np.isfinite(value):
+                mapped[target] = float(value)
+    return mapped
 
 
 def _compute_vllm_request_perf_metrics(all_samples: list[Sample]):

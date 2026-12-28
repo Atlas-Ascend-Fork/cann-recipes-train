@@ -50,7 +50,7 @@ class TrainRayActor(RayActor):
         # os.environ["LOCAL_RANK"] = str(ray.get_gpu_ids()[0])
         os.environ["LOCAL_RANK"] = str(get_local_gpu_id())
 
-    def init(self, args, role, with_ref=False, with_opd_teacher=False):
+    def init(self, args, role, with_ref=False, with_opd_teacher=False, *, defer_cpu_affinity=False):
         self.args = args
         self.role = role
         self.with_ref = with_ref
@@ -94,24 +94,8 @@ class TrainRayActor(RayActor):
         args.rank = dist.get_rank()
         args.world_size = dist.get_world_size()
 
-        if accelerator.device_type() == "cuda":
-            try:
-                import pynvml
-
-                pynvml.nvmlInit()
-
-                local_rank = int(os.environ["RANK"]) % args.num_gpus_per_node
-
-                handle = pynvml.nvmlDeviceGetHandleByIndex(local_rank)
-                pynvml.nvmlDeviceSetCpuAffinity(handle)
-
-                logger.info(f"Set NUMA affinity for GPU {local_rank}")
-                pynvml.nvmlShutdown()
-
-            except ImportError:
-                logger.info("Warning: pynvml not available, skipping NUMA affinity setup")
-            except Exception as e:
-                logger.info(f"Warning: Failed to set NUMA affinity: {e}")
+        if not defer_cpu_affinity:
+            accelerator.configure_cpu_binding(args.num_gpus_per_node)
 
     def clear_memory(self):
         if self.args.debug_rollout_only:

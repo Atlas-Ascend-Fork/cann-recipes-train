@@ -840,7 +840,7 @@ class TitanEngine:
                 # This step's global token count; all ranks take part in the all-reduce.
                 # Clamp at the step total only, so zero-mask samples (ghost pads
                 # and remove_sample'd ones) don't inflate the divisor.
-                step_sample_ids = [i for mb in mbi[mb_offset : mb_offset + step_num_mb] for i in mb]
+                step_sample_ids = [i for mb in mbi[mb_offset:mb_offset + step_num_mb] for i in mb]
                 local_tokens = torch.stack(
                     [rd["loss_masks"][i].float().sum() for i in step_sample_ids]
                 ).sum()
@@ -860,7 +860,7 @@ class TitanEngine:
                 # The indexer scores the packed query rows, including each microbatch's own tail.
                 row_alignment = packed_row_alignment(args, self.parallel_dims, self.sequence_padding_multiple)
                 queries = 0
-                for batch in mbi[mb_offset: mb_offset + step_num_mb]:
+                for batch in mbi[mb_offset:mb_offset + step_num_mb]:
                     lengths = [rd["tokens"][i].numel() for i in batch]
                     _, padded_lengths, tail_pad = get_packed_lengths(lengths, args.per_sample_alignment, row_alignment)
                     queries += sum(padded_lengths) + tail_pad

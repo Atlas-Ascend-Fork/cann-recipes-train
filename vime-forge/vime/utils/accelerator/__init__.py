@@ -172,6 +172,10 @@ def ipc_collect() -> None:
     return _backend().ipc_collect()
 
 
+def configure_cpu_binding(num_gpus_per_node: int) -> bool:
+    return _backend().configure_cpu_binding(num_gpus_per_node)
+
+
 def set_allocator_expandable_segments() -> bool:
     return _backend().set_allocator_expandable_segments()
 

@@ -77,6 +77,10 @@ class Accelerator(abc.ABC):
         """Collect inter-process allocator state when supported."""
         return None
 
+    def configure_cpu_binding(self, num_gpus_per_node: int) -> bool:
+        """Apply the training worker's CPU affinity if supported by this backend."""
+        return False
+
     def set_allocator_expandable_segments(self) -> bool:
         """Configure expandable allocator segments when supported."""
         return False

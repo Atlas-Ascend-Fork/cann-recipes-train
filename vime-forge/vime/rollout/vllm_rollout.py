@@ -17,6 +17,7 @@ from tqdm import tqdm
 
 from vime.backends.vllm_utils.server_control import get_live_router_workers, set_servers_paused
 from vime.data.transport import discard_rollout_group, publish_rollout_async
+from vime.observability import vllm_metrics
 from vime.observability.trace_utils import build_vllm_meta_trace_attrs, trace_function, trace_span
 from vime.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, finalize_rollout_groups
 from vime.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter, should_drop_dynamic_filter_output
@@ -285,7 +286,7 @@ def _find_token_subsequence(haystack: list[int], needle: list[int], start: int =
         return max(start, 0)
     end = len(haystack) - len(needle) + 1
     for i in range(max(start, 0), max(end, 0)):
-        if haystack[i : i + len(needle)] == needle:
+        if haystack[i:i + len(needle)] == needle:
             return i
     return -1
 
@@ -323,7 +324,7 @@ def _align_mm_feature_placeholders_to_tokens(generate_body: dict[str, Any], toke
     search_start = 0
     for render_offset, modality, entry in sorted(ordered_entries, key=lambda item: item[0]):
         length = int(entry["length"])
-        placeholder_tokens = render_token_ids[render_offset : render_offset + length]
+        placeholder_tokens = render_token_ids[render_offset:render_offset + length]
         offset = _find_token_subsequence(token_ids, placeholder_tokens, search_start)
         if offset < 0:
             raise ValueError(
@@ -408,6 +409,7 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         gen_url = f"{base}/inference/v1/generate"
         with trace_span(sample, "vllm_mm_generate", attrs={"max_tokens": sampling_params["max_new_tokens"]}):
             output = await post(gen_url, generate_body, headers=headers, score_centering_top_k=score_centering_top_k)
+            sample.vllm_metrics = vllm_metrics.extract(output)
     else:
         url = f"{base}/inference/v1/generate"
         payload = {
@@ -422,6 +424,7 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
             output = await post(url, payload, headers=headers, score_centering_top_k=score_centering_top_k)
             if hasattr(span, "update"):
                 span.update(build_vllm_meta_trace_attrs(output))
+            sample.vllm_metrics = vllm_metrics.extract(output)
 
     choice = output["choices"][0]
 

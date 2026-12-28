@@ -191,6 +191,11 @@ class Sample:
 
     non_generation_time: float = 0.0  # time spent in non-generation steps
 
+    # Server-side vLLM latency metrics for this sample (seconds), filled by the
+    # rollout path right after the generate call. Kept independent of ``trace``
+    # so the numbers survive trace sampling / trace being switched off.
+    vllm_metrics: dict[str, float] | None = None
+
     @dataclass
     class SpecInfo:
         spec_accept_token_num: int = 0
