@@ -28,6 +28,23 @@ def get_local_gpu_id():
     return accelerator.resolve_visible_device_id(ray.get_gpu_ids()[0])
 
 
+def _configure_a5_hf32() -> None:
+    """Set the Ascend 950 precision policy before training starts."""
+    import torch_npu
+
+    if not torch_npu.npu.get_device_name().startswith("Ascend950"):
+        return
+
+    disable = os.getenv("VIME_DISABLE_HF32", "0")
+    if disable not in {"0", "1"}:
+        raise ValueError(f"VIME_DISABLE_HF32 must be 0 or 1, got {disable!r}")
+    enabled = disable == "0"
+    torch_npu.npu.matmul.allow_hf32 = enabled
+    torch_npu.npu.conv.allow_hf32 = enabled
+    torch_npu.npu.aclnn.allow_hf32 = enabled
+    logger.info("Ascend 950 training: matmul, conv and aclnn allow_hf32=%s", enabled)
+
+
 class TrainRayActor(RayActor):
     def __init__(self, world_size, rank, master_addr, master_port):
         configure_logger()
@@ -60,6 +77,9 @@ class TrainRayActor(RayActor):
 
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
         accelerator.set_device(local_rank)
+
+        if accelerator.device_type() == "npu":
+            _configure_a5_hf32()
 
         if accelerator.device_type() == "npu" and getattr(args, "rl_batch_invariant", False):
             import torch_npu

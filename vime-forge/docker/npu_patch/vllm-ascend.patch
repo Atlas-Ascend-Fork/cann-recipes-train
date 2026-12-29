@@ -5169,7 +5169,7 @@ index 27df5b2..068305b 100644
              torch_npu.npu_scatter_nd_update_(flat_cache, indices, updates)
 -            return
 -        if not self.uses_kv_compress_epilog:
-+
++            
 +        elif not self.uses_kv_compress_epilog:
              torch.ops._C_ascend.npu_scatter_nd_update_sk(cache, slot_mapping, x)
 -            return
@@ -9121,6 +9121,20 @@ index 0000000..024945e
 +            ctypes.byref(shared),
 +        )
 +        return VMM_HANDLE_TAG, shared.value, self._size, 0
+diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
+index 53a4c03..770685e 100644
+--- a/vllm_ascend/envs.py
++++ b/vllm_ascend/envs.py
+@@ -112,6 +112,9 @@ env_variables: dict[str, Callable[[], Any]] = {
+     # a single topk + compact-space computation to reduce sampling latency
+     # on large vocabularies (V>=150k). This variable is not sensitive.
+     "VLLM_ASCEND_SAMPLER_FORCE_TOPK": lambda: int(os.getenv("VLLM_ASCEND_SAMPLER_FORCE_TOPK", "0")),
++    # Ascend 950: 1 disables HF32 for matmul, conv and aclnn; 0 (default) enables it.
++    # Valid values: 0, 1. Not sensitive.
++    "VLLM_ASCEND_DISABLE_HF32": lambda: _strict_binary_env("VLLM_ASCEND_DISABLE_HF32"),
+ }
+
+ # end-env-vars-definition
 diff --git a/vllm_ascend/models/deepseek_v4/compressor.py b/vllm_ascend/models/deepseek_v4/compressor.py
 index 0aec2bc..e17d37d 100644
 --- a/vllm_ascend/models/deepseek_v4/compressor.py
@@ -12016,6 +12030,63 @@ index d65187d..017564c 100644
 +
 +        return AscendDeepseekV4MXFP8Config
      raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+diff --git a/vllm_ascend/quantization/custom_ops.py b/vllm_ascend/quantization/custom_ops.py
+new file mode 100644
+index 0000000..5a9637c
+--- /dev/null
++++ b/vllm_ascend/quantization/custom_ops.py
+@@ -0,0 +1,51 @@
++#
++# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
++# This file is a part of the vllm-ascend project.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++
++"""Import hooks for the custom CANN operator packages used by this project.
++
++The custom torch operators are registered as a side effect of importing their
++wheel package, i.e. ``torch.ops.cann_ops_nn.<op>`` only exists after the package
++has been imported once. Each wheel is built for a single operator
++(``--vendor_name=<op>``) so several of them can be installed side by side; adding
++a new operator therefore only needs an entry in ``_OP_PACKAGE_GROUPS`` instead of
++an import in every scheme.
++"""
++
++import importlib
++
++# One entry per custom operator. The first installed package of a group wins,
++# which keeps pre-rename wheels working next to the renamed ones.
++_OP_PACKAGE_GROUPS: tuple[tuple[str, ...], ...] = (
++    # dynamic_mx_quant_group for MXFP4 and MXFP8 MoE.
++    (
++        "cann_ops_nn_mx_quant_group",
++        "cann_ops_nn_custom",
++    ),
++)
++
++
++def _import_custom_op_packages() -> None:
++    for package_group in _OP_PACKAGE_GROUPS:
++        for package_name in package_group:
++            try:
++                importlib.import_module(package_name)
++            except ImportError:
++                continue
++            break
++
++
++_import_custom_op_packages()
 diff --git a/vllm_ascend/quantization/dsv4_mxfp4_config.py b/vllm_ascend/quantization/dsv4_mxfp4_config.py
 new file mode 100644
 index 0000000..7fe5c85
@@ -12052,7 +12123,7 @@ index 0000000..7fe5c85
 +    """Use MXFP8 for ordinary Linear layers and MXFP4 for routed MoE."""
 +
 +    def _validate_config(self) -> None:
-+        return
++        return 
 +
 +    def __repr__(self) -> str:
 +        return "AscendDeepseekV4MXFP4Config:\n" + object.__repr__(self)
@@ -12215,15 +12286,33 @@ index 0000000..354edfe
 +            scheme = AscendDSW8A8MXFP8DynamicFusedMoEMethod()
 +            return AscendFusedMoEMethod(scheme, layer.moe_config, tid2eid=tid2eid)
 +        return None
+diff --git a/vllm_ascend/quantization/methods/base.py b/vllm_ascend/quantization/methods/base.py
+index 18cee5f..884827d 100644
+--- a/vllm_ascend/quantization/methods/base.py
++++ b/vllm_ascend/quantization/methods/base.py
+@@ -323,7 +323,11 @@ class AscendMoEScheme(ABC):
+         self,
+         hidden_states: torch.Tensor,
+         dynamic_scale: torch.Tensor = None,
++        group_list: torch.Tensor = None,
++        group_list_type: int = None,
+     ) -> torch.Tensor:
++        # ``group_list``/``group_list_type`` are only consumed by schemes that
++        # quantize the valid token prefix; other schemes quantize every row.
+         if self.quant_type in [QuantType.W4A16, QuantType.W4A16MXFP]:
+             # A16 quantization doesn't need to quant hidden_states
+             return hidden_states, None
 diff --git a/vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py b/vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py
-index d5edef1..53ab546 100644
+index d5edef1..d553fd4 100644
 --- a/vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py
 +++ b/vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py
-@@ -20,10 +20,11 @@ from typing import Any
+@@ -18,18 +18,20 @@
 
+ from typing import Any
+
++import cann_ops_nn  # noqa: F401
  import torch
  import torch_npu
-+import cann_ops_nn  # noqa: F401
  from vllm.config import get_current_vllm_config
  from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 -
@@ -12232,7 +12321,35 @@ index d5edef1..53ab546 100644
  from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
  from vllm_ascend.device.device_op import DeviceOperator
  from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
-@@ -478,16 +479,18 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
+ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+ from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
+ from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
++from vllm_ascend.quantization import custom_ops  # noqa: F401
+ from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, FP8_METHOD, dispose_tensor
+
+ from ..base import (
+@@ -43,6 +45,8 @@ from ..registry import register_scheme
+
+ # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
+ SITU_MX_DST_TYPE_E4M3FN = 36
++# dst_type selector of the CANN group-wise MX quant op for FP8 E4M3FN activations.
++MX_QUANT_GROUP_DST_TYPE_E4M3FN = 292
+
+
+ @register_scheme("W4A8_MXFP", "linear")
+@@ -472,22 +476,29 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
+
+     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
+         hidden_states = mlp_compute_input.hidden_states
+-        hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
++        hidden_states, pertoken_scale = self._quant_hidden_states(
++            hidden_states,
++            mlp_compute_input.dynamic_scale,
++            group_list=mlp_compute_input.group_list,
++            group_list_type=mlp_compute_input.group_list_type,
++        )
+         layer = mlp_compute_input.layer
+         assert layer is not None
          hidden_states = torch_npu.npu_grouped_matmul(
              x=[hidden_states],
              weight=self._resolve_gmm_weights(layer, "w13_weight", "w13_weight_list"),
@@ -12255,18 +12372,36 @@ index d5edef1..53ab546 100644
          )[0]
          dispose_tensor(mlp_compute_input.hidden_states)
          return hidden_states
-@@ -607,3 +610,48 @@ class AscendW4A8MXFPDSDynamicFusedMoEMethod(AscendW4A8MXFPDynamicFusedMoEMethod)
+@@ -607,3 +618,78 @@ class AscendW4A8MXFPDSDynamicFusedMoEMethod(AscendW4A8MXFPDynamicFusedMoEMethod)
          layer.w2_weight_scale.data = (
              layer.w2_weight_scale.data.reshape(g, n, k // 2, 2).view(torch.uint8).transpose(-3, -2)
          )
 +
 +
 +class AscendDSW4A8MXFPDynamicFusedMoEMethod(AscendW4A8MXFPDynamicFusedMoEMethod):
-+    def _quant_hidden_states(self, hidden_states: torch.Tensor, dynamic_scale: torch.Tensor | None = None):
++    def _quant_hidden_states(
++        self,
++        hidden_states: torch.Tensor,
++        dynamic_scale: torch.Tensor | None = None,
++        group_list: torch.Tensor | None = None,
++        group_list_type: int | None = None,
++    ):
 +        if dynamic_scale is None:
-+            hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
-+                hidden_states, dst_type=self.act_quant_type, scale_alg=1
-+            )
++            if group_list is None:
++                hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
++                    hidden_states, dst_type=self.act_quant_type, scale_alg=1
++                )
++            else:
++                if group_list_type == 0:
++                    group_list = cumsum_group_list(group_list, 0, 1)
++                    group_list_type = 1
++                hidden_states, dynamic_scale = torch.ops.cann_ops_nn.dynamic_mx_quant_group(
++                    hidden_states,
++                    group_list,
++                    group_list_type=1 if group_list_type is None else group_list_type,
++                    dst_type=MX_QUANT_GROUP_DST_TYPE_E4M3FN,
++                    scale_alg=1,
++                )
 +        return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
 +
 +    def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
@@ -12274,16 +12409,28 @@ index d5edef1..53ab546 100644
 +            return super().apply_gmm1_act_quant(mlp_compute_input)
 +        # Preserve DSV4's BF16 activation boundary and apply ElasticBuffer's
 +        # per-row router weights before MX quantization and the down projection.
++        # SwiGLU and MX quantization are group-wise: the per-expert token counts
++        # cover only the rows that hold dispatched tokens, so the tail rows are
++        # skipped. The custom quant op only accepts prefix counts.
 +        hidden_states = self.apply_gmm1(mlp_compute_input)
 +        topk_scales = mlp_compute_input.topk_scales
++        group_list = mlp_compute_input.group_list
++        group_list_type = mlp_compute_input.group_list_type
++        if group_list_type == 0:
++            group_list = cumsum_group_list(group_list, 0, 1)
++            group_list_type = 1
 +        hidden_states = torch.ops.cann_ops_nn.swiglu_group.default(
 +            hidden_states.contiguous(),
 +            weight=None if topk_scales is None else topk_scales.to(torch.float32).contiguous(),
-+            group_index=None,
++            group_index=group_list,
 +            clamp_limit=-1.0 if mlp_compute_input.swiglu_limit == 0.0 else mlp_compute_input.swiglu_limit,
 +        )
-+        hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
-+            hidden_states, dst_type=self.act_quant_type, scale_alg=1
++        hidden_states, dynamic_scale = torch.ops.cann_ops_nn.dynamic_mx_quant_group(
++            hidden_states,
++            group_list,
++            group_list_type=1 if group_list_type is None else group_list_type,
++            dst_type=MX_QUANT_GROUP_DST_TYPE_E4M3FN,
++            scale_alg=1,
 +        )
 +        return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
 +
@@ -12305,10 +12452,18 @@ index d5edef1..53ab546 100644
 +            return super().apply_gmm1_act_quant(mlp_compute_input)
 +        return AscendDSW4A8MXFPDynamicFusedMoEMethod.apply_gmm1_act_quant(self, mlp_compute_input)
 diff --git a/vllm_ascend/quantization/methods/w8a8/w8a8_mxfp8.py b/vllm_ascend/quantization/methods/w8a8/w8a8_mxfp8.py
-index 06c1c76..7855d40 100644
+index 06c1c76..2f66db3 100644
 --- a/vllm_ascend/quantization/methods/w8a8/w8a8_mxfp8.py
 +++ b/vllm_ascend/quantization/methods/w8a8/w8a8_mxfp8.py
-@@ -26,6 +26,7 @@ from vllm.model_executor.layers.linear import RowParallelLinear
+@@ -17,6 +17,7 @@
+
+ from typing import Any
+
++import cann_ops_nn  # noqa: F401
+ import torch
+ import torch.nn.functional as F
+ import torch_npu
+@@ -26,11 +27,13 @@ from vllm.model_executor.layers.linear import RowParallelLinear
  from vllm.utils.math_utils import cdiv
 
  from vllm_ascend.ascend_config import get_ascend_config
@@ -12316,7 +12471,37 @@ index 06c1c76..7855d40 100644
  from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
  from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
  from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-@@ -680,3 +681,73 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
+ from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
+ from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
++from vllm_ascend.quantization import custom_ops  # noqa: F401
+ from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
+ from vllm_ascend.utils import FP8_METHOD, dispose_tensor, maybe_trans_nz, maybe_trans_nz_with_scale
+
+@@ -43,6 +46,9 @@ from ..base import (
+ )
+ from ..registry import register_scheme
+
++# dst_type selector of the CANN group-wise MX quant op for FP8 E4M3FN activations.
++MX_QUANT_GROUP_DST_TYPE_E4M3FN = 292
++
+
+ @register_scheme("W8A8_MXFP8", "linear")
+ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
+@@ -551,7 +557,12 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
+
+     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
+         hidden_states = mlp_compute_input.hidden_states
+-        hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
++        hidden_states, pertoken_scale = self._quant_hidden_states(
++            hidden_states,
++            mlp_compute_input.dynamic_scale,
++            group_list=mlp_compute_input.group_list,
++            group_list_type=mlp_compute_input.group_list_type,
++        )
+         layer = mlp_compute_input.layer
+         assert layer is not None
+         hidden_states = torch_npu.npu_grouped_matmul(
+@@ -680,3 +691,103 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
              # dimension, which requires contiguous HCCL inputs.
              layer.weight.data = layer.weight.data.contiguous()
              layer.weight_scale.data = layer.weight_scale.data.contiguous()
@@ -12362,11 +12547,29 @@ index 06c1c76..7855d40 100644
 +
 +
 +class AscendDSW8A8MXFP8DynamicFusedMoEMethod(AscendW8A8MXFP8DynamicFusedMoEMethod):
-+    def _quant_hidden_states(self, hidden_states: torch.Tensor, dynamic_scale: torch.Tensor | None = None):
++    def _quant_hidden_states(
++        self,
++        hidden_states: torch.Tensor,
++        dynamic_scale: torch.Tensor | None = None,
++        group_list: torch.Tensor | None = None,
++        group_list_type: int | None = None,
++    ):
 +        if dynamic_scale is None:
-+            hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
-+                hidden_states, dst_type=self.act_quant_type, scale_alg=1
-+            )
++            if group_list is None:
++                hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
++                    hidden_states, dst_type=self.act_quant_type, scale_alg=1
++                )
++            else:
++                if group_list_type == 0:
++                    group_list = cumsum_group_list(group_list, 0, 1)
++                    group_list_type = 1
++                hidden_states, dynamic_scale = torch.ops.cann_ops_nn.dynamic_mx_quant_group(
++                    hidden_states,
++                    group_list,
++                    group_list_type=1 if group_list_type is None else group_list_type,
++                    dst_type=MX_QUANT_GROUP_DST_TYPE_E4M3FN,
++                    scale_alg=1,
++                )
 +        return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
 +
 +    def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
@@ -12374,16 +12577,28 @@ index 06c1c76..7855d40 100644
 +            return super().apply_gmm1_act_quant(mlp_compute_input)
 +        # Preserve DSV4's BF16 activation boundary and apply ElasticBuffer's
 +        # per-row router weights before MX quantization and the down projection.
++        # SwiGLU and MX quantization are group-wise: the per-expert token counts
++        # cover only the rows that hold dispatched tokens, so the tail rows are
++        # skipped. The custom quant op only accepts prefix counts.
 +        hidden_states = self.apply_gmm1(mlp_compute_input)
 +        topk_scales = mlp_compute_input.topk_scales
++        group_list = mlp_compute_input.group_list
++        group_list_type = mlp_compute_input.group_list_type
++        if group_list_type == 0:
++            group_list = cumsum_group_list(group_list, 0, 1)
++            group_list_type = 1
 +        hidden_states = torch.ops.cann_ops_nn.swiglu_group.default(
 +            hidden_states.contiguous(),
 +            weight=None if topk_scales is None else topk_scales.to(torch.float32).contiguous(),
-+            group_index=None,
++            group_index=group_list,
 +            clamp_limit=-1.0 if mlp_compute_input.swiglu_limit == 0.0 else mlp_compute_input.swiglu_limit,
 +        )
-+        hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
-+            hidden_states, dst_type=self.act_quant_type, scale_alg=1
++        hidden_states, dynamic_scale = torch.ops.cann_ops_nn.dynamic_mx_quant_group(
++            hidden_states,
++            group_list,
++            group_list_type=1 if group_list_type is None else group_list_type,
++            dst_type=MX_QUANT_GROUP_DST_TYPE_E4M3FN,
++            scale_alg=1,
 +        )
 +        return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
 +
@@ -12835,10 +13050,18 @@ index b470a79..f04b216 100644
 
  @triton.jit(do_not_specialize=["batch_size", "rows_per_core"])
 diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
-index f78bea9..7b2425b 100644
+index f78bea9..eba81cb 100644
 --- a/vllm_ascend/worker/worker.py
 +++ b/vllm_ascend/worker/worker.py
-@@ -182,6 +182,8 @@ class NPUWorker(WorkerBase):
+@@ -101,6 +101,7 @@ from vllm_ascend.utils import (
+     check_ascend_device_type,
+     enable_custom_op,
+     enable_sp,
++    is_950,
+     register_ascend_customop,
+     register_device_print,
+     setup_ascend_local_comm_res,
+@@ -182,6 +183,8 @@ class NPUWorker(WorkerBase):
          # is available, since the engine needs a reference to the model.
          self.weight_transfer_engine = None
          self._weight_update_active = False
@@ -12847,7 +13070,7 @@ index f78bea9..7b2425b 100644
 
          # FixMe: this is a patch to fix the issue cause by https://github.com/vllm-project/vllm/commit/de94289a98d7ec52a5ef02719e01a1db8b505170
          from vllm.model_executor.layers.linear import WEIGHT_LOADER_V2_SUPPORTED
-@@ -243,6 +245,30 @@ class NPUWorker(WorkerBase):
+@@ -243,6 +246,30 @@ class NPUWorker(WorkerBase):
                  except Exception:
                      return
 
@@ -12878,7 +13101,7 @@ index f78bea9..7b2425b 100644
      def sleep(self, level: int = 1) -> None:
          free_bytes_before_sleep = torch.npu.mem_get_info()[0]
          # Level-1 only offloads the weights pool. Persistent metadata such as
-@@ -260,7 +286,8 @@ class NPUWorker(WorkerBase):
+@@ -260,7 +287,8 @@ class NPUWorker(WorkerBase):
              self.sleep_wakeup_manager.sleep()
 
          allocator = CaMemAllocator.get_instance()
@@ -12888,7 +13111,7 @@ index f78bea9..7b2425b 100644
          free_bytes_after_sleep, total = torch.npu.mem_get_info()
          freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
          used_bytes = total - free_bytes_after_sleep
-@@ -298,7 +325,12 @@ class NPUWorker(WorkerBase):
+@@ -298,7 +326,12 @@ class NPUWorker(WorkerBase):
          if cleanup_enabled:
              self.sleep_wakeup_manager.wakeup(tags)
 
@@ -12901,7 +13124,7 @@ index f78bea9..7b2425b 100644
          if self.weight_transfer_engine is None:
              raise RuntimeError(
                  "Weight transfer not configured. Please set weight_transfer_config to enable weight transfer."
-@@ -311,6 +343,15 @@ class NPUWorker(WorkerBase):
+@@ -311,6 +344,15 @@ class NPUWorker(WorkerBase):
          typed_init_info = self.weight_transfer_engine.parse_init_info(init_info)
          self.weight_transfer_engine.init_transfer_engine(typed_init_info)
 
@@ -12917,7 +13140,7 @@ index f78bea9..7b2425b 100644
      def _check_nz_disabled(self) -> None:
          if get_ascend_config().weight_nz_mode:
              raise ValueError(
-@@ -321,9 +362,45 @@ class NPUWorker(WorkerBase):
+@@ -321,9 +363,45 @@ class NPUWorker(WorkerBase):
              )
 
      def start_weight_update(self) -> None:
@@ -12964,7 +13187,7 @@ index f78bea9..7b2425b 100644
          if self._weight_update_active:
              raise RuntimeError(
                  "start_weight_update called while a weight update is already active. Call finish_weight_update first."
-@@ -331,9 +408,17 @@ class NPUWorker(WorkerBase):
+@@ -331,9 +409,17 @@ class NPUWorker(WorkerBase):
 
          self._check_nz_disabled()
 
@@ -12984,7 +13207,7 @@ index f78bea9..7b2425b 100644
 
      def update_weights(self, update_info: dict) -> None:
          """Receive a chunk of weights from the trainer and load them in place."""
-@@ -345,22 +430,34 @@ class NPUWorker(WorkerBase):
+@@ -345,22 +431,34 @@ class NPUWorker(WorkerBase):
              raise RuntimeError("start_weight_update must be called before update_weights.")
 
          try:
@@ -13026,7 +13249,30 @@ index f78bea9..7b2425b 100644
 
      def shutdown(self) -> None:
          if ensure_kv_transfer_shutdown is not None:
-@@ -758,6 +855,7 @@ class NPUWorker(WorkerBase):
+@@ -432,6 +530,13 @@ class NPUWorker(WorkerBase):
+
+         torch.npu.set_device(device)
+
++        if is_950():
++            enabled = not envs_ascend.VLLM_ASCEND_DISABLE_HF32
++            torch_npu.npu.matmul.allow_hf32 = enabled
++            torch_npu.npu.conv.allow_hf32 = enabled
++            torch_npu.npu.aclnn.allow_hf32 = enabled
++            logger.info_once("Ascend 950 inference: matmul, conv and aclnn allow_hf32=%s", enabled)
++
+         if enable_custom_op():
+             register_device_print()
+
+@@ -442,7 +547,7 @@ class NPUWorker(WorkerBase):
+         from vllm.triton_utils import HAS_TRITON
+
+         if HAS_TRITON:
+-            import torch_npu._inductor  # noqa: F401
++            import torch_npu._inductor as _inductor  # noqa: F401
+
+         gc.collect()
+         torch.npu.empty_cache()
+@@ -758,6 +863,7 @@ class NPUWorker(WorkerBase):
          self,
          scheduler_output: "SchedulerOutput",
      ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
@@ -13034,7 +13280,7 @@ index f78bea9..7b2425b 100644
          self.log_memory_stats()
          # enable msMonitor to monitor the performance of vllm-ascend
          if get_ascend_config().msmonitor_use_daemon:
-@@ -1311,6 +1409,7 @@ class NPUWorker(WorkerBase):
+@@ -1311,6 +1417,7 @@ class NPUWorker(WorkerBase):
      def check_health(self) -> None:
          import subprocess
 

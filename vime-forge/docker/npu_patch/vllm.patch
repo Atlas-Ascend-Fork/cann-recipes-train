@@ -1549,10 +1549,10 @@ index be8130e..9063967 100644
      prompt_token_ids: list[int] | None = None
      mm_placeholders: dict[str, list[PlaceholderRangeInfo]] | None = None
 diff --git a/vllm/entrypoints/scale_out/token_in_token_out/serving.py b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
-index a8a2804..2ff75af 100644
+index a8a2804..6b231e8 100644
 --- a/vllm/entrypoints/scale_out/token_in_token_out/serving.py
 +++ b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
-@@ -12,9 +12,13 @@ from fastapi import Request
+@@ -12,9 +12,14 @@ from fastapi import Request
 
  from vllm.engine.protocol import EngineClient
  from vllm.entrypoints.chat_utils import AsyncMultiModalItemTracker
@@ -1563,11 +1563,12 @@ index a8a2804..2ff75af 100644
 +)
  from vllm.entrypoints.generate.base.serving import (
      GenerateBaseServing,
++    build_per_request_timing_metrics,
 +    build_spec_decoding_metrics,
      clamp_prompt_logprobs,
  )
  from vllm.entrypoints.openai.chat_completion.protocol import (
-@@ -128,6 +132,10 @@ class ServingTokens(GenerateBaseServing):
+@@ -128,6 +133,10 @@ class ServingTokens(GenerateBaseServing):
              raw_request.state.request_metadata = request_metadata
 
          sampling_params = request.sampling_params
@@ -1578,7 +1579,7 @@ index a8a2804..2ff75af 100644
          max_num_seqs = self.engine_client.vllm_config.scheduler_config.max_num_seqs
          if sampling_params.n > max_num_seqs:
              return self.create_error_response(
-@@ -336,6 +344,8 @@ class ServingTokens(GenerateBaseServing):
+@@ -336,6 +345,8 @@ class ServingTokens(GenerateBaseServing):
                  finish_reason=output.finish_reason if output.finish_reason else "stop",
                  token_ids=as_list(output.token_ids),
                  routed_experts=routed_experts_b64,
@@ -1587,50 +1588,55 @@ index a8a2804..2ff75af 100644
                  sampling_mask=sampling_mask,
              )
 
-@@ -362,6 +372,9 @@ class ServingTokens(GenerateBaseServing):
+@@ -362,6 +373,21 @@ class ServingTokens(GenerateBaseServing):
              )
 
          request_metadata.final_usage_info = usage
 +        spec_stats = (
 +            build_spec_decoding_metrics(final_res) if sampling_params.n == 1 else None
 +        )
++        timing_metrics = None
++        if getattr(final_res, "metrics", None) is not None:
++            timing_metrics = build_per_request_timing_metrics(
++                final_res.metrics, num_generated_tokens
++            )
++        per_request_metrics = timing_metrics
++        if spec_stats is not None:
++            if per_request_metrics is None:
++                per_request_metrics = PerRequestMetrics()
++            per_request_metrics = per_request_metrics.model_copy(
++                update={"speculative_decoding": spec_stats}
++            )
 
          response = GenerateResponse(
              request_id=request_id,
-@@ -369,6 +382,11 @@ class ServingTokens(GenerateBaseServing):
+@@ -369,6 +395,7 @@ class ServingTokens(GenerateBaseServing):
              model=model_name,
              choices=choices,
              usage=usage,
-+            metrics=(
-+                PerRequestMetrics(speculative_decoding=spec_stats)
-+                if spec_stats is not None
-+                else None
-+            ),
++            metrics=per_request_metrics,
              prompt_logprobs=clamp_prompt_logprobs(final_res.prompt_logprobs),
              prompt_token_ids=(
                  final_res.prompt_token_ids if request.return_token_ids else None
-@@ -412,6 +430,7 @@ class ServingTokens(GenerateBaseServing):
+@@ -412,6 +439,8 @@ class ServingTokens(GenerateBaseServing):
          first_iteration = True
          prompt_token_ids: list[int] | None = None
          num_cached_tokens = None
 +        per_request_metrics: PerRequestMetrics | None = None
++        final_res: RequestOutput | None = None
          sampling_params: SamplingParams = request.sampling_params
 
          include_usage, include_continuous_usage = should_include_usage(
-@@ -420,6 +439,12 @@ class ServingTokens(GenerateBaseServing):
+@@ -420,6 +449,8 @@ class ServingTokens(GenerateBaseServing):
 
          try:
              async for res in result_generator:
-+                if res.finished and sampling_params.n == 1:
-+                    spec_stats = build_spec_decoding_metrics(res)
-+                    if spec_stats is not None:
-+                        per_request_metrics = PerRequestMetrics(
-+                            speculative_decoding=spec_stats
-+                        )
++                if res.finished:
++                    final_res = res
                  if first_iteration:
                      if res.prompt_token_ids is not None:
                          num_prompt_tokens = len(res.prompt_token_ids)
-@@ -439,10 +464,13 @@ class ServingTokens(GenerateBaseServing):
+@@ -439,10 +470,13 @@ class ServingTokens(GenerateBaseServing):
                      finish_reason = output.finish_reason
                      self._raise_if_error(finish_reason, request_id)
 
@@ -1647,7 +1653,7 @@ index a8a2804..2ff75af 100644
                      ):
                          continue
 
-@@ -472,6 +500,8 @@ class ServingTokens(GenerateBaseServing):
+@@ -472,6 +506,8 @@ class ServingTokens(GenerateBaseServing):
                                  finish_reason=finish_reason,
                                  token_ids=as_list(delta_token_ids),
                                  routed_experts=routed_experts_b64,
@@ -1656,7 +1662,7 @@ index a8a2804..2ff75af 100644
                              )
                          ],
                      )
-@@ -486,10 +516,10 @@ class ServingTokens(GenerateBaseServing):
+@@ -486,10 +522,10 @@ class ServingTokens(GenerateBaseServing):
                              total_tokens=(num_prompt_tokens + num_generated_tokens[i]),
                          )
 
@@ -1669,11 +1675,26 @@ index a8a2804..2ff75af 100644
                          if getattr(chunk, name) is None
                      }
                      yield f"data: {chunk.model_dump_json(exclude=exclude)}\n\n"
-@@ -506,11 +536,12 @@ class ServingTokens(GenerateBaseServing):
+@@ -506,11 +542,27 @@ class ServingTokens(GenerateBaseServing):
                      cached_tokens=num_cached_tokens
                  )
 
 -            if include_usage:
++            if final_res is not None and sampling_params.n == 1:
++                timing_metrics = None
++                if getattr(final_res, "metrics", None) is not None:
++                    timing_metrics = build_per_request_timing_metrics(
++                        final_res.metrics, total_completion_tokens
++                    )
++                spec_stats = build_spec_decoding_metrics(final_res)
++                per_request_metrics = timing_metrics
++                if spec_stats is not None:
++                    if per_request_metrics is None:
++                        per_request_metrics = PerRequestMetrics()
++                    per_request_metrics = per_request_metrics.model_copy(
++                        update={"speculative_decoding": spec_stats}
++                    )
++
 +            if include_usage or per_request_metrics is not None:
                  final_chunk = GenerateStreamResponse(
                      request_id=request_id,

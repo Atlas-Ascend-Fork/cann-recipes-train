@@ -35,7 +35,7 @@ ARG VLLM_TARGET_DEVICE=empty
 ARG VLLM_VERSION_OVERRIDE=0.30.0
 ARG COMPILE_CUSTOM_KERNELS=1
 ARG CMAKE_BUILD_TYPE=Release
-ARG FLA_NPU_RELEASE_BASE=https://github.com/flashserve/flash-linear-attention-npu/releases/download/v26.10.0-feature
+ARG FLA_NPU_RELEASE_BASE=https://mirrors.huaweicloud.com/ascend/repos/pypi/flash-linear-attention-npu-a5
 
 ENV RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
 ENV DEBIAN_FRONTEND=noninteractive SOC_VERSION=ascend950dt_9582 PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1 VIME_VENV=/app/uv-train VIME_ROLLOUT_VENV=/app/uv-vllm
@@ -64,24 +64,17 @@ RUN set -eux; \
     git config --global http.sslVerify false; \
     git config --global https.sslVerify false
 
-# Only wheel cache contents affect this COPY; .gitkeep keeps the source directory present.
-COPY vime-forge/docker/fla-wheels/ /opt/wheels/fla-npu/
+# Cache the architecture-specific FLA-NPU wheel independently of source changes.
 RUN set -eux; \
     ARCH=$(cat /etc/vime_target_arch); \
     FLA_NPU="${FLA_NPU_WHEEL_PREFIX}${ARCH}.whl"; \
     WHEEL_PATH="/opt/wheels/fla-npu/${FLA_NPU}"; \
-    if [ -s "${WHEEL_PATH}" ]; then \
-      echo "Using local FLA-NPU wheel: ${FLA_NPU}"; \
-    else \
-      curl -fL -C - --connect-timeout 30 --retry 5 \
-        "${FLA_NPU_RELEASE_BASE%/}/${FLA_NPU}" -o "${WHEEL_PATH}.part"; \
-      mv "${WHEEL_PATH}.part" "${WHEEL_PATH}"; \
-    fi; \
+    mkdir -p /opt/wheels/fla-npu; \
+    curl -fL --connect-timeout 30 --retry 5 \
+      "${FLA_NPU_RELEASE_BASE%/}/${FLA_NPU}" -o "${WHEEL_PATH}"; \
     python3 -m zipfile -t "${WHEEL_PATH}"
 
-# Keep this preparation layer dependent only on lockfiles, patch files, and
-# requirements. Changes to application sources do not invalidate the
-# source download and package-download layers.
+# Keep source downloads independent of application code and Python requirements.
 COPY vime-forge/docker/release-lock.yaml /app/vime-forge/docker/release-lock.yaml
 COPY vime-forge/docker/validate_release_lock.py /app/vime-forge/docker/validate_release_lock.py
 COPY vime-forge/docker/npu_patch/ /app/npu_patch/
@@ -119,6 +112,7 @@ RUN set -eux; \
     fetch_source /app/torchtitan-npu "${TORCHTITAN_NPU_REPO}" "${TORCHTITAN_NPU_REF}" "${TORCHTITAN_NPU_COMMIT}"; \
     fetch_source /tmp/sgl-kernel-npu "${SGL_KERNEL_NPU_REPO}" "${SGL_KERNEL_NPU_REF}" "${SGL_KERNEL_NPU_COMMIT}"; \
     fetch_source /tmp/ops-transformer-pr15719 "${OPS_TRANSFORMER_REPO}" "${OPS_TRANSFORMER_REF}" "${OPS_TRANSFORMER_COMMIT}"; \
+    fetch_source /tmp/ops-nn-pr21182 "${OPS_NN_REPO}" "${OPS_NN_REF}" "${OPS_NN_COMMIT}"; \
     for repo in vllm vllm-ascend vllm-router torchtitan torchtitan-npu; do \
       git -C /app/${repo} submodule update --init --recursive; \
     done
@@ -186,7 +180,8 @@ RUN set -eux; \
     mkdir -p /opt/ascend-custom-ops; \
     source /usr/local/Ascend/cann/set_env.sh; \
     ARCH=$(cat /etc/vime_target_arch); \
-    bash /tmp/ops-transformer-pr15719/build_out/cann-ops-transformer-indexer_scale_alg_linux-"${ARCH}".run --install-path=/opt/ascend-custom-ops
+    bash /tmp/ops-transformer-pr15719/build_out/cann-ops-transformer-indexer_scale_alg_linux-"${ARCH}".run --install-path=/opt/ascend-custom-ops; \
+    test -d /opt/ascend-custom-ops/vendors/indexer_scale_alg_transformer/op_api/lib
 
 RUN set -eux; \
     source /usr/local/Ascend/cann/set_env.sh; \
@@ -195,17 +190,36 @@ RUN set -eux; \
 
 RUN set -eux; \
     python3 -m pip install --force-reinstall --no-deps /tmp/ops-transformer-pr15719/build_out/cann_ops_transformer_indexer_scale_alg-*.whl; \
-    rm -rf /tmp/ops-transformer-pr15719; \
-    printf '%s\n' \
-      'export ASCEND_CUSTOM_OPP_PATH="${ASCEND_CUSTOM_OPP_PATH:-}"' \
-      'source /opt/ascend-custom-ops/vendors/indexer_scale_alg_transformer/bin/set_env.bash' \
-      > /etc/profile.d/indexer_scale_alg.sh; \
-    chmod 0644 /etc/profile.d/indexer_scale_alg.sh; \
-    for rc in /etc/bashrc /etc/bash.bashrc /root/.bashrc; do \
-      touch "${rc}"; \
-      grep -qxF 'source /etc/profile.d/indexer_scale_alg.sh' "${rc}" || \
-        printf '%s\n' 'source /etc/profile.d/indexer_scale_alg.sh' >> "${rc}"; \
-    done
+    rm -rf /tmp/ops-transformer-pr15719
+
+ENV ASCEND_CUSTOM_OPP_PATH=/opt/ascend-custom-ops/vendors/indexer_scale_alg_transformer${ASCEND_CUSTOM_OPP_PATH:+:${ASCEND_CUSTOM_OPP_PATH}} \
+    LD_LIBRARY_PATH=/opt/ascend-custom-ops/vendors/indexer_scale_alg_transformer/op_api/lib/${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+
+# Build the dynamic_mx_quant_group package from the PR 21182 ops-nn fork.
+# Keep compilation, wheel build and installation separate, matching indexer_quant_cache.
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    cd /tmp/ops-nn-pr21182; \
+    bash build.sh --pkg --experimental --ops=dynamic_mx_quant_group --soc=ascend950 --vendor_name=mx_quant_group -j4
+
+RUN set -eux; \
+    mkdir -p /opt/ascend-custom-ops; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    ARCH=$(cat /etc/vime_target_arch); \
+    bash /tmp/ops-nn-pr21182/build_out/cann-ops-nn-mx_quant_group_linux-"${ARCH}".run --install-path=/opt/ascend-custom-ops; \
+    test -d /opt/ascend-custom-ops/vendors/mx_quant_group_nn/op_api/lib
+
+RUN set -eux; \
+    source /usr/local/Ascend/cann/set_env.sh; \
+    cd /tmp/ops-nn-pr21182; \
+    bash build.sh --torch_extension --experimental --ops=dynamic_mx_quant_group --vendor_name=mx_quant_group
+
+RUN set -eux; \
+    python3 -m pip install --force-reinstall --no-deps /tmp/ops-nn-pr21182/build_out/cann_ops_nn_mx_quant_group-*.whl; \
+    rm -rf /tmp/ops-nn-pr21182
+
+ENV ASCEND_CUSTOM_OPP_PATH=/opt/ascend-custom-ops/vendors/mx_quant_group_nn${ASCEND_CUSTOM_OPP_PATH:+:${ASCEND_CUSTOM_OPP_PATH}} \
+    LD_LIBRARY_PATH=/opt/ascend-custom-ops/vendors/mx_quant_group_nn/op_api/lib/${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
 
 # Build the full MatMulV3 package at the pinned ops-nn commit.
 # Keep fetch, compilation and installation separate, matching indexer_quant_cache.
@@ -228,24 +242,17 @@ RUN set -eux; \
     ARCH=$(cat /etc/vime_target_arch); \
     bash /tmp/ops-nn-matmul-2330e7d1/build_out/cann-ops-nn-matmul_fix_linux-"${ARCH}".run \
       --install-path=/opt/ascend-custom-ops; \
-    test -f /opt/ascend-custom-ops/vendors/matmul_fix_nn/bin/set_env.bash; \
-    printf '%s\n' \
-      'export ASCEND_CUSTOM_OPP_PATH="${ASCEND_CUSTOM_OPP_PATH:-}"' \
-      'source /opt/ascend-custom-ops/vendors/matmul_fix_nn/bin/set_env.bash' \
-      > /etc/profile.d/matmul_fix.sh; \
-    chmod 0644 /etc/profile.d/matmul_fix.sh; \
-    for rc in /etc/bashrc /etc/bash.bashrc /root/.bashrc; do \
-      touch "${rc}"; \
-      grep -qxF 'source /etc/profile.d/matmul_fix.sh' "${rc}" || \
-        printf '%s\n' 'source /etc/profile.d/matmul_fix.sh' >> "${rc}"; \
-    done; \
-    source /etc/profile.d/matmul_fix.sh; \
+    test -d /opt/ascend-custom-ops/vendors/matmul_fix_nn/op_api/lib; \
     rm -rf /tmp/ops-nn-matmul-2330e7d1
 
+ENV ASCEND_CUSTOM_OPP_PATH=/opt/ascend-custom-ops/vendors/matmul_fix_nn${ASCEND_CUSTOM_OPP_PATH:+:${ASCEND_CUSTOM_OPP_PATH}} \
+    LD_LIBRARY_PATH=/opt/ascend-custom-ops/vendors/matmul_fix_nn/op_api/lib/${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+
+COPY vime-forge/requirements.txt /app/vime-forge/requirements.txt
 RUN set -eux; \
     source /usr/local/Ascend/cann/set_env.sh; \
     sed -E '/^(torch|torch_npu|torch-npu|torchvision|torchaudio|torchcodec|torchao|triton|triton_ascend|vllm-router)==/d' \
-      /app/npu_patch/requirements.txt > /tmp/shared-requirements.txt; \
+      /app/vime-forge/requirements.txt > /tmp/shared-requirements.txt; \
     python3 -m pip install --no-deps -r /tmp/shared-requirements.txt \
       --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
 
@@ -255,8 +262,6 @@ RUN set -eux; \
 
 RUN set -eux; \
     python3 -m pip install --no-deps --find-links https://triton-ascend.osinfra.cn/pypi/simple triton-ascend==3.6.0
-
-COPY vime-forge/requirements.txt /app/vime-forge/requirements.txt
 
 # Install into the public environment inherited by both uv environments.
 RUN set -eux; \
@@ -275,14 +280,11 @@ RUN set -eux; \
     python3 -m pip install --no-cache-dir --no-deps output/${MEMORY_SAVER_WHEEL_PREFIX}${ARCH}.whl; \
     rm -rf /tmp/sgl-kernel-npu
 
-# Install the shared 2.13 inference stack. The uv environments use
-# --system-site-packages.
+# Keep the installed Torch versions when installing the router wheel.
 RUN set -eux; \
     source /usr/local/Ascend/cann/set_env.sh; \
     python3 -m pip install --no-cache-dir setuptools-rust; \
-    sed -E '/^(vllm-router|straw-queue)/d' /app/vime-forge/requirements.txt > /tmp/vime-requirements.txt; \
-    python3 -c "from importlib.metadata import version; print('torch=='+version('torch')); print('torch-npu=='+version('torch-npu'))" > /tmp/torch-constraints.txt; \
-    python3 -m pip install -c /tmp/torch-constraints.txt -r /tmp/vime-requirements.txt
+    python3 -c "from importlib.metadata import version; print('torch=='+version('torch')); print('torch-npu=='+version('torch-npu'))" > /tmp/torch-constraints.txt
 
 RUN set -eux; \
     source /usr/local/Ascend/cann/set_env.sh; \
@@ -362,7 +364,7 @@ RUN set -eux; \
     rm -rf /root/.cache
 
 # Application sources are supplied at runtime (see the README source setup).
-# Only requirements, the release lock, validator, and patches are copied here.
+# Only the requirements, NPU patches, release lock, and validator are copied here.
 
 ENTRYPOINT []
 CMD ["/bin/bash"]

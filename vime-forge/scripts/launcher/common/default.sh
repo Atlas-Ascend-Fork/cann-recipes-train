@@ -22,6 +22,7 @@
 # ── Switches ──────────────────────────────────────────────────────────
 
 COLOCATE="${COLOCATE:-off}"
+VIME_DISABLE_HF32="${VIME_DISABLE_HF32:-0}"  # Ascend 950 training and rollout
 
 # sync | async | fully-async. async switches the entry point to train_async.py
 # and turns TIS on; fully-async uses train.py with the background rollout pool.
@@ -95,6 +96,7 @@ RT_ENV=(
                                                        #   with vLLM sleep-mode, so that stays off
    TORCH_NPU_DEVICE_CAPABILITY=0.0                     # torch_npu returns None; <9 avoids CUDA-only paths
    VLLM_VERSION="${VLLM_VERSION:-0.30.0}"              # vllm-ascend branches on vllm_version_is()
+   VIME_DISABLE_HF32="${VIME_DISABLE_HF32}"
    VLLM_ASCEND_ENABLE_NZ=0                             # ⚠ RL weight hot-update needs FRACTAL_NZ off
    VLLM_USE_AOT_COMPILE=0                              # ⚠ torch2.12 <-> torch_npu aot path crashes
    VLLM_ASCEND_NPUGRAPH_CAPTURE_LIMIT=512              # keeps rollout off the eager fallback

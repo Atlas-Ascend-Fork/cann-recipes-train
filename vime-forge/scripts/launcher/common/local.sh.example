@@ -66,6 +66,7 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7   # host physical IDs accepted 
 # export MODE=fully-async    # sync | async | fully-async
 # export SAVE_ON=off         # periodic checkpoint saving (off by default)
 # export EVAL_ON=off         # skip eval (throughput / smoke runs); follows MODE otherwise
+# export VIME_DISABLE_HF32=1  # disable HF32 on Ascend 950 for training and rollout (default: 0)
 # Determinism (HCCL_DETERMINISTIC=strict / batch-invariant) is always on.
 
 # ── Training parameters: override individual ones ─────────────────────

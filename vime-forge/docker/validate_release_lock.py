@@ -34,7 +34,7 @@ mapping = {
 entries = {item["path"]: item for item in lock["patches"]["files"]}
 components = lock["components"]
 assignments = []
-for name in (*mapping.values(), "torchtitan", "sgl_kernel_npu", "ops_transformer"):
+for name in (*mapping.values(), "torchtitan", "sgl_kernel_npu", "ops_transformer", "ops_nn"):
     component = components[name]
     repo = component["repo"]
     commit = component.get("commit", "")
@@ -43,7 +43,7 @@ for name in (*mapping.values(), "torchtitan", "sgl_kernel_npu", "ops_transformer
         raise ValueError(f"invalid repository URL for {name}: {repo}")
     if commit and not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError(f"invalid component commit for {name}: {commit}")
-    if (name in mapping.values() or name == "ops_transformer") and not commit:
+    if (name in mapping.values() or name in ("ops_transformer", "ops_nn")) and not commit:
         raise ValueError(f"missing required component commit: {name}")
     if not commit and not re.fullmatch(r"refs/tags/[A-Za-z0-9_.-]+", ref):
         raise ValueError(f"expected an explicit tag ref for {name}: {ref}")

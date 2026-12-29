@@ -40,42 +40,6 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Persist wheels in a dedicated directory so unrelated Docker files do not invalidate COPY.
-WHEEL_ARCH=$(docker info --format '{{.Architecture}}')
-FLA_NPU_RELEASE_BASE=${FLA_NPU_RELEASE_BASE:-https://github.com/flashserve/flash-linear-attention-npu/releases/download/v26.10.0-feature}
-BUILD_ARGS=("$@")
-for (( i=0; i<${#BUILD_ARGS[@]}; i++ )); do
-    case "${BUILD_ARGS[i]}" in
-        --platform=*) WHEEL_ARCH=${BUILD_ARGS[i]#--platform=} ;;
-        --platform) WHEEL_ARCH=${BUILD_ARGS[i+1]:?Missing --platform value} ;;
-        --build-arg=TARGETARCH=*) WHEEL_ARCH=${BUILD_ARGS[i]#--build-arg=TARGETARCH=} ;;
-        --build-arg=FLA_NPU_RELEASE_BASE=*) FLA_NPU_RELEASE_BASE=${BUILD_ARGS[i]#--build-arg=FLA_NPU_RELEASE_BASE=} ;;
-        --build-arg)
-            case "${BUILD_ARGS[i+1]:-}" in
-                TARGETARCH=*) WHEEL_ARCH=${BUILD_ARGS[i+1]#TARGETARCH=} ;;
-                FLA_NPU_RELEASE_BASE=*) FLA_NPU_RELEASE_BASE=${BUILD_ARGS[i+1]#FLA_NPU_RELEASE_BASE=} ;;
-            esac ;;
-    esac
-done
-case "$WHEEL_ARCH" in
-    arm64|aarch64|linux/arm64|linux/arm64/v8) WHEEL_ARCH=aarch64 ;;
-    amd64|x86_64|linux/amd64) WHEEL_ARCH=x86_64 ;;
-    *) echo "Unsupported wheel architecture: $WHEEL_ARCH" >&2; exit 1 ;;
-esac
-FLA_NPU="flash_linear_attention_npu_a5-26.10.0+feature-py3-none-manylinux_2_34_${WHEEL_ARCH}.whl"
-WHEEL_DIR="$SCRIPT_DIR/fla-wheels"
-mkdir -p -- "$WHEEL_DIR"
-WHEEL_PATH="$WHEEL_DIR/$FLA_NPU"
-if [[ ! -s "$WHEEL_PATH" ]]; then
-    curl -fL -C - --connect-timeout 30 --retry 5 \
-        "${FLA_NPU_RELEASE_BASE%/}/${FLA_NPU}" -o "$WHEEL_PATH.part"
-    python3 -m zipfile -t "$WHEEL_PATH.part"
-    mv -- "$WHEEL_PATH.part" "$WHEEL_PATH"
-else
-    python3 -m zipfile -t "$WHEEL_PATH"
-    printf 'Using cached wheel: %s\n' "$WHEEL_PATH"
-fi
-
 docker build -f "$SCRIPT_DIR/Dockerfile.npu.rl" -t "$BUILD_IMAGE" "$@" "$REPO_ROOT"
 SOURCE_ID=$(docker image inspect --format '{{.Id}}' "$BUILD_IMAGE")
 docker image inspect "$SOURCE_ID" > "$ARTIFACT_DIR/source-image.json"

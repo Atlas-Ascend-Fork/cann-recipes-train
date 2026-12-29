@@ -37,11 +37,12 @@ npu-smi info   # 检查设备、驱动及固件状态
 
 ### 2.1.1 获取镜像
 
-使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchtitan、torchtitan-npu、vllm、vllm-ascend及所有python依赖 和 CANN 运行环境。从[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261218.tar)
-下载 docker 镜像，上传到 950 服务器的每个节点，并在每个节点执行：
+本节使用 ARM 镜像 `ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_20261226`。如果无法访问[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261226.tar)，请按第 2.1.2 节自行构建。
+
+若已下载镜像包，将其上传到 950 服务器的每个节点，并在每个节点执行：
 
 ```bash
-docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261218.tar
+docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261226.tar
 ```
 
 ### 2.1.2 从 Dockerfile 构建镜像
@@ -101,7 +102,7 @@ bash vime-forge/docker/build-flat-image.sh \
 
 ### 2.2 启动容器
 
-在各个节点上通过如下脚本拉起容器，默认容器名为`ascend_rl`。请将权重路径和源码路径挂载到容器中。以下命令默认使用当天日期的镜像；若使用预构建镜像或其他日期构建的镜像，请将 `$(date +%Y%m%d)` 替换为该镜像的实际日期（例如 `20261208`）。
+在各个节点上通过如下脚本拉起容器，默认容器名为`ascend_rl`。请将权重路径和源码路径挂载到容器中。以下命令默认使用当天构建的镜像。若使用第 2.1.1 节的预构建镜像或其他日期构建的镜像，请将 `$(date +%Y%m%d)` 替换为镜像标签中的实际日期（例如 `20261226`）。
 
 ```bash
 docker run -u root -itd --ulimit nproc=65535:65535 --ipc=host \
@@ -249,7 +250,7 @@ python vime-forge/tools/build_math500_eval_data.py \
 
 ### 4.1 选择推理模式
 
-本章示例使用完整 Flash 的 **43 个主干层、256 个路由专家**，默认关闭 MTP，配方为 `vime_dsv4_flash_43layers_256experts_fa_mxfp8`。如需开启 MTP，请按第 4.10 节修改配置。训练和推理节点数量由用户根据资源与吞吐需求自行决定，PD 模式不绑定固定的机器数量。
+本章示例使用完整 Flash 的 **43 个主干层、256 个路由专家**，默认关闭 MTP，配方为 `vime_dsv4_flash_43layers_256experts_fa_mxfp8`。如需开启 MTP，请按第 4.11 节修改配置。训练和推理节点数量由用户根据资源与吞吐需求自行决定，PD 模式不绑定固定的机器数量。
 
 | 模式 | 配置方式 | 行为 |
 |---|---|---|
@@ -335,6 +336,7 @@ OVERRIDE_ARGS+=(
 | `ROLLOUT_GPUS` | 推理总卡数，多机默认取 `ROLLOUT_NODE_NUM × NPUS_PER_NODE` |
 | `EP_DEGREE` | 与训练总卡数、专家数及其他并行维度兼容的 expert parallel degree |
 | `VLLM_RANKS_PER_ENGINE` | PD 混部时每个 engine 的卡数，默认取 `ROLLOUT_GPUS` |
+| `VIME_DISABLE_HF32` | 在 Ascend 950 上，`0`（默认）允许训练和推理使用 HF32，`1` 关闭 HF32，详见第 4.7 节 |
 
 公共 launcher 根据节点总数减去 `ROLLOUT_NODE_NUM` 得到 `ACTOR_NODE_NUM`；训练总卡数为 `ACTOR_NODE_NUM × ACTOR_GPUS`。例如 5 个节点、每节点 8 卡、1 个推理节点，对应训练 32 卡、推理 8 卡。完整模型的显存和并行约束仍需按实际部署验证。
 
@@ -398,7 +400,19 @@ P/D 分离需要镜像内可用的 Mooncake/HIXL 通信栈，以及目标机器�
 export ENABLE_MXFP4=1
 ```
 
-### 4.7 训练和推理侧 CP 配置
+### 4.7 训练和推理的 HF32 配置
+
+在 Ascend 950 上，VIME 默认允许训练和推理中的 `matmul`、`conv` 和 `aclnn` 使用 HF32。此开关独立于第 4.6 节的量化配置，不改变 MXFP4、FP8 或 BF16 配置。
+
+如需让相关运算保持 FP32 精度，在各节点的 `scripts/launcher/common/local.sh` 中加入以下设置，然后重启训练和推理进程。
+
+```bash
+export VIME_DISABLE_HF32=1
+```
+
+关闭后，训练和推理的启动日志中都应出现 `allow_hf32=False`。将 `VIME_DISABLE_HF32` 设为 `0` 或取消设置，重启后两侧日志都应显示 `allow_hf32=True`。
+
+### 4.8 训练和推理侧 CP 配置
 
 训练侧和推理侧的 Context Parallel（CP）需要分别配置。启用前请确认 CP 度数与训练 world size、rollout 卡数及模型并行布局相容，并将配置同步到所有相关节点。
 
@@ -428,7 +442,7 @@ OVERRIDE_ARGS+=(
 
 上例为每个 8 卡 engine 使用 TP=8、DP=1。PD 分离时，TP/DP 以各组 YAML 的 `overrides` 为准，并同步检查连接器的并行信息。
 
-### 4.8 启动与运行检查
+### 4.9 启动与运行检查
 
 完成资源和 PD 模式配置后，在每个节点的容器中执行同一条启动命令：
 
@@ -443,7 +457,7 @@ bash scripts/launcher/run-dsv4.sh
 
 首次权重同步完成后应开始生成回复，训练更新后再次同步权重。首次验证可将 `--num-rollout` 设为 `2`，采样 batch 和训练 batch 则按实际训练并行度配置。日志与恢复方法见第 6 节。
 
-### 4.9 TorchTitan OPD
+### 4.10 TorchTitan OPD
 
 设置 `ENABLE_OPD=1` 启用 OPD，并用 `TEACHER_MODEL` 指定训练侧的教师 checkpoint。教师与学生应使用相同的模型架构和 tokenizer，且所有训练节点都能访问该路径。
 
@@ -469,7 +483,7 @@ bash scripts/launcher/run-dsv4.sh -- --loss-type full_opd_loss --opd-log-prob-to
 
 全词表和 Top-K 每轮 rollout 执行一次优化器更新。将 `--global-batch-size` 设为 `--rollout-batch-size` 与 `--n-samples-per-prompt` 的乘积，采样使用 `--rollout-temperature 1 --rollout-top-p 1 --rollout-top-k -1`。同步模式在更新权重后启动下一轮采样。异步预取的轨迹可能来自较早的学生权重。
 
-### 4.10 开启 MTP 训练与推理
+### 4.11 开启 MTP 训练与推理
 
 DeepSeek-V4 Flash 支持多 Token 预测（Multi-Token Prediction，MTP）。`ENABLE_MTP_TRAINING` 默认为 `0`。设为 `1` 后，训练侧会计算 MTP 辅助损失，推理侧的 vLLM 会启用 MTP 投机解码，每次预测 1 个草稿 token。
 
@@ -481,7 +495,7 @@ export DSV4_RECIPE=vime_dsv4_flash_43layers_256experts_mtp_fa_mxfp8
 export COLOCATE=off
 ```
 
-按第 4.8 节启动即可。MTP 损失权重默认为 `0.2`，可通过 `MTP_LOSS_SCALING_FACTOR` 调整。在日志或 TensorBoard 中查看 `train/mtp_loss` 和 `train/mtp_weighted_loss`，并通过 `rollout/spec_accept_rate` 和 `rollout/spec_accept_length` 观察草稿 token 的接受率和平均接受长度。
+按第 4.9 节启动即可。MTP 损失权重默认为 `0.2`，可通过 `MTP_LOSS_SCALING_FACTOR` 调整。在日志或 TensorBoard 中查看 `train/mtp_loss` 和 `train/mtp_weighted_loss`，并通过 `rollout/spec_accept_rate` 和 `rollout/spec_accept_length` 观察草稿 token 的接受率和平均接受长度。
 
 ## 5. 关键训练参数
 

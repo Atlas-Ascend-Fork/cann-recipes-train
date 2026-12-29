@@ -1,7 +1,7 @@
-schema: 1
+﻿schema: 1
 release:
   name: cann-recipes-train
-  version: master_20261209
+  version: master_20261223
 
 components:
   # Temporary fork for indexer_quant_cache MXFP4 scale support.
@@ -11,6 +11,13 @@ components:
     repo: https://gitcode.com/qq_37913898/ops-transformer.git
     ref: feat/indexer-mxfp4-scale-alg-20261111
     commit: af450690182b90c30420594b53d1dbd8c3a5e64c
+  # Temporary fork for dynamic_mx_quant_group prefix quantization support
+  # (https://gitcode.com/cann/ops-nn/pull/21182).
+  # Follow-up: migrate to cann/ops-nn after the PR is merged upstream.
+  ops_nn:
+    repo: https://gitcode.com/zqh923/ops-nn.git
+    ref: dynamic_mx_quant_group
+    commit: a01dc3f28e066d01862b8c0305b8e1b2884ef9f8
   vllm:
     repo: https://github.com/vllm-project/vllm.git
     ref: releases/v0.30.0
@@ -42,8 +49,8 @@ components:
   python: '3.12'
 
 environment:
-  image: ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_20261216
-  image_id: sha256:632b7166ec779e2716fa6edbd8f8aefe50f9551884d7b7290605b56f0a163dc7
+  image: ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_20261223
+  image_id: sha256:5325fc8c7b44622fbfb5134e9f19302cac4b8904f5304f59f4ee46f92e24fe61
   architecture: aarch64
 
 patches:

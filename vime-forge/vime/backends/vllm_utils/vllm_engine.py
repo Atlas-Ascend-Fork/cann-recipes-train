@@ -121,6 +121,8 @@ def _build_subprocess_env(server_args_dict: dict[str, Any]) -> dict[str, str]:
     if accelerator.is_available() and accelerator.device_type() == "npu":
         env["ASCEND_RT_VISIBLE_DEVICES"] = visible_devices
         env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+        if "VIME_DISABLE_HF32" in env:
+            env["VLLM_ASCEND_DISABLE_HF32"] = env["VIME_DISABLE_HF32"]
     else:
         env["CUDA_VISIBLE_DEVICES"] = visible_devices
     env.setdefault("VLLM_SERVER_DEV_MODE", "1")
