@@ -1,6 +1,7 @@
 # Adapted from
 # https://github.com/deepseek-ai/DeepSpec/blob/main/deepspec/modeling/dspark/deepseek_v4/modeling.py
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+# Copyright (c) 2026 The DeepSpec Authors
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -51,7 +52,10 @@ from deepspec.modeling.dspark.common import (
     create_dspark_attention_mask,
     create_noise_embed,
     create_position_ids,
+    gather_target_hidden_states,
+    initialize_linear_kaiming,
     log_sampler_stats,
+    rms_norm,
     sample_anchor_positions,
 )
 from deepspec.modeling.dspark.markov_head import build_markov_head
@@ -133,7 +137,10 @@ class RMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def ln_npu(self, hidden_states):
-        result = torch_npu.npu_rms_norm(hidden_states, self.weight, self.variance_epsilon)[0]
+        # Keep normalization arithmetic in FP32 even when activations and
+        # parameters use BF16. This is used by the attention Q/KV norms and
+        # mirrors the numerically stable DeepSeek-V4 implementation.
+        result = rms_norm(hidden_states, self.variance_epsilon, self.weight)
         return result
 
     def forward(self, hidden_states, *args):
@@ -180,6 +187,7 @@ class DeepSeekV4DSparkSDPAAttention(nn.Module):
         self.o_lora_rank = int(
             getattr(config, "o_lora_rank", self.hidden_size)
         )
+        self.o_groups = int(getattr(config, "o_groups", 1))
         self.rope_head_dim = int(getattr(config, "qk_rope_head_dim", 64))
         self.qk_nope_head_dim = self.head_dim - self.rope_head_dim
         self.scaling = self.head_dim**-0.5
@@ -216,13 +224,19 @@ class DeepSeekV4DSparkSDPAAttention(nn.Module):
         )
         self.kv_norm = RMSNorm(self.head_dim, eps=self.eps)
 
+        self.output_input_size = self.num_heads * self.head_dim
+        assert self.o_groups > 0 and self.output_input_size % self.o_groups == 0, (
+            "num_attention_heads * head_dim must be divisible by o_groups: "
+            f"{self.output_input_size} vs {self.o_groups}"
+        )
+        self.output_group_dim = self.output_input_size // self.o_groups
         self.wo_a = nn.Linear(
-            self.num_heads * self.head_dim,
-            self.o_lora_rank,
+            self.output_group_dim,
+            self.o_groups * self.o_lora_rank,
             bias=False,
         )
         self.wo_b = nn.Linear(
-            self.o_lora_rank,
+            self.o_groups * self.o_lora_rank,
             self.hidden_size,
             bias=False,
         )
@@ -235,7 +249,8 @@ class DeepSeekV4DSparkSDPAAttention(nn.Module):
     ) -> torch.Tensor:
         q = self.wq_b(self.q_norm(self.wq_a(hidden_states)))
         q = q.unflatten(-1, (self.num_heads, self.head_dim))
-        q = q * torch.rsqrt(q.square().mean(-1, keepdim=True) + self.eps)
+        if self.config.model_type != "deepseek_v41":
+            q = rms_norm(q, self.eps)
         q_nope = q[..., : self.qk_nope_head_dim]
         q_rope = q[..., self.qk_nope_head_dim :]
         q_rope = _apply_rotary(q_rope, cos, sin)
@@ -429,7 +444,7 @@ class DeepSeekV4DSparkSDPAAttention(nn.Module):
             q_len,
             self.num_heads * self.head_dim,
         )
-        output = self.wo_b(self.wo_a(attn_output))
+        output = self._project_output(attn_output)
 
         if is_hc:
             output = output.reshape(
@@ -439,6 +454,25 @@ class DeepSeekV4DSparkSDPAAttention(nn.Module):
                 -1,
             ).transpose(1, 2)
         return output, None
+
+    def _project_output(self, attn_output: torch.Tensor) -> torch.Tensor:
+        grouped_output = attn_output.unflatten(
+            -1, (self.o_groups, self.output_group_dim)
+        )
+        grouped_weight = self.wo_a.weight.view(
+            self.o_groups, self.o_lora_rank, self.output_group_dim
+        )
+        leading_shape = grouped_output.shape[:-2]
+        grouped_input = grouped_output.movedim(-2, 0).reshape(
+            self.o_groups, -1, self.output_group_dim
+        )
+        low_rank = torch.bmm(
+            grouped_input, grouped_weight.transpose(-1, -2)
+        )
+        low_rank = low_rank.reshape(
+            self.o_groups, *leading_shape, self.o_lora_rank
+        ).movedim(0, -2)
+        return self.wo_b(low_rank.flatten(-2))
 
 
 # ---------------------------------------------------------------------------
@@ -586,6 +620,19 @@ class GMMFunction(torch.autograd.Function):
             group_list_type=1,
         )[0]
         return grad_input, grad_weight, None
+
+
+def _stable_sqrt_softplus(logits: torch.Tensor) -> torch.Tensor:
+    """Evaluate sqrt(softplus(x)) without underflowing for large negative x."""
+    logits_fp32 = logits.float()
+    softplus = F.softplus(logits_fp32)
+    regular = softplus.clamp_min(torch.finfo(torch.float32).tiny).sqrt()
+    # sqrt(softplus(x)) has a backward singularity as x -> -inf. torch.where
+    # evaluates both branches, so keep each unused branch finite. For x <= -20,
+    # softplus(x) ~= exp(x); the relative error exp(x) / 2 is at most
+    # exp(-20) / 2 (~1e-9), below float32 machine epsilon (~1.2e-7).
+    asymptotic = torch.exp(logits_fp32.clamp_max(-20.0) * 0.5)
+    return torch.where(logits_fp32 >= -20.0, regular, asymptotic)
 
 
 class DSparkMoE(nn.Module):
@@ -752,7 +799,7 @@ class DSparkMoE(nn.Module):
         if self.scoring_func == "softmax":
             return logits.softmax(dim=-1, dtype=torch.float32)
         if self.scoring_func == "sqrtsoftplus":
-            return F.softplus(logits).sqrt()
+            return _stable_sqrt_softplus(logits)
         raise NotImplementedError(
             f"Unsupported MoE scoring function: {self.scoring_func!r}"
         )
@@ -797,10 +844,20 @@ class DSparkMoE(nn.Module):
             )
 
         if self.top_k > 1 and self.norm_topk_prob:
-            topk_weight = topk_weight / topk_weight.sum(
-                dim=-1,
-                keepdim=True,
-            ).clamp_min(1e-20)
+            if self.scoring_func == "sqrtsoftplus":
+                selected = logits.float().gather(1, topk_idx)
+                regular = 0.5 * F.softplus(selected.clamp_min(-20.0)).log()
+                log_scores = torch.where(
+                    selected < -20.0,
+                    selected * 0.5,
+                    regular,
+                )
+                topk_weight = torch.softmax(log_scores, dim=-1)
+            else:
+                topk_weight = topk_weight / topk_weight.sum(
+                    dim=-1,
+                    keepdim=True,
+                ).clamp_min(1e-20)
         return topk_idx, topk_weight * self.routed_scaling_factor
 
     def _forward_routed_experts(
@@ -1313,6 +1370,7 @@ class DeepSeekV4DSparkModel(PreTrainedModel):
         self.hc_eps = float(getattr(config, "hc_eps", 1e-6))
 
         self.post_init()
+        self.apply(initialize_linear_kaiming)
 
     @property
     def first_layer(self) -> DeepSeekV4DSparkDecoderLayer:
@@ -1591,14 +1649,8 @@ class DeepSeekV4DSparkModel(PreTrainedModel):
         aligned_target_logits = None
         if target_last_hidden_states is not None:
             target_pred_indices = (safe_label_indices - 1).clamp(min=0)
-            aligned_target_hidden = torch.gather(
-                target_last_hidden_states.unsqueeze(1).expand(
-                    -1, anchor_positions.size(1), -1, -1,
-                ),
-                2,
-                target_pred_indices.unsqueeze(-1).expand(
-                    -1, -1, -1, target_last_hidden_states.shape[-1],
-                ),
+            aligned_target_hidden = gather_target_hidden_states(
+                target_last_hidden_states, target_pred_indices,
             )
             aligned_target_logits = self.compute_logits(aligned_target_hidden)
 

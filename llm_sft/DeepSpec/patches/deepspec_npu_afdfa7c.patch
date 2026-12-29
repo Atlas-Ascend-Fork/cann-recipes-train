@@ -15,7 +15,7 @@ index 2c903a6..8617e23 100644
 +checkpoints/
 +*.log
 diff --git a/deepspec/data/cuda_prefetcher.py b/deepspec/data/cuda_prefetcher.py
-index 69eac90..fe92e20 100644
+index 69eac90..20e36c6 100644
 --- a/deepspec/data/cuda_prefetcher.py
 +++ b/deepspec/data/cuda_prefetcher.py
 @@ -2,6 +2,8 @@ from threading import Thread
@@ -169,6 +169,31 @@ index e7828dc..08192a5 100644
      parser = GeneralParser(tokenizer=tokenizer, chat_template=template)
      assert "conversations" in record, "Expected `conversations` field for JSONL records."
      return parser.parse(
+diff --git a/deepspec/data/target_cache_dataset.py b/deepspec/data/target_cache_dataset.py
+index d6e7b98..e546133 100644
+--- a/deepspec/data/target_cache_dataset.py
++++ b/deepspec/data/target_cache_dataset.py
+@@ -200,7 +200,7 @@ def validate_target_cache_manifest(*, cache_dir: str, manifest):
+     )
+ 
+ 
+-def validate_train_cache(*, train_dataset, draft_model, target_model_name_or_path):
++def validate_train_cache(*, train_dataset, draft_model, target_model_name_or_path=None):
+     manifest = train_dataset.manifest
+     expected_layer_ids = [int(layer_id) for layer_id in draft_model.target_layer_ids]
+     assert [int(layer_id) for layer_id in manifest["target_layer_ids"]] == expected_layer_ids, (
+@@ -211,11 +211,6 @@ def validate_train_cache(*, train_dataset, draft_model, target_model_name_or_pat
+         "Target cache hidden_size does not match draft model hidden size: "
+         f"{manifest['hidden_size']} != {draft_model.config.hidden_size}"
+     )
+-    cache_target_model_name = manifest["target_model_name_or_path"]
+-    assert str(cache_target_model_name) == str(target_model_name_or_path), (
+-        "Target cache target_model_name_or_path does not match training config: "
+-        f"{cache_target_model_name} != {target_model_name_or_path}"
+-    )
+ 
+ 
+ def _tensor_to_bytes(tensor: torch.Tensor, dtype: torch.dtype):
 diff --git a/deepspec/eval/__init__.py b/deepspec/eval/__init__.py
 index 8eaead3..f80f5b1 100644
 --- a/deepspec/eval/__init__.py
@@ -331,13 +356,56 @@ index eba2b34..b647b25 100644
 +class DeepSeekV4DSparkEvaluator(Qwen3DSparkEvaluator):
 +    draft_model_cls = DeepSeekV4DSparkModel
 diff --git a/deepspec/modeling/dspark/common.py b/deepspec/modeling/dspark/common.py
-index 76d908a..e56009c 100644
+index 76d908a..e838a52 100644
 --- a/deepspec/modeling/dspark/common.py
 +++ b/deepspec/modeling/dspark/common.py
-@@ -8,6 +8,14 @@ from torch.nn.attention.flex_attention import create_block_mask
+@@ -8,6 +8,57 @@ from torch.nn.attention.flex_attention import create_block_mask
  from deepspec.utils.metrics import add_metric
  
  
++def rms_norm(
++    hidden_states: torch.Tensor,
++    eps: float,
++    weight: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """Apply RMSNorm in FP32 and restore the input dtype."""
++    input_dtype = hidden_states.dtype
++    hidden_states_fp32 = hidden_states.float()
++    result = hidden_states_fp32 * torch.rsqrt(
++        hidden_states_fp32.square().mean(-1, keepdim=True) + eps
++    )
++    if weight is not None:
++        result = result * weight.float()
++    return result.to(input_dtype)
++
++
++def initialize_linear_kaiming(module: nn.Module) -> None:
++    """Use Kaiming initialization for trainable linear projections.
++
++    HuggingFace ``post_init`` commonly replaces ``nn.Linear``'s default
++    initialization with a normal distribution. DSpark has many newly trained
++    projections, for which an explicit fan-in based initialization is more
++    appropriate. Loaded target embeddings and lm_head are copied afterwards.
++    """
++    if isinstance(module, nn.Linear):
++        nn.init.kaiming_normal_(module.weight, mode="fan_in", nonlinearity="linear")
++        if module.bias is not None:
++            nn.init.zeros_(module.bias)
++
++
++def gather_target_hidden_states(
++    hidden_states: torch.Tensor, token_indices: torch.Tensor,
++) -> torch.Tensor:
++    """Select [B,A,K,H] labels from [B,S,H] without expanding the source by A."""
++    batch_size, seq_len, hidden_size = hidden_states.shape
++    batch_offsets = torch.arange(batch_size, device=token_indices.device) * seq_len
++    flat_indices = (token_indices + batch_offsets[:, None, None]).reshape(-1)
++    # An expanded [B,A,S,H] gather input may be materialized by the NPU backend.
++    return hidden_states.reshape(-1, hidden_size).index_select(0, flat_indices).reshape(
++        *token_indices.shape, hidden_size,
++    )
++
++
 +def _arange(*args, device, **kwargs):
 +    """``torch.arange`` with int32 dtype on NPU (Ascend doesn't support int64 indexing)."""
 +    dtype = kwargs.pop("dtype", None)
@@ -349,7 +417,16 @@ index 76d908a..e56009c 100644
  @dataclass
  class DSparkForwardOutput:
      """Outputs for one DSpark training forward.
-@@ -41,9 +49,9 @@ class DSparkForwardOutput:
+@@ -20,7 +71,7 @@ class DSparkForwardOutput:
+         vocab_size: vocabulary size
+ 
+     The sampler keeps anchors whose first draft target is enabled by
+-    ``loss_mask``. Later slots are supervised only while they remain inside
++    ``loss_mask``; the anchor itself may be context-only. Later slots are supervised only while they remain inside
+     ``seq_len`` and form a contiguous enabled prefix. Dummy anchors can still
+     appear when a sample has too few valid anchors; they are masked out by
+     ``block_keep_mask`` and ``eval_mask``.
+@@ -41,9 +92,9 @@ class DSparkForwardOutput:
  
  
  class AcceptRatePredictor(nn.Module):
@@ -361,7 +438,7 @@ index 76d908a..e56009c 100644
  
      def forward(self, features):
          return self.proj(features).squeeze(-1)
-@@ -57,6 +65,8 @@ def extract_context_feature(hidden_states, layer_ids):
+@@ -57,6 +108,8 @@ def extract_context_feature(hidden_states, layer_ids):
  
  
  def validate_target_layer_ids(layer_ids, num_target_layers: int):
@@ -370,7 +447,7 @@ index 76d908a..e56009c 100644
      layer_ids = [int(layer_id) for layer_id in layer_ids]
      assert layer_ids, "target_layer_ids must not be empty."
      start = 0
-@@ -82,13 +92,52 @@ def create_dspark_attention_mask(
+@@ -82,13 +135,52 @@ def create_dspark_attention_mask(
      seq_len: int,
      block_size: int,
      device: torch.device,
@@ -423,7 +500,18 @@ index 76d908a..e56009c 100644
          is_draft = kv_idx >= seq_len
          kv_block_id = (kv_idx - seq_len) // block_size
          mask_draft = is_draft & (q_block_id == kv_block_id)
-@@ -134,13 +183,14 @@ def sample_anchor_positions(
+@@ -115,9 +207,8 @@ def build_anchor_candidate_mask(
+     if num_candidates == 0:
+         return loss_mask[:, :0].bool()
+ 
+-    anchor_valid = loss_mask[:, :num_candidates] > 0.5
+     first_target_valid = loss_mask[:, 1 : num_candidates + 1] > 0.5
+-    return anchor_valid & first_target_valid
++    return first_target_valid
+ 
+ 
+ def sample_anchor_positions(
+@@ -134,13 +225,14 @@ def sample_anchor_positions(
      valid_counts = valid.sum(dim=1)
      bsz = loss_mask.shape[0]
      num_candidates = valid.shape[1]
@@ -440,7 +528,7 @@ index 76d908a..e56009c 100644
          bsz,
          -1,
      )
-@@ -162,7 +212,7 @@ def sample_anchor_positions(
+@@ -162,7 +254,7 @@ def sample_anchor_positions(
          )
          gathered = torch.cat([gathered, pad], dim=1)
      anchors = gathered[:, :max_n].sort(dim=1).values
@@ -449,7 +537,7 @@ index 76d908a..e56009c 100644
          valid_counts.unsqueeze(1).clamp(max=max_n)
      )
      anchors = torch.where(keep_mask, anchors, torch.zeros_like(anchors))
-@@ -254,7 +304,7 @@ def create_position_ids(
+@@ -254,7 +346,7 @@ def create_position_ids(
  ) -> torch.Tensor:
      bsz, num_blocks = anchor_positions.shape
      device = anchor_positions.device
@@ -458,7 +546,7 @@ index 76d908a..e56009c 100644
      return (anchor_positions.unsqueeze(-1) + offsets).view(
          bsz,
          num_blocks * block_size,
-@@ -273,16 +323,19 @@ def create_noise_embed(
+@@ -273,16 +365,19 @@ def create_noise_embed(
      bsz = input_ids.shape[0]
      num_blocks = anchor_positions.shape[1]
      device = input_ids.device
@@ -481,8 +569,16 @@ index 76d908a..e56009c 100644
          bsz,
          num_blocks,
      )
+@@ -295,6 +390,7 @@ def create_noise_embed(
+ 
+ 
+ __all__ = [
++    "initialize_linear_kaiming",
+     "DSparkForwardOutput",
+     "AcceptRatePredictor",
+     "extract_context_feature",
 diff --git a/deepspec/modeling/dspark/loss.py b/deepspec/modeling/dspark/loss.py
-index 88dd56b..3d863e6 100644
+index 88dd56b..7d71630 100644
 --- a/deepspec/modeling/dspark/loss.py
 +++ b/deepspec/modeling/dspark/loss.py
 @@ -14,7 +14,12 @@ def _all_reduce_loss_denominators(
@@ -499,7 +595,7 @@ index 88dd56b..3d863e6 100644
          tensor = loss_terms[key].detach().clone()
          if world_size > 1:
              dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
-@@ -57,32 +62,86 @@ def _compute_local_probabilistic_stats(
+@@ -57,32 +62,88 @@ def _compute_local_probabilistic_stats(
      return tau_prob_sum, pos_accept_sums
  
  
@@ -539,14 +635,18 @@ index 88dd56b..3d863e6 100644
 +) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
      if aligned_target_logits is None:
 -        return None
-+        return None, None
-     draft_probs = torch.softmax(outputs.draft_logits.float(), dim=-1)
-     target_probs = torch.softmax(aligned_target_logits.float(), dim=-1)
+-    draft_probs = torch.softmax(outputs.draft_logits.float(), dim=-1)
+-    target_probs = torch.softmax(aligned_target_logits.float(), dim=-1)
 -    accept_rate_3d = 1.0 - 0.5 * (draft_probs - target_probs).abs().sum(dim=-1)
 -    return accept_rate_3d.clamp_(0.0, 1.0)
-+    l1_dist_3d = (draft_probs - target_probs).abs().sum(dim=-1)
-+    accept_rate_3d = (1.0 - 0.5 * l1_dist_3d).clamp(0.0, 1.0)
-+    return accept_rate_3d, l1_dist_3d
++        return None, None
++    mask = outputs.eval_mask.bool()
++    draft_p = outputs.draft_logits[mask].float().softmax(dim=-1)
++    target_p = aligned_target_logits[mask].float().softmax(dim=-1)
++    dist = (draft_p - target_p).abs().sum(dim=-1)
++    rate = (1.0 - 0.5 * dist).clamp(0.0, 1.0)
++    zeros = dist.new_zeros(mask.shape)
++    return zeros.masked_scatter(mask, rate), zeros.masked_scatter(mask, dist)
 +
 +
 +def _compute_local_tau_loss_term(
@@ -597,7 +697,7 @@ index 88dd56b..3d863e6 100644
      l1_loss_den = loss_weight_mask.sum()
      return l1_loss_num, l1_loss_den
  
-@@ -92,6 +151,7 @@ def _collect_local_terms(
+@@ -92,6 +153,7 @@ def _collect_local_terms(
      outputs: DSparkForwardOutput,
      loss_decay_gamma: Optional[float],
      l1_loss_alpha: float,
@@ -605,16 +705,27 @@ index 88dd56b..3d863e6 100644
  ) -> tuple[dict[str, torch.Tensor], bool]:
      draft_logits = outputs.draft_logits
      target_ids = outputs.target_ids
-@@ -113,7 +173,7 @@ def _collect_local_terms(
-     ce_loss_num = (loss_per_token * flat_weights).sum()
-     ce_loss_den = flat_weights.sum()
+@@ -109,11 +171,15 @@ def _collect_local_terms(
+     flat_logits = draft_logits.reshape(-1, vocab_size)
+     flat_targets = target_ids.reshape(-1)
+     flat_weights = loss_weight_mask.reshape(-1)
+-    loss_per_token = F.cross_entropy(flat_logits, flat_targets, reduction="none")
+-    ce_loss_num = (loss_per_token * flat_weights).sum()
+-    ce_loss_den = flat_weights.sum()
++    flat_valid = eval_mask.reshape(-1)
++    valid_logits = flat_logits[flat_valid]
++    valid_targets = flat_targets[flat_valid]
++    valid_weights = flat_weights[flat_valid]
++    loss_per_token = F.cross_entropy(valid_logits, valid_targets, reduction="none")
++    ce_loss_num = (loss_per_token * valid_weights).sum()
++    ce_loss_den = valid_weights.sum()
      aligned_target_logits = outputs.aligned_target_logits
 -    accept_rate_3d = _compute_accept_rate_3d(
 +    accept_rate_3d, l1_dist_3d = _compute_probability_distance_3d(
          outputs=outputs,
          aligned_target_logits=aligned_target_logits,
      )
-@@ -124,13 +184,25 @@ def _collect_local_terms(
+@@ -124,13 +190,25 @@ def _collect_local_terms(
      if l1_loss_alpha > 0:
          l1_loss_num, l1_loss_den = _compute_local_l1_term(
              outputs=outputs,
@@ -641,7 +752,47 @@ index 88dd56b..3d863e6 100644
      with torch.no_grad():
          pos_total_counts = eval_mask.to(torch.float32).sum(dim=(0, 1))
          valid_pred_tokens = eval_mask.any(dim=-1)
-@@ -185,6 +257,8 @@ def _collect_local_terms(
+@@ -154,21 +232,31 @@ def _collect_local_terms(
+             "aligned_target_logits is required when confidence head is enabled."
+         )
+         confidence_targets = accept_rate_3d.detach()
++        valid_confidence = outputs.confidence_pred.float()[eval_mask]
++        valid_confidence_targets = confidence_targets[eval_mask]
++        valid_loss_weights = loss_weight_mask[eval_mask]
+         confidence_errors = F.binary_cross_entropy_with_logits(
+-            outputs.confidence_pred.float(),
+-            confidence_targets,
++            valid_confidence,
++            valid_confidence_targets,
+             reduction="none",
+-        ) * loss_weight_mask
++        ) * valid_loss_weights
+         confidence_loss_num = confidence_errors.sum()
+-        confidence_loss_den = loss_weight_mask.sum()
++        confidence_loss_den = valid_loss_weights.sum()
+         with torch.no_grad():
+-            confidence_probs = outputs.confidence_pred.float().sigmoid()
++            safe_confidence_pred = torch.where(
++                eval_mask,
++                outputs.confidence_pred.float(),
++                0.0,
++            )
++            confidence_probs = safe_confidence_pred.sigmoid()
+             confidence_error = confidence_probs - accept_rate_3d
++            valid_mask = outputs.eval_mask.to(torch.float32)
+             confidence_abs_error_num = (
+-                confidence_error.abs() * loss_weight_mask
++                confidence_error.abs() * loss_weight_mask * valid_mask
++            ).sum()
++            confidence_bias_num = (
++                confidence_error * loss_weight_mask * valid_mask
+             ).sum()
+-            confidence_bias_num = (confidence_error * loss_weight_mask).sum()
+-            valid_mask = outputs.eval_mask.to(torch.float32)
+             confidence_prefix_probs = (
+                 confidence_probs * valid_mask
+             ).cumprod(dim=-1)
+@@ -185,6 +273,8 @@ def _collect_local_terms(
          "ce_loss_den": ce_loss_den,
          "l1_loss_num": l1_loss_num,
          "l1_loss_den": l1_loss_den,
@@ -650,7 +801,7 @@ index 88dd56b..3d863e6 100644
          "confidence_loss_num": confidence_loss_num,
          "confidence_loss_den": confidence_loss_den,
      }
-@@ -230,6 +304,7 @@ def _build_loss(
+@@ -230,6 +320,7 @@ def _build_loss(
      global_denominators: dict[str, torch.Tensor],
      ce_loss_alpha: float,
      l1_loss_alpha: float,
@@ -658,7 +809,7 @@ index 88dd56b..3d863e6 100644
      confidence_head_alpha: float,
      has_confidence: bool,
      world_size: int,
-@@ -240,6 +315,11 @@ def _build_loss(
+@@ -240,6 +331,11 @@ def _build_loss(
          l1_loss = loss_terms["l1_loss_num"] / (
              global_denominators["l1_loss_den"] + 1e-6
          )
@@ -670,7 +821,7 @@ index 88dd56b..3d863e6 100644
      confidence_loss = ce_loss.new_zeros(())
      if has_confidence:
          confidence_loss = loss_terms["confidence_loss_num"] / (
-@@ -248,6 +328,7 @@ def _build_loss(
+@@ -248,6 +344,7 @@ def _build_loss(
      return (
          ce_loss_alpha * ce_loss
          + l1_loss_alpha * l1_loss
@@ -678,7 +829,7 @@ index 88dd56b..3d863e6 100644
          + confidence_head_alpha * confidence_loss
      ) * world_size
  
-@@ -259,11 +340,13 @@ def compute_dspark_loss(
+@@ -259,11 +356,13 @@ def compute_dspark_loss(
      ce_loss_alpha: float,
      l1_loss_alpha: float,
      confidence_head_alpha: float,
@@ -692,7 +843,7 @@ index 88dd56b..3d863e6 100644
      )
      world_size = dist.get_world_size()
      global_denominators = _all_reduce_loss_denominators(
-@@ -272,7 +355,9 @@ def compute_dspark_loss(
+@@ -272,7 +371,9 @@ def compute_dspark_loss(
      )
      ce_loss_alpha = float(ce_loss_alpha)
      l1_loss_alpha = float(l1_loss_alpha)
@@ -702,7 +853,7 @@ index 88dd56b..3d863e6 100644
  
      local_ce_loss = loss_terms["ce_loss_num"] / (loss_terms["ce_loss_den"] + 1e-6)
      local_l1_loss = local_ce_loss.new_zeros(())
-@@ -280,6 +365,11 @@ def compute_dspark_loss(
+@@ -280,6 +381,11 @@ def compute_dspark_loss(
          local_l1_loss = loss_terms["l1_loss_num"] / (
              loss_terms["l1_loss_den"] + 1e-6
          )
@@ -714,7 +865,7 @@ index 88dd56b..3d863e6 100644
      local_confidence_loss = local_ce_loss.new_zeros(())
      if has_confidence:
          local_confidence_loss = loss_terms["confidence_loss_num"] / (
-@@ -288,6 +378,7 @@ def compute_dspark_loss(
+@@ -288,6 +394,7 @@ def compute_dspark_loss(
      local_loss = (
          ce_loss_alpha * local_ce_loss
          + l1_loss_alpha * local_l1_loss
@@ -722,7 +873,7 @@ index 88dd56b..3d863e6 100644
          + confidence_head_alpha * local_confidence_loss
      )
  
-@@ -304,6 +395,13 @@ def compute_dspark_loss(
+@@ -304,6 +411,13 @@ def compute_dspark_loss(
              den=loss_terms["l1_loss_den"],
              tag="train",
          )
@@ -736,7 +887,7 @@ index 88dd56b..3d863e6 100644
      if has_confidence:
          add_metric(
              "confidence_loss",
-@@ -322,6 +420,7 @@ def compute_dspark_loss(
+@@ -322,6 +436,7 @@ def compute_dspark_loss(
          global_denominators=global_denominators,
          ce_loss_alpha=ce_loss_alpha,
          l1_loss_alpha=l1_loss_alpha,
@@ -744,7 +895,7 @@ index 88dd56b..3d863e6 100644
          confidence_head_alpha=confidence_head_alpha,
          has_confidence=has_confidence,
          world_size=world_size,
-@@ -331,4 +430,5 @@ def compute_dspark_loss(
+@@ -331,4 +446,5 @@ def compute_dspark_loss(
  
  __all__ = [
      "compute_dspark_loss",
@@ -783,7 +934,7 @@ index 5ed28b0..83f8c03 100644
      "Gemma4DSparkTrainer",
      "Qwen3Eagle3Trainer",
 diff --git a/deepspec/trainer/base_trainer.py b/deepspec/trainer/base_trainer.py
-index 6b2eef1..8787e17 100644
+index 6b2eef1..7c7ea4d 100644
 --- a/deepspec/trainer/base_trainer.py
 +++ b/deepspec/trainer/base_trainer.py
 @@ -1,4 +1,4 @@
@@ -828,7 +979,7 @@ index 6b2eef1..8787e17 100644
  from deepspec.trainer.ckpt_manager import (
      discover_latest_checkpoint,
      load_resume_draft_model,
-@@ -29,6 +46,7 @@ from deepspec.trainer.ckpt_manager import (
+@@ -29,6 +42,7 @@ from deepspec.trainer.ckpt_manager import (
  )
  import deepspec.utils.training_logger as training_logger
  from deepspec.utils.hfai_suspend import SuspendController
@@ -836,7 +987,13 @@ index 6b2eef1..8787e17 100644
  
  
  _PRECISION_DTYPES = {
-@@ -65,9 +83,9 @@ def _build_fsdp_kwargs(
+@@ -60,14 +74,15 @@ def _build_fsdp_kwargs(
+         use_orig_params=True,
+         mixed_precision=MixedPrecision(
+             param_dtype=precision_dtype,
++            reduce_dtype=torch.float32,
+             buffer_dtype=precision_dtype,
+         ),
          sharding_strategy=sharding_strategy,
      )
      if sharding_strategy in _HYBRID_STRATEGIES:
@@ -848,7 +1005,7 @@ index 6b2eef1..8787e17 100644
              (world_size // devices_per_node, devices_per_node),
              mesh_dim_names=("replicate", "shard"),
          )
-@@ -148,9 +166,15 @@ def _launch_eval(
+@@ -148,9 +163,15 @@ def _launch_eval(
  class BaseTrainer:
      data_collator_cls = None
  
@@ -866,7 +1023,7 @@ index 6b2eef1..8787e17 100644
          self.precision_dtype = _PRECISION_DTYPES[self.args.train.precision]
          self.checkpoint_dir_root = self.args.logging.checkpoint_dir
          self.resume_checkpoint_dir = discover_latest_checkpoint(
-@@ -159,6 +183,19 @@ class BaseTrainer:
+@@ -159,6 +180,19 @@ class BaseTrainer:
          self.suspend_controller = SuspendController(device=self.device)
          self.next_micro_step = 0
  
@@ -886,7 +1043,7 @@ index 6b2eef1..8787e17 100644
          if is_global_main_process(): ensure_dir(self.checkpoint_dir_root)
          training_logger.init(
              logging_steps=int(self.args.logging.logging_steps),
-@@ -175,16 +212,46 @@ class BaseTrainer:
+@@ -175,16 +209,46 @@ class BaseTrainer:
                  global_rank=self.global_rank,
              )
          self.model = self.draft_model
@@ -941,7 +1098,7 @@ index 6b2eef1..8787e17 100644
          )
  
          (
-@@ -210,6 +277,9 @@ class BaseTrainer:
+@@ -210,6 +274,9 @@ class BaseTrainer:
              total_steps=self.max_train_steps,
              warmup_ratio=float(self.args.train.warmup_ratio),
              weight_decay=float(self.args.train.weight_decay),
@@ -951,7 +1108,7 @@ index 6b2eef1..8787e17 100644
          )
          if self.resume_checkpoint_dir is not None:
              resume_state = load_training_state(
-@@ -238,6 +354,9 @@ class BaseTrainer:
+@@ -238,6 +305,9 @@ class BaseTrainer:
          print_on_local_main(f"  Local batch size = {self.args.train.local_batch_size}")
          print_on_local_main(f"  Global batch size = {self.args.train.global_batch_size}")
          print_on_local_main(f"  Gradient accumulation steps = {self.gradient_accumulation_steps}")
@@ -961,7 +1118,7 @@ index 6b2eef1..8787e17 100644
          print_on_local_main(f"  Steps per epoch = {self.steps_per_epoch}")
          print_on_local_main(f"  Max train steps = {self.max_train_steps}")
  
-@@ -277,14 +396,84 @@ class BaseTrainer:
+@@ -277,14 +347,84 @@ class BaseTrainer:
      def _build_draft_model(self, *, target_config, model_args):
          raise NotImplementedError
  
@@ -1046,7 +1203,7 @@ index 6b2eef1..8787e17 100644
      def _build_train_dataloader(self, start_offset_samples=0, num_samples=None):
          sampler = StatelessResumableDistributedSampler(
              dataset=self.train_dataset,
-@@ -294,21 +487,128 @@ class BaseTrainer:
+@@ -294,21 +434,128 @@ class BaseTrainer:
              start_global_offset_samples=start_offset_samples,
              num_samples=num_samples,
          )
@@ -1180,7 +1337,7 @@ index 6b2eef1..8787e17 100644
      def _checkpoint_kwargs(self):
          return dict(
              model=self.model,
-@@ -333,17 +664,33 @@ class BaseTrainer:
+@@ -333,17 +580,33 @@ class BaseTrainer:
                  tensorboard_dir=self.args.logging.tensorboard_dir,
                  exp_name=self.args.exp_name,
              )
@@ -1217,7 +1374,7 @@ index 6b2eef1..8787e17 100644
  
      def train(self):
          self.model.train()
-@@ -362,44 +709,71 @@ class BaseTrainer:
+@@ -362,44 +625,71 @@ class BaseTrainer:
          prefetcher = CUDAPrefetcher(dataloader, self.device)
          training_logger.start_session(global_step=self.global_step)
  
@@ -1327,10 +1484,9 @@ index 6b2eef1..8787e17 100644
 +            dist.barrier()
          dist.destroy_process_group()
 diff --git a/deepspec/trainer/ckpt_manager.py b/deepspec/trainer/ckpt_manager.py
-index 6b99f65..959539d 100644
 --- a/deepspec/trainer/ckpt_manager.py
 +++ b/deepspec/trainer/ckpt_manager.py
-@@ -12,10 +12,12 @@ from torch.distributed.fsdp import FullStateDictConfig, StateDictType
+@@ -12,10 +12,12 @@
  
  from deepspec.utils import (
      ensure_dir,
@@ -1343,7 +1499,58 @@ index 6b99f65..959539d 100644
  )
  
  
-@@ -112,7 +114,9 @@ def load_training_state(
+@@ -61,6 +63,42 @@
+     next_micro_step: int
+ 
+ 
++def check_projection_layout(checkpoint_dir, draft_model):
++    from pathlib import Path
++    import json
++    from safetensors import safe_open
++
++    layers = getattr(draft_model, "layers", None)
++    if layers is None or not len(layers):
++        return
++    attn = getattr(layers[0], "attn", None)
++    if getattr(attn, "o_groups", 1) <= 1:
++        return
++
++    root = Path(checkpoint_dir)
++    index = root / "model.safetensors.index.json"
++    if index.is_file():
++        shards = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
++    else:
++        shards = {}
++    for name in ("wo_a", "wo_b"):
++        key = f"layers.0.attn.{name}.weight"
++        file = root / shards.get(key, "model.safetensors")
++        if not file.is_file():
++            continue
++        with safe_open(str(file), framework="pt", device="cpu") as f:
++            if key not in f.keys():
++                continue
++            saved = tuple(f.get_slice(key).get_shape())
++        expected = tuple(getattr(attn, name).weight.shape)
++        if saved != expected:
++            raise ValueError(
++                f"{file}: {key} saved={saved}, expected={expected}. "
++                "Incompatible projection layout. Use a new exp_name "
++                "or resume with the original training version."
++            )
++
++
+ def load_resume_draft_model(
+     *,
+     resume_checkpoint_dir: str,
+@@ -71,6 +109,7 @@
+ ):
+     state_path = _rank_training_state_path(resume_checkpoint_dir, global_rank)
+     assert os.path.exists(state_path)
++    check_projection_layout(resume_checkpoint_dir, draft_model)
+     resumed_model = type(draft_model).from_pretrained(
+         resume_checkpoint_dir,
+         dtype=precision_dtype,
+@@ -112,7 +151,9 @@
      assert saved_local_batch_size == int(local_batch_size)
  
      torch.set_rng_state(checkpoint["torch_rng"])
@@ -1354,7 +1561,7 @@ index 6b99f65..959539d 100644
      np.random.set_state(checkpoint["numpy_rng"])
      random.setstate(checkpoint["python_rng"])
  
-@@ -156,7 +160,8 @@ def save_checkpoint(
+@@ -156,7 +197,8 @@
      if is_global_main_process():
          ensure_dir(checkpoint_dir)
          save_train_config(train_config=train_config, checkpoint_dir=checkpoint_dir)
@@ -1364,7 +1571,7 @@ index 6b99f65..959539d 100644
      _save_model_checkpoint(
          model=model,
          draft_model=draft_model,
-@@ -174,14 +179,16 @@ def save_checkpoint(
+@@ -174,14 +216,16 @@
          training_state,
          _rank_training_state_path(checkpoint_dir, global_rank),
      )
@@ -1383,7 +1590,7 @@ index 6b99f65..959539d 100644
      return checkpoint_dir
  
  
-@@ -213,14 +220,18 @@ def _serialize_training_state(
+@@ -213,14 +257,18 @@
          "world_size": int(world_size),
          "local_batch_size": int(local_batch_size),
          "torch_rng": torch.get_rng_state(),
@@ -1707,7 +1914,7 @@ index cdf9aff..0c05fe0 100644
 +    "set_rng_state",
  ]
 diff --git a/deepspec/utils/config.py b/deepspec/utils/config.py
-index 5520324..00ec424 100644
+index 5520324..e7ba646 100644
 --- a/deepspec/utils/config.py
 +++ b/deepspec/utils/config.py
 @@ -8,6 +8,30 @@ import torch
@@ -2230,7 +2437,7 @@ index c207012..3adba1d 100644
 +    --target_name_or_path "${target_name_or_path}" \
 +    --draft_name_or_path "${draft_name_or_path}"
 diff --git a/scripts/train/train.sh b/scripts/train/train.sh
-index 05a0618..f923855 100644
+index 05a0618..8628fd5 100644
 --- a/scripts/train/train.sh
 +++ b/scripts/train/train.sh
 @@ -1,45 +1,175 @@
@@ -2449,31 +2656,6 @@ index 05a0618..f923855 100644
 +fi
 +
 +"${cmd[@]}"
-diff --git a/deepspec/data/target_cache_dataset.py b/deepspec/data/target_cache_dataset.py
-index d6e7b98..e546133 100644
---- a/deepspec/data/target_cache_dataset.py
-+++ b/deepspec/data/target_cache_dataset.py
-@@ -200,7 +200,7 @@ def validate_target_cache_manifest(*, cache_dir: str, manifest):
-     )
- 
- 
--def validate_train_cache(*, train_dataset, draft_model, target_model_name_or_path):
-+def validate_train_cache(*, train_dataset, draft_model, target_model_name_or_path=None):
-     manifest = train_dataset.manifest
-     expected_layer_ids = [int(layer_id) for layer_id in draft_model.target_layer_ids]
-     assert [int(layer_id) for layer_id in manifest["target_layer_ids"]] == expected_layer_ids, (
-@@ -211,11 +211,6 @@ def validate_train_cache(*, train_dataset, draft_model, target_model_name_or_pat
-         "Target cache hidden_size does not match draft model hidden size: "
-         f"{manifest['hidden_size']} != {draft_model.config.hidden_size}"
-     )
--    cache_target_model_name = manifest["target_model_name_or_path"]
--    assert str(cache_target_model_name) == str(target_model_name_or_path), (
--        "Target cache target_model_name_or_path does not match training config: "
--        f"{cache_target_model_name} != {target_model_name_or_path}"
--    )
- 
- 
- def _tensor_to_bytes(tensor: torch.Tensor, dtype: torch.dtype):
 diff --git a/train.py b/train.py
 index 40d9e07..35685d0 100644
 --- a/train.py

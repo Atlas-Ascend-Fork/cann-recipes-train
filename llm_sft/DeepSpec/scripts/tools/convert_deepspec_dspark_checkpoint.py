@@ -601,7 +601,7 @@ def transform_attention_output_projection(
     tensor: Any,
     config: Mapping[str, Any],
 ) -> Optional[Any]:
-    """Convert DeepSpec's dense output bottleneck to CANN's grouped layout.
+    """Convert DeepSpec's output bottleneck to CANN's grouped layout.
 
     DeepSpec computes::
 
@@ -612,6 +612,9 @@ def transform_attention_output_projection(
     and repeating ``W_b`` by input columns is therefore algebraically exact::
 
         y = [W_b ... W_b] @ concat(W_a_0 @ x_0, ..., W_a_G @ x_G)
+
+    Both legacy dense ``wo_a``/``wo_b`` weights and already-grouped weights
+    are accepted; grouped weights are passed through unchanged.
 
     Return ``None`` for tensors that are not attention ``wo_a``/``wo_b``.
     """
@@ -638,11 +641,15 @@ def transform_attention_output_projection(
     group_input_size = dense_input_size // o_groups
 
     if suffix == "attn.wo_a.weight":
+        grouped_expected = (o_groups * o_lora_rank, group_input_size)
+        if tuple(tensor.shape) == grouped_expected:
+            return tensor
         expected = (o_lora_rank, dense_input_size)
         if tuple(tensor.shape) != expected:
             raise ConversionError(
                 f"Unexpected DeepSpec wo_a shape for {source_name}: "
-                f"got {list(tensor.shape)}, expected {list(expected)}"
+                f"got {list(tensor.shape)}, expected {list(expected)} or "
+                f"grouped {list(grouped_expected)}"
             )
         return (
             tensor.reshape(o_lora_rank, o_groups, group_input_size)
@@ -651,11 +658,15 @@ def transform_attention_output_projection(
             .reshape(o_groups * o_lora_rank, group_input_size)
         )
 
+    grouped_expected = (hidden_size, o_groups * o_lora_rank)
+    if tuple(tensor.shape) == grouped_expected:
+        return tensor
     expected = (hidden_size, o_lora_rank)
     if tuple(tensor.shape) != expected:
         raise ConversionError(
             f"Unexpected DeepSpec wo_b shape for {source_name}: "
-            f"got {list(tensor.shape)}, expected {list(expected)}"
+            f"got {list(tensor.shape)}, expected {list(expected)} or "
+            f"grouped {list(grouped_expected)}"
         )
     return tensor.repeat(1, o_groups).contiguous()
 
@@ -1091,9 +1102,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "split fused w2 into per-expert w2 and transpose"
             ),
             "attention_output_projection_transform": (
-                "split dense wo_a input columns into o_groups and stack them "
-                "on its output dimension; repeat shared wo_b across its input "
-                "dimension"
+                "convert legacy dense wo_a/wo_b to grouped layout; pass "
+                "through already-grouped wo_a/wo_b layout"
             ),
             "source_confidence_head_bias": source_has_confidence_bias,
             "output_confidence_head_bias": False,
