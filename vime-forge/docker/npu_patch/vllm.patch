@@ -2863,10 +2863,32 @@ index c354ba6..bb3ac29 100644
      @staticmethod
      async def process_engine_outputs(
 diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
-index 3f86f3c..aad4828 100644
+index 3f86f3c..c2baca4 100644
 --- a/vllm/v1/engine/input_processor.py
 +++ b/vllm/v1/engine/input_processor.py
-@@ -429,7 +429,7 @@ class InputProcessor:
+@@ -101,17 +101,10 @@ class InputProcessor:
+                 self.tokenizer,
+             )
+
+-            if self.model_config.return_sampling_mask:
+-                if params.temperature <= 0:
+-                    raise ValueError(
+-                        "sampling distribution replay requires temperature > 0"
+-                    )
+-                if params.top_k <= 0:
+-                    raise ValueError(
+-                        "sampling distribution replay requires top_k > 0 to "
+-                        "bound sampling mask size, reduce transfer overhead, "
+-                        "and avoid potential OOMs"
+-                    )
++            if self.model_config.return_sampling_mask and params.temperature <= 0:
++                raise ValueError(
++                    "sampling distribution replay requires temperature > 0"
++                )
+             if params.thinking_token_budget is not None and (
+                 self.vllm_config.reasoning_config is None
+                 or not self.vllm_config.reasoning_config.enabled
+@@ -429,7 +422,7 @@ class InputProcessor:
              pooling_params=pooling_params,
              arrival_time=arrival_time,
              lora_request=lora_request,
@@ -2875,7 +2897,7 @@ index 3f86f3c..aad4828 100644
              priority=priority,
              data_parallel_rank=data_parallel_rank,
              trace_headers=trace_headers,
-@@ -437,6 +437,26 @@ class InputProcessor:
+@@ -437,6 +430,26 @@ class InputProcessor:
              session_id=session_id,
          )
 

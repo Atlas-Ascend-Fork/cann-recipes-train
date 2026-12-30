@@ -29,7 +29,7 @@ from vime.utils.dp_schedule import (
     build_dp_schedule,
     get_dp_alignment_ghost_sources,
 )
-from vime.utils.misc import Box, load_function
+from vime.utils.misc import Box, load_function, rollout_sampling_is_truncated
 from vime.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -391,7 +391,7 @@ class BatchBuilder:
                 train_data["rollout_topk_token_ids"] = [sample.rollout_topk_token_ids for sample in samples]
                 train_data["rollout_topk_log_probs"] = [sample.rollout_topk_log_probs for sample in samples]
 
-        if getattr(self.args, "rollout_top_p", 1.0) != 1.0:
+        if rollout_sampling_is_truncated(self.args):
             for sample in samples:
                 assert sample.rollout_top_p_token_ids is not None
                 assert sample.rollout_top_p_token_offsets is not None

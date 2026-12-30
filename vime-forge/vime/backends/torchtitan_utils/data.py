@@ -155,7 +155,7 @@ def build_cp_response_index_spans(
     return result
 
 
-def slice_fields_by_global_targets(fields, response_offsets, cp_response_index_spans):
+def slice_fields_by_global_targets(fields, response_offsets, cp_response_index_spans, *, slice_fn=None):
     """Slice response-shaped RL fields using each rank's contiguous target span."""
     out = []
     for value, (start, end), spec in zip(fields, response_offsets, cp_response_index_spans, strict=True):
@@ -170,11 +170,38 @@ def slice_fields_by_global_targets(fields, response_offsets, cp_response_index_s
             continue
         relative_start = target_start - start_i
         relative_end = relative_start + length
+        if slice_fn is not None:
+            out.append(slice_fn(value, relative_start, relative_end))
+            continue
         size = value.numel() if isinstance(value, torch.Tensor) else len(value)
         if size != end_i - start_i:
             raise ValueError("RL field length does not match the sample response length")
         out.append(value[relative_start:relative_end] if length else value[:0])
     return out
+
+
+def load_sampling_support(token_ids, token_offsets):
+    def materialize(value):
+        if hasattr(value, "load"):
+            value = value.load()
+        return torch.as_tensor(value, dtype=torch.long, device="cpu").reshape(-1)
+
+    if token_ids is None or token_offsets is None:
+        raise ValueError("sampling replay requires both token ids and offsets")
+    ids, offsets = materialize(token_ids), materialize(token_offsets)
+    if offsets.numel() == 0 or int(offsets[0]) != 0 or int(offsets[-1]) != ids.numel():
+        raise ValueError("sampling token ids and offsets are inconsistent")
+    return ids, offsets
+
+
+def slice_sampling_support(support, start, end):
+    """Select candidate rows and rebase their offsets to the local ids."""
+    ids, offsets = support
+    if ids is None and offsets is None:
+        return None, None
+    ids, offsets = load_sampling_support(ids, offsets)
+    bounds = offsets[start:end + 1]
+    return ids[int(bounds[0]):int(bounds[-1])], bounds - bounds[0]
 
 
 def restore_global_response_fields(fields, response_offsets, cp_response_index_spans, cp_group=None):
@@ -471,6 +498,7 @@ def get_batch(
             "tokens", "loss_masks", "total_lengths", "response_lengths",
             "log_probs", "advantages", "rollout_mask_sums", "ref_log_probs",
             "rollout_log_probs", "kl_cov_selected",
+            "rollout_top_p_token_ids", "rollout_top_p_token_offsets",
             "multimodal_train_inputs",
             # Global sample indices name the per-sample quantities the precision guard
             # records.
@@ -532,6 +560,15 @@ def get_batch(
             "log_probs",
             "teacher_log_probs",
         )
+        ids_key, offsets_key = "rollout_top_p_token_ids", "rollout_top_p_token_offsets"
+        if batch.get(ids_key) is not None:
+            support = slice_fields_by_global_targets(
+                zip(batch[ids_key], batch[offsets_key], strict=True),
+                packed_mb["response_offsets"], batch["cp_response_index_spans"],
+                slice_fn=slice_sampling_support,
+            )
+            batch[ids_key] = [ids for ids, _ in support]
+            batch[offsets_key] = [offsets for _, offsets in support]
         for key in response_field_keys:
             values = batch.get(key)
             if values is not None:
@@ -545,6 +582,7 @@ def get_batch(
             metadata_keys.extend(
                 ("mtp_cp_response_spans", "mtp_loss_masks", "rollout_mtp_mask_sums")
             )
+        metadata_keys.extend((ids_key, offsets_key))
         for key, values in batch.items():
             if key in response_field_keys or key in metadata_keys or not isinstance(values, (list, tuple)):
                 continue
@@ -643,6 +681,8 @@ def log_rollout_data(
                 "micro_batch_indices",
                 "kl_cov_selected",
                 "num_ghost_samples",
+                "rollout_top_p_token_ids",
+                "rollout_top_p_token_offsets",
             ]:
                 continue
             # Emit (sum, count) so _gather_log_data can do a weighted average across DP ranks.

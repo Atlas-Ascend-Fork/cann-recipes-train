@@ -45,6 +45,7 @@ from vime.utils.ppo_utils import (
 )
 from vime.utils.precision_guard import collect_torchtitan as pg_titan  # precision-guard
 
+from .data import load_sampling_support
 from .opd import apply_opd_to_advantages
 from .opd_loss import reverse_kl
 
@@ -168,20 +169,29 @@ def _dense_log_probs_and_entropy(logits, tokens):
     return selected, entropy
 
 
-def _chunked_log_probs(logits, tokens, chunk_size, operation):
+def _chunked_log_probs(logits, tokens, chunk_size, operation, *, sampling_support=None):
     """Apply a token-wise log-prob operation without changing the vocab partition."""
     if logits.size(0) != tokens.numel():
         raise ValueError("logits and labels must have identical token counts")
     if logits.size(0) == 0:
         return logits.new_empty((0,), dtype=torch.float32)
+
+    def compute(rows, targets, start):
+        if sampling_support is not None:
+            ids, offsets, vocab_start = sampling_support
+            bounds = offsets[start:start + rows.size(0) + 1]
+            candidates = ids[int(bounds[0]):int(bounds[-1])]
+            rows = _mask_logits_to_sampling_support(rows, targets, candidates, bounds.diff(), vocab_start)
+        return operation(rows, targets)
+
     if chunk_size is None or chunk_size <= 0 or chunk_size >= logits.size(0):
-        return operation(logits, tokens)
+        return compute(logits, tokens, 0)
     logits_chunks = logits.split(chunk_size, dim=0)
     token_chunks = tokens.split(chunk_size, dim=0)
     return torch.cat(
         [
-            operation(logits_chunk, tokens_chunk)
-            for logits_chunk, tokens_chunk in zip(logits_chunks, token_chunks, strict=True)
+            compute(logits_chunk, tokens_chunk, i * chunk_size)
+            for i, (logits_chunk, tokens_chunk) in enumerate(zip(logits_chunks, token_chunks, strict=True))
         ],
         dim=0,
     )
@@ -260,6 +270,25 @@ def _extract_response_rows(
         yield rows, tok
 
 
+def _mask_logits_to_sampling_support(logits, targets, ids, counts, vocab_start):
+    """Mask one response chunk, preserving the original dense or TP normalization."""
+    num_rows, width = logits.shape
+    rows = torch.repeat_interleave(counts)
+    columns = ids - vocab_start
+    local = (columns >= 0) & (columns < width)
+
+    # Build the exclusion mask directly to avoid allocating a second, inverted mask.
+    blocked = torch.ones((num_rows, width), dtype=torch.bool, device=logits.device)
+    indices = rows[local] * width + columns[local]
+    blocked.view(-1).index_fill_(0, indices.to(logits.device), False)
+
+    # Keep targets on device, including rows with no recorded candidates.
+    target_cols = targets - vocab_start
+    owned = (target_cols >= 0) & (target_cols < width)
+    blocked[owned, target_cols[owned]] = False
+    return logits.masked_fill(blocked, -torch.inf)
+
+
 def iter_opd_logits(logits, batch):
     """Yield the local vocab shard for each sample's trainable response positions."""
     rows = _extract_response_rows(
@@ -304,6 +333,8 @@ def extract_packed_response_logprobs(
     cp_response_index_spans=None,
     chunk_size=-1,
     vocab_size=None,
+    sampling_token_ids=None,
+    sampling_token_offsets=None,
 ):
     """Per-token log_prob of each sequence's response, from packed logits [T,V] or [1,T,V] and flat
     packed_ids [T]; returns list[Tensor[R_i]].
@@ -317,29 +348,44 @@ def extract_packed_response_logprobs(
     """
     cu = cu_seqlens.tolist()
     out = []
+
+    def sampling_support(i, rows):
+        if sampling_token_ids is None or not rows.size(0):
+            return None
+        ids, offsets = sampling_token_ids[i], sampling_token_offsets[i]
+        if ids is None and offsets is None:
+            return None
+        ids, offsets = load_sampling_support(ids, offsets)
+        if offsets.numel() != rows.size(0) + 1:
+            raise ValueError("sampling offsets do not match the response logits")
+        vocab_start = dist.get_rank(group=tp_group) * rows.size(-1) if vocab_parallel else 0
+        return ids, offsets, vocab_start
+
     # Slice response rows and token chunks before allocating FP32 temporaries.
     if vocab_parallel:
         local = _packed_logits_2d(_to_local_logits(logits))
-        for rows, tokens in _extract_response_rows(
-            local, packed_ids, cu, total_lengths, response_lengths, cp_response_index_spans
-        ):
+        for sample_index, (rows, tokens) in enumerate(_extract_response_rows(
+            local, packed_ids, cu, total_lengths, response_lengths, cp_response_index_spans,
+        )):
             out.append(_chunked_log_probs(
                 rows, tokens, chunk_size,
                 lambda a, b: _vocab_parallel_log_probs(
                     _scale_logits_by_temperature(a, temperature), b, tp_group, vocab_size
                 ),
+                sampling_support=sampling_support(sample_index, rows),
             ))
         return out
 
     logits = _packed_logits_2d(logits)
     if vocab_size is not None:
         logits = logits[..., :vocab_size]
-    for rows, tokens in _extract_response_rows(
-        logits, packed_ids, cu, total_lengths, response_lengths, cp_response_index_spans
-    ):
+    for sample_index, (rows, tokens) in enumerate(_extract_response_rows(
+        logits, packed_ids, cu, total_lengths, response_lengths, cp_response_index_spans,
+    )):
         out.append(_chunked_log_probs(
             rows, tokens, chunk_size,
             lambda a, b: _dense_log_probs(_scale_logits_by_temperature(a, temperature), b),
+            sampling_support=sampling_support(sample_index, rows),
         ))
     return out
 
@@ -363,7 +409,7 @@ def extract_packed_response_entropy(
     if vocab_parallel:
         local = _packed_logits_2d(_to_local_logits(logits))
         for rows, _ in _extract_response_rows(
-            local, None, cu, total_lengths, response_lengths, cp_response_index_spans
+            local, None, cu, total_lengths, response_lengths, cp_response_index_spans,
         ):
             out.append(_chunked_entropy(
                 rows, chunk_size,
@@ -375,7 +421,7 @@ def extract_packed_response_entropy(
 
     logits = _packed_logits_2d(logits)
     for rows, _ in _extract_response_rows(
-        logits, None, cu, total_lengths, response_lengths, cp_response_index_spans
+        logits, None, cu, total_lengths, response_lengths, cp_response_index_spans,
     ):
         out.append(_chunked_entropy(
             rows, chunk_size,
@@ -412,7 +458,10 @@ def extract_packed_response_logprobs_and_entropy(
         def op(a, b):
             return _dense_log_probs_and_entropy(_scale_logits_by_temperature(a, temperature), b)
 
-    for rows, tokens in _extract_response_rows(logits, packed_ids, cu_seqlens.tolist(), total_lengths, response_lengths, cp_response_index_spans):
+    for rows, tokens in _extract_response_rows(
+        logits, packed_ids, cu_seqlens.tolist(), total_lengths, response_lengths,
+        cp_response_index_spans,
+    ):
         lp, ent = _chunked_log_probs_and_entropy(rows, tokens, chunk_size, op)
         log_probs.append(lp)
         entropies.append(ent)
@@ -474,7 +523,10 @@ def get_log_probs_and_entropy(args, logits, batch, tp_group, *, with_entropy=Fal
 
     cu = batch["cu_seqlens"]
     packed_ids = batch["packed_ids"]
-    if with_entropy and entropy_requires_grad:
+    sampling_token_ids = batch.get("rollout_top_p_token_ids")
+    sampling_token_offsets = batch.get("rollout_top_p_token_offsets")
+    has_sampling_support = sampling_token_ids is not None or sampling_token_offsets is not None
+    if with_entropy and entropy_requires_grad and not has_sampling_support:
         out["log_probs"], out["entropy"] = extract_packed_response_logprobs_and_entropy(
             logits, packed_ids, cu, total_lengths, response_lengths,
             temperature=temperature, vocab_parallel=vocab_parallel, tp_group=tp_group,
@@ -487,6 +539,9 @@ def get_log_probs_and_entropy(args, logits, batch, tp_group, *, with_entropy=Fal
         temperature=temperature, vocab_parallel=vocab_parallel, tp_group=tp_group,
         cp_response_index_spans=batch.get("cp_response_index_spans"),
         chunk_size=chunk_size,
+        vocab_size=getattr(args, "vocab_size", None),
+        sampling_token_ids=sampling_token_ids,
+        sampling_token_offsets=sampling_token_offsets,
     )
     if with_entropy:
         with torch.set_grad_enabled(entropy_requires_grad):

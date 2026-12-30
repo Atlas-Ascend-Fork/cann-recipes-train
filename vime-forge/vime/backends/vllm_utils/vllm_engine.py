@@ -27,6 +27,7 @@ from vime.ray.ray_actor import RayActor
 from vime.utils import accelerator
 from vime.utils.http_utils import _wrap_ipv6, get_host_info
 from vime.utils.model_config import vllm_model_config_overrides
+from vime.utils.misc import rollout_sampling_is_truncated
 
 logger = logging.getLogger(__name__)
 
@@ -943,7 +944,7 @@ def _compute_server_args(
 
     if args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True
-    if getattr(args, "rollout_top_p", 1.0) != 1.0:
+    if rollout_sampling_is_truncated(args):
         kwargs["return_sampling_mask"] = True
         if getattr(args, "use_score_centering", False):
             kwargs["return_sampling_mask_logprobs"] = True

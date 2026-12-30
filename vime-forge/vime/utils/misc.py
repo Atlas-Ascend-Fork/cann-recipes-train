@@ -139,6 +139,11 @@ def should_run_periodic_action(
     return (step % interval == 0) or (num_rollout_per_epoch is not None and step % num_rollout_per_epoch == 0)
 
 
+def rollout_sampling_is_truncated(args) -> bool:
+    """Whether rollout sampling renormalizes over a strict vocabulary subset."""
+    return args.rollout_top_p != 1.0 or args.rollout_top_k > 0
+
+
 class Box:
     def __init__(self, inner):
         self._inner = inner
