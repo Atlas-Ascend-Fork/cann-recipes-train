@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -2615,6 +2616,14 @@ def vime_validate_args(args):
             if hasattr(args, k):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
+
+    if args.save_hf is not None:
+        hf_checkpoint = Path(args.hf_checkpoint).expanduser().resolve()
+        save_path = Path(args.save_hf).expanduser().resolve()
+        if hf_checkpoint.parent == save_path.parent:
+            raise ValueError(
+                "--hf-checkpoint and --save-hf must not use the same parent directory"
+            )
 
     if args.eval_max_context_len is None:
         logger.info(

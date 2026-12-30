@@ -31,7 +31,6 @@ import re
 
 import torch
 import torch.distributed as dist
-from safetensors.torch import save_file
 from torch.distributed.tensor import DTensor
 from torch_memory_saver import TorchMemorySaver, torch_memory_saver
 from torchtitan.config import apply_overrides, ConfigManager, TORCH_DTYPE_MAP
@@ -52,6 +51,7 @@ from vime.utils.routing_replay import apply_routing_replay_patch
 from . import checkpoint as ckpt
 from ._titan_compat import assert_model_matches_checkpoint, enable_fsdp_gradient_division
 from .data import get_batch, get_packed_lengths, packed_row_alignment, restore_global_response_fields
+from .hf_checkpoint_saver import HFExportError, save_hf_model_to_path
 from .loss import iter_opd_logits, loss_function, loss_function_with_mtp
 from .mtp import build_packed_next_token_labels, resolve_mtp_labels
 from .multimodal import assert_vision_parallelism, vision_input_builder
@@ -59,7 +59,6 @@ from .quantization import apply_training_quantization, validate_quantized_model
 from .update_weight.common import _collect_fsdp_param_dtypes, get_hf_per_tensor
 
 logger = logging.getLogger(__name__)
-
 
 # ---------------------------------------------------------------------------
 # Config
@@ -185,7 +184,6 @@ class TitanEngine:
     def __init__(self, config, *, args, hf_config, model_snapshot_region=None):
         self.args = args
         self.config = config
-        self.hf_config = hf_config
         self.fsdp_param_dtypes = {}
         # The selected torchtitan recipe (--config); also the vision builder registration key.
         self.recipe = args.config
@@ -895,10 +893,16 @@ class TitanEngine:
     # -- checkpoint / weight export -----------------------------------------------------------
 
     def save_hf_model(self, rollout_id: int) -> None:
-        """Export weights in HF safetensors format to args.save_hf.format(rollout_id=...).
+        """Export HF weights to ``args.save_hf.format(rollout_id=rollout_id)``.
 
-        All ranks must call this: get_hf_per_tensor's full_tensor() is an all-gather over the
-        FSDP/TP group. Only rank 0 writes, and a failure is a warning rather than a stop.
+        Use ``--save-hf "/path/hf-{rollout_id}"`` to give each saved rollout its own
+        directory. Reusing a path removes earlier weights before the new export succeeds.
+
+        All ranks must call this method because ``get_hf_per_tensor`` can use collective
+        operations such as ``full_tensor``. Only rank zero writes the HF output directory.
+        Rank-zero conversion and write failures are synchronized as ``HFExportError``
+        and logged without stopping RL training. Tensor iteration and process-group
+        communication failures propagate to the caller.
         """
         args = self.args
         if args.save_hf is None:
@@ -908,32 +912,23 @@ class TitanEngine:
 
         is_rank0 = (not dist.is_initialized()) or dist.get_rank() == 0
         path = args.save_hf.format(rollout_id=rollout_id)
+        # Defer factory construction until save_hf_model_to_path's synchronized collection phase.
 
-        try:
-            tensors = {}
-            for name, tensor in get_hf_per_tensor(
+        def tensor_factory():
+            return get_hf_per_tensor(
                 self.model_parts, self.sd_adapter, self.device,
                 fsdp_param_dtypes=self.fsdp_param_dtypes,
                 parallel_dims=self.parallel_dims,
-            )():
-                # Drain collectives on every rank, but retain full weights only on rank 0's CPU.
-                if is_rank0:
-                    tensor = tensor.detach().cpu().contiguous()
-                    if tensor.dtype in (torch.float4_e2m1fn_x2, torch.float8_e8m0fnu):
-                        tensor = tensor.view(torch.uint8)
-                    tensors[name] = tensor
-                del tensor
+            )()
+
+        try:
+            save_hf_model_to_path(tensor_factory, args.hf_checkpoint, path)
+        except HFExportError as error:
             if is_rank0:
-                os.makedirs(path, exist_ok=True)
-                save_file(
-                    tensors,
-                    os.path.join(path, "model.safetensors"),
-                )
-                self.hf_config.save_pretrained(path)
-                logger.info("torchtitan HF weights saved @ rollout_id=%d -> %s", rollout_id, path)
-        except Exception as e:  # noqa: BLE001
-            if is_rank0:
-                logger.error("Failed to save HF format weights: %s", e)
+                logger.error("Failed to save HF format weights at rollout_id=%d to %s: %s", rollout_id, path, error)
+            return
+        if is_rank0:
+            logger.info("torchtitan HF weights saved @ rollout_id=%d -> %s", rollout_id, path)
 
 
 def _reset_optimizer_states(optimizer):
