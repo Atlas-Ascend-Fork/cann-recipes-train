@@ -50,8 +50,8 @@ def _parallelize_vime_dsv41(model, **kwargs):
     """Validate V4.1's CP backend contract at the model recipe boundary."""
     parallelism = kwargs["parallelism"]
     cp_degree = int(parallelism.context_parallel_degree)
-    if cp_degree > 1:
-        raise ValueError("VIME DeepSeek V4.1 RL currently supports CP=1")
+    if cp_degree > 1 and parallelism.spmd_backend != "spmd_types":
+        raise ValueError("VIME DeepSeek V4.1 CP requires spmd_types")
     return parallelize_deepseek_v4_1(model, **kwargs)
 
 
@@ -59,15 +59,13 @@ def _no_engram_spec(flavor: str):
     spec = model_registry(flavor, moe_comm_backend="deepep")
     for layer in spec.model.layers:
         layer.engram = None
-    # Keep this model-specific contract with the recipe instead of making the
-    # shared VIME engine branch on model_spec.name.
     return replace(spec, parallelize_fn=_parallelize_vime_dsv41)
 
 
 def _vime_rl_config(model_spec) -> Trainer.Config:
     return Trainer.Config(
         model_spec=model_spec,
-        optimizer=_v41_optimizer_config(model_spec),
+        optimizer=replace(_v41_optimizer_config(model_spec), name="Muon"),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=0,
             decay_type="linear",

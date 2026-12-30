@@ -200,12 +200,13 @@ class TitanEngine:
         self.parallel_dims = pd = ParallelDims.from_config(config.parallelism, world_size=args.world_size)
         pd.build_mesh()
         ratios = getattr(model_spec.model, "compress_ratios", None)
-        if ratios is not None:
-            required_alignment = pd.cp * math.lcm(*(ratio for ratio in ratios if ratio > 0))
+        doc_chunk = pd.cp > 1 and config.parallelism.context_parallel_load_balancer == "doc_chunk"
+        if ratios is not None or doc_chunk:
+            required_alignment = pd.cp * math.lcm(*(ratio for ratio in (ratios or ()) if ratio > 0))
             if args.per_sample_alignment % required_alignment:
                 raise ValueError(
                     f"--per-sample-alignment={args.per_sample_alignment} must be a multiple of "
-                    f"{required_alignment} for the model's compression ratios with CP={pd.cp}"
+                    f"{required_alignment} for this model with CP={pd.cp}"
                 )
         logger.info(
             "ParallelDims: dp_shard=%d dp_replicate=%d tp=%d cp=%d pp=%d ep=%d",
@@ -393,10 +394,9 @@ class TitanEngine:
             raise ValueError("--enable-mtp-training and the selected recipe must agree on whether to use MTP")
         backend = config.parallelism.spmd_backend
         if pd.cp > 1:
-            assert config.parallelism.context_parallel_load_balancer is None, (
-                "TorchTitan CP requires context_parallel_load_balancer=None: "
-                "response spans assume contiguous sequence shards."
-            )
+            layout = config.parallelism.context_parallel_load_balancer
+            if layout not in (None, "doc_chunk"):
+                raise ValueError(f"Unsupported VIME CP layout: {layout!r}")
             if (
                 getattr(self.args, "use_routing_replay", False)
                 or getattr(self.args, "use_rollout_routing_replay", False)
@@ -601,6 +601,7 @@ class TitanEngine:
                     num_mtp_layers=self.num_mtp_layers,
                     sequence_padding_multiple=self.sequence_padding_multiple,
                     mm_build=self._mm_build,
+                    cp_load_balancer=self.config.parallelism.context_parallel_load_balancer,
                 )
                 with self.train_context():
                     logits, _, _ = self._forward(batch)
@@ -670,6 +671,7 @@ class TitanEngine:
                 num_mtp_layers=self.num_mtp_layers,
                 sequence_padding_multiple=self.sequence_padding_multiple,
                 mm_build=self._mm_build,
+                cp_load_balancer=self.config.parallelism.context_parallel_load_balancer,
             )
             pg_titan.stamp_coord(args, batch, role=role, rollout_id=rollout_id, step_id=step_id)  # precision-guard
 
@@ -858,7 +860,10 @@ class TitanEngine:
                 from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
 
                 # The indexer scores the packed query rows, including each microbatch's own tail.
-                row_alignment = packed_row_alignment(args, self.parallel_dims, self.sequence_padding_multiple)
+                row_alignment = packed_row_alignment(
+                    args, self.parallel_dims, self.sequence_padding_multiple,
+                    cp_load_balancer=self.config.parallelism.context_parallel_load_balancer,
+                )
                 queries = 0
                 for batch in mbi[mb_offset:mb_offset + step_num_mb]:
                     lengths = [rd["tokens"][i].numel() for i in batch]

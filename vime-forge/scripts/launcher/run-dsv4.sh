@@ -167,6 +167,7 @@ PERF_ARGS=(
    --use-rollout-routing-replay
 )
 if (( CP_DEGREE > 1 )); then
+   PERF_ARGS+=(--parallelism.context_parallel_load_balancer doc_chunk)
    PERF_ARGS+=(--packed-seq-alignment "${PACKED_SEQ_ALIGNMENT:-64}")
 fi
 

@@ -54,6 +54,7 @@ def build_mtp_cp_response_spans(
     cp_rank: int,
     *,
     shift: int = 2,
+    cp_load_balancer=None,
 ):
     """Map packed D=1 MTP source rows to response targets for each sample.
 
@@ -69,6 +70,11 @@ def build_mtp_cp_response_spans(
         raise ValueError(f"sequence length {seq_len} must be divisible by CP degree {cp_degree}")
     if len(response_offsets) > len(seqlens):
         raise ValueError("response offsets cannot exceed sequence lengths")
+
+    if cp_load_balancer == "doc_chunk":
+        return build_cp_response_index_spans(
+            response_offsets, seq_len, cp_degree, cp_rank, doc_lengths=seqlens, shift=shift,
+        )
 
     width = seq_len // cp_degree
     owned_start, owned_end = cp_rank * width, (cp_rank + 1) * width
@@ -94,19 +100,42 @@ def build_mtp_cp_response_spans(
     return result
 
 
-def build_cp_response_index_spans(response_offsets, seq_len: int, cp_degree: int, cp_rank: int):
-    """Build response spans from the contiguous global token range owned by one CP rank."""
+def doc_chunk_ranges(lengths: Sequence[int], cp_degree: int, cp_rank: int) -> list[tuple[int, int, int]]:
+    """Return (global_start, global_end, local_start) in the decoder's document order."""
+    start = 0
+    ranges = []
+    for length in lengths:
+        width = length // cp_degree
+        lo = start + cp_rank * width
+        ranges.append((lo, lo + width, start // cp_degree))
+        start += length
+    return ranges
+
+
+def shard_doc_chunk_rows(packed: torch.Tensor, lengths: Sequence[int], cp_degree: int, cp_rank: int) -> torch.Tensor:
+    """Slice routing rows (including dummy tail) like the model's DocChunkCPLoadBalancer."""
+    ranges = doc_chunk_ranges(lengths, cp_degree, cp_rank)
+    return torch.cat([packed[lo:hi] for lo, hi, _ in ranges], dim=0)
+
+
+def build_cp_response_index_spans(
+    response_offsets, seq_len: int, cp_degree: int, cp_rank: int, *, doc_lengths=None, shift: int = 1,
+):
+    """Map the logit predicting target t (row t-shift) into a CP-local packed row."""
     seq_len, cp_degree, cp_rank = int(seq_len), int(cp_degree), int(cp_rank)
     if cp_degree < 1 or not 0 <= cp_rank < cp_degree:
         raise ValueError("invalid CP degree/rank")
     if seq_len % cp_degree:
         raise ValueError(f"sequence length {seq_len} is not divisible by CP degree {cp_degree}")
     width = seq_len // cp_degree
-    owned_start, owned_end = cp_rank * width, (cp_rank + 1) * width
+    if doc_lengths is None:
+        ranges = [(cp_rank * width, (cp_rank + 1) * width, 0)] * len(response_offsets)
+    else:
+        ranges = doc_chunk_ranges(doc_lengths, cp_degree, cp_rank)[: len(response_offsets)]
     result = []
-    for start, end in response_offsets:
-        overlap_start = max(owned_start, start - 1)
-        overlap_end = min(owned_end, end - 1)
+    for (start, end), (owned_start, owned_end, local_base) in zip(response_offsets, ranges, strict=True):
+        overlap_start = max(owned_start, start - shift)
+        overlap_end = min(owned_end, end - shift)
         if overlap_start >= overlap_end:
             result.append(
                 CPResponseIndexSpan(
@@ -118,8 +147,8 @@ def build_cp_response_index_spans(response_offsets, seq_len: int, cp_degree: int
         else:
             result.append(
                 CPResponseIndexSpan(
-                    local_logit_start=overlap_start - owned_start,
-                    global_target_start=overlap_start + 1,
+                    local_logit_start=local_base + overlap_start - owned_start,
+                    global_target_start=overlap_start + shift,
                     length=overlap_end - overlap_start,
                 )
             )
@@ -391,12 +420,15 @@ def build_packed_microbatch(
     return result
 
 
-def packed_row_alignment(args, parallel_dims, sequence_padding_multiple):
-    # Each contiguous CP shard must satisfy both the model and TP packing requirements.
+def packed_row_alignment(args, parallel_dims, sequence_padding_multiple, *, cp_load_balancer=None):
+    # Each CP shard must satisfy both the model and TP packing requirements.
     tp = max(int(parallel_dims.tp), 1)
-    return max(int(parallel_dims.cp), 1) * math.lcm(
-        sequence_padding_multiple, int(getattr(args, "packed_seq_alignment", 1)) * tp
-    )
+    cp = max(int(parallel_dims.cp), 1)
+    multiple = cp * math.lcm(sequence_padding_multiple, int(getattr(args, "packed_seq_alignment", 1)) * tp)
+    if cp > 1 and cp_load_balancer == "doc_chunk":
+        # The tail is a separate document and needs the same compression alignment.
+        return math.lcm(multiple, args.per_sample_alignment)
+    return multiple
 
 
 def get_batch(
@@ -409,9 +441,10 @@ def get_batch(
     num_mtp_layers: int = 0,
     sequence_padding_multiple: int = 1,
     mm_build=None,
+    cp_load_balancer: str | None = None,
 ) -> dict:
     """Fetch a micro-batch from the iterator then build a packed micro-batch and
-    response metadata for contiguous CP shards.
+    response metadata for contiguous or per-document CP shards.
 
     Required input fields are tokens, total_lengths, response_lengths and loss_masks.
     Optional requested fields are selected with the same sample indices. returns is
@@ -429,7 +462,7 @@ def get_batch(
 
     total_lengths, response_lengths and sample denominators remain global per-sample
     metadata. packed_ids remains available here for global target-to-token lookup.
-    This layout requires context_parallel_load_balancer=None.
+    Use the same CP layout as the model preprocessor.
     BSHD is not supported.
     """
     mtp_enabled = num_mtp_layers > 0
@@ -461,7 +494,9 @@ def get_batch(
         tokens_list,
         device,
         response_lengths=response_lengths,
-        pad_to_multiple=packed_row_alignment(args, parallel_dims, sequence_padding_multiple),
+        pad_to_multiple=packed_row_alignment(
+            args, parallel_dims, sequence_padding_multiple, cp_load_balancer=cp_load_balancer
+        ),
         per_sample_alignment=args.per_sample_alignment,
     )
     batch.update(packed_mb)  # adds packed_ids, cu_seqlens, position_ids, seqlens
@@ -479,10 +514,12 @@ def get_batch(
         cp_rank = cp_mesh.get_local_rank()
         batch["cp_response_index_spans"] = build_cp_response_index_spans(
             packed_mb["response_offsets"], padded_length, cp_size, cp_rank,
+            doc_lengths=packed_mb["seqlens"] if cp_load_balancer == "doc_chunk" else None,
         )
         if mtp_enabled:
             batch["mtp_cp_response_spans"] = build_mtp_cp_response_spans(
                 packed_mb["response_offsets"], packed_mb["seqlens"], padded_length, cp_size, cp_rank,
+                cp_load_balancer=cp_load_balancer,
             )
         batch["local_response_lengths"] = [x.length for x in batch["cp_response_index_spans"]]
         batch["cp_group"] = cp_mesh.get_group()

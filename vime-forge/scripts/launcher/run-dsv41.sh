@@ -42,9 +42,16 @@ RT_ENV+=(
 # configure_run derives 8 training nodes, 8 NPUs per training node and 8 rollout NPUs.
 VLLM_RANKS_PER_ENGINE=${VLLM_RANKS_PER_ENGINE:-${ROLLOUT_GPUS}}
 SEQ_LEN=${SEQ_LEN:-4096}
-MAX_RESPONSE_LEN=${MAX_RESPONSE_LEN:-64}
+MAX_RESPONSE_LEN=${MAX_RESPONSE_LEN:-3072}
 ROLLOUT_BATCH=${ROLLOUT_BATCH:-16}
 N_SAMPLES=${N_SAMPLES:-4}
+CP_DEGREE=${CP_DEGREE:-1}
+ROLLOUT_PCP=${ROLLOUT_PCP:-1}
+
+MAX_TOKENS_PER_GPU=${MAX_TOKENS_PER_GPU:-$(( (SEQ_LEN + CP_DEGREE - 1) / CP_DEGREE ))}
+if (( CP_DEGREE > 1 )); then
+   SPMD_BACKEND=${SPMD_BACKEND:-spmd_types}
+fi
 
 ENABLE_ENGRAM=${ENABLE_ENGRAM:-1}
 DSV41_MODEL=${DSV41_MODEL:-${DSV41_MODEL_PATH:-${VIME_MODEL_ROOT}/DeepSeek-V4.1-Flash-1017}}
@@ -83,10 +90,9 @@ ROLLOUT_ARGS=(
 )
 
 VLLM_ARGS=(
-   --vllm-enforce-eager
-   --no-vllm-enable-prefix-caching
-   --vllm-server-concurrency 8
-   --vllm-max-num-seqs 16
+   --vllm-compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+   --vllm-enable-prefix-caching
+   --vllm-server-concurrency 1024
    --vllm-max-model-len "${SEQ_LEN}"
    --vllm-gpu-memory-utilization 0.8
    --vllm-block-size 128
@@ -97,25 +103,36 @@ VLLM_ARGS=(
    --no-vllm-async-scheduling
    --vllm-quantization deepseek_v4_mxfp4
    --vllm-limit-mm-per-prompt '{"image":0}'
-   --vllm-additional-config '{"rl_config":{"enabled":true},"multistream_engram_overlap":false,"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"multistream_dsv4_dsa_overlap":false,"enable_fused_mc2":0,"enable_force_eplb":false}'
+   --vllm-additional-config '{
+      "multistream_engram_overlap":false,
+      "enable_pcp_o_proj_weight_sharding":false,
+      "enable_pcp_embedding_lmhead_weight_sharding":false
+   }'
 )
 if [[ -n "${VLLM_CONFIG:-}" ]]; then
    VLLM_ARGS+=(--vllm-config "${VLLM_CONFIG}")
 else
-   VLLM_ARGS+=(--vllm-data-parallel-size "${VLLM_RANKS_PER_ENGINE}" --rollout-num-gpus-per-engine "${VLLM_RANKS_PER_ENGINE}")
+   VLLM_ARGS+=(--vllm-data-parallel-size "$((VLLM_RANKS_PER_ENGINE / ROLLOUT_PCP))"
+               --rollout-num-gpus-per-engine "${VLLM_RANKS_PER_ENGINE}")
+   if (( ROLLOUT_PCP > 1 )); then
+      VLLM_ARGS+=(--vllm-prefill-context-parallel-size "$ROLLOUT_PCP")
+   fi
 fi
 add_when ENABLE_ENGRAM 0 VLLM_ARGS -- \
    --vllm-hf-overrides '{"engram_layer_ids":[]}'
 
 PERF_ARGS=(
    --fine-grained-memory-cleanup
-   --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-${SEQ_LEN}}"
+   --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}"
    --parallelism.expert_parallel_degree "${EP_DEGREE:-64}"
-   --parallelism.context_parallel_degree "${CP_DEGREE:-1}"
-   --per-sample-alignment 2
+   --parallelism.context_parallel_degree "${CP_DEGREE}"
+   --per-sample-alignment "$((2 * CP_DEGREE))"
    --parallelism.spmd_backend "${SPMD_BACKEND:-partial_dtensor}"
    --use-rollout-routing-replay
 )
+if (( CP_DEGREE > 1 )); then
+   PERF_ARGS+=(--parallelism.context_parallel_load_balancer doc_chunk)
+fi
 TRAINING_ARGS=(
    --training.seq_len "${SEQ_LEN}"
    --lr_scheduler.decay_type linear

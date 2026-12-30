@@ -57,7 +57,7 @@ from vime.utils.routing_replay import RoutingReplay
 from vime.utils.types import RolloutBatch
 
 from . import checkpoint as ckpt
-from .data import get_data_iterator, log_perf_data, log_rollout_data, packed_row_alignment
+from .data import get_data_iterator, log_perf_data, log_rollout_data, packed_row_alignment, shard_doc_chunk_rows
 from .engine import TitanEngine
 from .loss import compute_advantages_and_returns, get_log_probs_and_entropy
 from .opd import teacher_checkpoint_path, teacher_forward_context
@@ -621,7 +621,7 @@ class TorchTitanTrainRayActor(TrainRayActor):
 
         Each micro-batch stores [total_seq_len, topk], and the hook reshapes it to whatever the
         router returned. The indices are global expert ids, so EP>1 needs nothing here: the
-        dispatcher routes them. Contiguous CP is supported; SP / VPP are out of scope.
+        dispatcher routes them. Both contiguous and doc_chunk CP are supported.
         """
         if "rollout_routed_experts" not in rollout_data:
             raise ValueError(
@@ -641,7 +641,10 @@ class TorchTitanTrainRayActor(TrainRayActor):
 
         num_experts = self.args.num_experts
         pd = self.engine.parallel_dims
-        pad_to_multiple = packed_row_alignment(self.args, pd, self.engine.sequence_padding_multiple)
+        layout = self.engine.config.parallelism.context_parallel_load_balancer if pd.cp > 1 else None
+        pad_to_multiple = packed_row_alignment(
+            self.args, pd, self.engine.sequence_padding_multiple, cp_load_balancer=layout
+        )
 
         def pad_func(experts, pad):
             """Pad routing with ``arange % num_experts``: spreading the pad tokens over valid
@@ -676,14 +679,21 @@ class TorchTitanTrainRayActor(TrainRayActor):
             tail_pad = (-packed.shape[0]) % pad_to_multiple
             packed = pad_func(packed, tail_pad)
 
-            if pd.cp > 1:
+            if layout == "doc_chunk":
+                lengths = [doc.size(0) for doc in padded]
+                if tail_pad:
+                    lengths.append(tail_pad)
+                packed = shard_doc_chunk_rows(
+                    packed, lengths, pd.cp, pd.get_mesh("cp").get_local_rank()
+                )
+            elif pd.cp > 1:
                 from torchtitan.distributed.context_parallel import cp_shard
 
                 (packed,), _ = cp_shard(
                     pd.get_mesh("cp"),
                     (packed.to(self.engine.device).unsqueeze(0),),
                     None,
-                    load_balancer_type=self.engine.config.parallelism.context_parallel_load_balancer,
+                    load_balancer_type=layout,
                     input_seq_dim=1,
                 )
                 packed = packed.squeeze(0)
