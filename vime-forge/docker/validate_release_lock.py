@@ -36,19 +36,27 @@ components = lock["components"]
 assignments = []
 for name in (*mapping.values(), "torchtitan", "sgl_kernel_npu", "ops_transformer", "ops_nn"):
     component = components[name]
-    repo = component["repo"]
-    commit = component.get("commit", "")
-    ref = component.get("ref", "")
+    if name in ("ops_transformer", "ops_nn"):
+        repo_url = f"https://gitcode.com/cann/{name.replace('_', '-')}"
+        pr = component.get("pr", "")
+        match = re.fullmatch(rf"{re.escape(repo_url)}/pull/([1-9][0-9]*)", pr)
+        if not match:
+            raise ValueError(f"invalid GitCode PR for {name}: {pr}")
+        repo = f"{repo_url}.git"
+        ref = f"refs/merge-requests/{match.group(1)}/head"
+        commit = ""
+    else:
+        repo = component["repo"]
+        commit = component.get("commit", "")
+        ref = component.get("ref", "")
+        if name in mapping.values() and not commit:
+            raise ValueError(f"missing required component commit: {name}")
+        if not commit and not re.fullmatch(r"refs/tags/[A-Za-z0-9_.-]+", ref):
+            raise ValueError(f"expected an explicit tag ref for {name}: {ref}")
     if not isinstance(repo, str) or not repo.startswith("https://") or any(c.isspace() for c in repo):
         raise ValueError(f"invalid repository URL for {name}: {repo}")
     if commit and not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError(f"invalid component commit for {name}: {commit}")
-    if (name in mapping.values() or name in ("ops_transformer", "ops_nn")) and not commit:
-        raise ValueError(f"missing required component commit: {name}")
-    if not commit and not re.fullmatch(r"refs/tags/[A-Za-z0-9_.-]+", ref):
-        raise ValueError(f"expected an explicit tag ref for {name}: {ref}")
-    # Commit-pinned components ignore informational branch names. Tag-only
-    # components fetch the exact tag, never a branch with the same short name.
     for suffix, value in (("REPO", repo), ("COMMIT", commit), ("REF", commit or ref)):
         assignments.append(f"{name.upper()}_{suffix}={shlex.quote(value)}\n")
 

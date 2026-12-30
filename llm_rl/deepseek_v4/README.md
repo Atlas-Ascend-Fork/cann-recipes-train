@@ -37,12 +37,12 @@ npu-smi info   # 检查设备、驱动及固件状态
 
 ### 2.1.1 获取镜像
 
-本节使用 ARM 镜像 `ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_20261226`。如果无法访问[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261226.tar)，请按第 2.1.2 节自行构建。
+本节使用 ARM 镜像 `ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_20261230`。如果无法访问[950DT ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261230.tar)，请按第 2.1.2 节自行构建。
 
 若已下载镜像包，将其上传到 950 服务器的每个节点，并在每个节点执行：
 
 ```bash
-docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261226.tar
+docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261230.tar
 ```
 
 ### 2.1.2 从 Dockerfile 构建镜像
@@ -57,12 +57,13 @@ docker load -i ascend_rl_cann9.3.0_dsv4_aarch_950_image_master_20261226.tar
 cd ${HOME_PATH}/cann-recipes-train
 
 docker build \
+  --build-arg OPS_PR_CACHE_KEY="$(date +%s)" \
   -f vime-forge/docker/Dockerfile.npu.rl \
   -t ascend_rl_cann9.3.0_dsv4_aarch_950_image:master_$(date +%Y%m%d) \
   .
 ```
 
-构建过程会选择对应架构的 CANN 安装包、Torch 软件包，并从固定 commit 拉取源码、应用 `vime-forge/docker/npu_patch` 下的 patch。因此构建耗时较长，且需要外网或对应的内部镜像代理。构建失败时可增加 `--progress=plain` 查看完整日志。
+`indexer_quant_cache` 和 `dynamic_mx_quant_group` 按 [release-lock.yaml](../../vime-forge/docker/release-lock.yaml) 中的官方 PR 链接拉取当前 HEAD。直接构建时，上述 `OPS_PR_CACHE_KEY` 参数会刷新源码下载层。一键构建脚本会自动检查 PR 的 HEAD，未变化时可复用缓存。其他组件仍按指定的 commit 或 tag 拉取，构建时会应用 `vime-forge/docker/npu_patch` 下的补丁。构建需要外网或对应的内部镜像代理。构建失败时可增加 `--progress=plain` 查看完整日志。
 
 #### 一键构建并压平镜像
 
@@ -102,7 +103,7 @@ bash vime-forge/docker/build-flat-image.sh \
 
 ### 2.2 启动容器
 
-在各个节点上通过如下脚本拉起容器，默认容器名为`ascend_rl`。请将权重路径和源码路径挂载到容器中。以下命令默认使用当天构建的镜像。若使用第 2.1.1 节的预构建镜像或其他日期构建的镜像，请将 `$(date +%Y%m%d)` 替换为镜像标签中的实际日期（例如 `20261226`）。
+在各个节点上通过如下脚本拉起容器，默认容器名为`ascend_rl`。请将权重路径和源码路径挂载到容器中。以下命令默认使用当天构建的镜像。若使用第 2.1.1 节的预构建镜像或其他日期构建的镜像，请将 `$(date +%Y%m%d)` 替换为镜像标签中的实际日期（例如 `20261230`）。
 
 ```bash
 docker run -u root -itd --ulimit nproc=65535:65535 --ipc=host \

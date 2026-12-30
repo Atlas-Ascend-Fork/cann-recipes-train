@@ -40,7 +40,27 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-docker build -f "$SCRIPT_DIR/Dockerfile.npu.rl" -t "$BUILD_IMAGE" "$@" "$REPO_ROOT"
+# Docker cannot detect changes to PR heads fetched inside a RUN instruction.
+# If the host cannot resolve a head, let Docker fetch it without a stale cache.
+operator_pr_cache_key() {
+    local key url head heads=""
+    while read -r key url; do
+        [[ "$key" == "pr:" ]] || continue
+        [[ "$url" =~ ^(https://gitcode\.com/cann/ops-(nn|transformer))/pull/([0-9]+)$ ]] || return 1
+        head=$(GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code "${BASH_REMATCH[1]}.git" \
+            "refs/merge-requests/${BASH_REMATCH[3]}/head") || return 1
+        heads+="${head%%[[:space:]]*}"
+    done < "$SCRIPT_DIR/release-lock.yaml"
+    [[ -n "$heads" ]] || return 1
+    printf '%s' "$heads"
+}
+
+if ! pr_cache_key=$(operator_pr_cache_key); then
+    echo 'Could not resolve operator PR heads locally. Refreshing the source layer.' >&2
+    pr_cache_key=$(date +%s)
+fi
+docker build -f "$SCRIPT_DIR/Dockerfile.npu.rl" -t "$BUILD_IMAGE" \
+    --build-arg "OPS_PR_CACHE_KEY=$pr_cache_key" "$@" "$REPO_ROOT"
 SOURCE_ID=$(docker image inspect --format '{{.Id}}' "$BUILD_IMAGE")
 docker image inspect "$SOURCE_ID" > "$ARTIFACT_DIR/source-image.json"
 

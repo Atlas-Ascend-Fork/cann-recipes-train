@@ -83,6 +83,8 @@ COPY vime-forge/docker/npu_patch/ /app/npu_patch/
 RUN python3 -m pip install PyYAML && \
     python3 /app/vime-forge/docker/validate_release_lock.py
 
+# Refresh the source layer when either operator PR changes.
+ARG OPS_PR_CACHE_KEY
 RUN set -eux; \
     source /app/patch-commits.env; \
     rm -rf /app/vllm /app/vllm-ascend /app/vllm-router /app/torchtitan /app/torchtitan-npu; \
@@ -111,8 +113,8 @@ RUN set -eux; \
     fetch_source /app/torchtitan "${TORCHTITAN_REPO}" "${TORCHTITAN_REF}" "${TORCHTITAN_COMMIT}"; \
     fetch_source /app/torchtitan-npu "${TORCHTITAN_NPU_REPO}" "${TORCHTITAN_NPU_REF}" "${TORCHTITAN_NPU_COMMIT}"; \
     fetch_source /tmp/sgl-kernel-npu "${SGL_KERNEL_NPU_REPO}" "${SGL_KERNEL_NPU_REF}" "${SGL_KERNEL_NPU_COMMIT}"; \
-    fetch_source /tmp/ops-transformer-pr15719 "${OPS_TRANSFORMER_REPO}" "${OPS_TRANSFORMER_REF}" "${OPS_TRANSFORMER_COMMIT}"; \
-    fetch_source /tmp/ops-nn-pr21182 "${OPS_NN_REPO}" "${OPS_NN_REF}" "${OPS_NN_COMMIT}"; \
+    fetch_source /tmp/ops-transformer-pr "${OPS_TRANSFORMER_REPO}" "${OPS_TRANSFORMER_REF}" "${OPS_TRANSFORMER_COMMIT}"; \
+    fetch_source /tmp/ops-nn-pr "${OPS_NN_REPO}" "${OPS_NN_REF}" "${OPS_NN_COMMIT}"; \
     for repo in vllm vllm-ascend vllm-router torchtitan torchtitan-npu; do \
       git -C /app/${repo} submodule update --init --recursive; \
     done
@@ -173,50 +175,50 @@ RUN set -eux; \
 
 RUN set -eux; \
     source /usr/local/Ascend/cann/set_env.sh; \
-    cd /tmp/ops-transformer-pr15719; \
+    cd /tmp/ops-transformer-pr; \
     bash build.sh --pkg --ops=indexer_quant_cache --soc=ascend950 --vendor_name=indexer_scale_alg -j4
 
 RUN set -eux; \
     mkdir -p /opt/ascend-custom-ops; \
     source /usr/local/Ascend/cann/set_env.sh; \
     ARCH=$(cat /etc/vime_target_arch); \
-    bash /tmp/ops-transformer-pr15719/build_out/cann-ops-transformer-indexer_scale_alg_linux-"${ARCH}".run --install-path=/opt/ascend-custom-ops; \
+    bash /tmp/ops-transformer-pr/build_out/cann-ops-transformer-indexer_scale_alg_linux-"${ARCH}".run --install-path=/opt/ascend-custom-ops; \
     test -d /opt/ascend-custom-ops/vendors/indexer_scale_alg_transformer/op_api/lib
 
 RUN set -eux; \
     source /usr/local/Ascend/cann/set_env.sh; \
-    cd /tmp/ops-transformer-pr15719; \
+    cd /tmp/ops-transformer-pr; \
     bash build.sh --torch_extension --ops=indexer_quant_cache --vendor_name=indexer_scale_alg
 
 RUN set -eux; \
-    python3 -m pip install --force-reinstall --no-deps /tmp/ops-transformer-pr15719/build_out/cann_ops_transformer_indexer_scale_alg-*.whl; \
-    rm -rf /tmp/ops-transformer-pr15719
+    python3 -m pip install --force-reinstall --no-deps /tmp/ops-transformer-pr/build_out/cann_ops_transformer_indexer_scale_alg-*.whl; \
+    rm -rf /tmp/ops-transformer-pr
 
 ENV ASCEND_CUSTOM_OPP_PATH=/opt/ascend-custom-ops/vendors/indexer_scale_alg_transformer${ASCEND_CUSTOM_OPP_PATH:+:${ASCEND_CUSTOM_OPP_PATH}} \
     LD_LIBRARY_PATH=/opt/ascend-custom-ops/vendors/indexer_scale_alg_transformer/op_api/lib/${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
 
-# Build the dynamic_mx_quant_group package from the PR 21182 ops-nn fork.
+# Build dynamic_mx_quant_group from the ops-nn PR.
 # Keep compilation, wheel build and installation separate, matching indexer_quant_cache.
 RUN set -eux; \
     source /usr/local/Ascend/cann/set_env.sh; \
-    cd /tmp/ops-nn-pr21182; \
+    cd /tmp/ops-nn-pr; \
     bash build.sh --pkg --experimental --ops=dynamic_mx_quant_group --soc=ascend950 --vendor_name=mx_quant_group -j4
 
 RUN set -eux; \
     mkdir -p /opt/ascend-custom-ops; \
     source /usr/local/Ascend/cann/set_env.sh; \
     ARCH=$(cat /etc/vime_target_arch); \
-    bash /tmp/ops-nn-pr21182/build_out/cann-ops-nn-mx_quant_group_linux-"${ARCH}".run --install-path=/opt/ascend-custom-ops; \
+    bash /tmp/ops-nn-pr/build_out/cann-ops-nn-mx_quant_group_linux-"${ARCH}".run --install-path=/opt/ascend-custom-ops; \
     test -d /opt/ascend-custom-ops/vendors/mx_quant_group_nn/op_api/lib
 
 RUN set -eux; \
     source /usr/local/Ascend/cann/set_env.sh; \
-    cd /tmp/ops-nn-pr21182; \
+    cd /tmp/ops-nn-pr; \
     bash build.sh --torch_extension --experimental --ops=dynamic_mx_quant_group --vendor_name=mx_quant_group
 
 RUN set -eux; \
-    python3 -m pip install --force-reinstall --no-deps /tmp/ops-nn-pr21182/build_out/cann_ops_nn_mx_quant_group-*.whl; \
-    rm -rf /tmp/ops-nn-pr21182
+    python3 -m pip install --force-reinstall --no-deps /tmp/ops-nn-pr/build_out/cann_ops_nn_mx_quant_group-*.whl; \
+    rm -rf /tmp/ops-nn-pr
 
 ENV ASCEND_CUSTOM_OPP_PATH=/opt/ascend-custom-ops/vendors/mx_quant_group_nn${ASCEND_CUSTOM_OPP_PATH:+:${ASCEND_CUSTOM_OPP_PATH}} \
     LD_LIBRARY_PATH=/opt/ascend-custom-ops/vendors/mx_quant_group_nn/op_api/lib/${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
