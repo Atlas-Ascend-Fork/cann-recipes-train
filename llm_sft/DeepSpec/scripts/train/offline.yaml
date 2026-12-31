@@ -1,22 +1,39 @@
-# Common launcher defaults for offline training. Runtime-derived values such
-# as experiment name and checkpoint interval are computed by train.sh.
-config_path: config/dspark/dspark_deepseek_v4_flash.py
-target_model_path: /path/to/deepseek_v4_int8_w8a8
-target_cache_dir: /path/to/deepseek_v4_target_cache
-data_source: static
-global_batch_size: 512
-num_train_epochs: 10
-data_max_length: 4096
-validation_fraction: 0.1
-target_layer_ids: [40, 41, 42]
-num_workers: 4
-n_routed_experts: null
-tau_loss_alpha: null
-sharding_strategy: full_shard
-logging_steps: 10
-base_tb_dir: /workspace/tensorboard
-base_ckpt_dir: /workspace/checkpoints
+# Launcher configuration for offline training.
+# Runtime fields consumed by train.sh:
+#   required: ascend_rt_visible_devices, master_addr, master_port,
+#             pytorch_npu_alloc_conf, config_path
+#   optional: enable_profile (default false)
+# Fields under model/train/data/logging and exp_name are passed to the Python
+# training config as --opts.
+# Usage:
+#   CONFIG_YAML=scripts/train/offline.yaml bash scripts/train/train.sh
+enable_profile: false
+ascend_rt_visible_devices: 0,1,2,3,4,5,6,7
 master_addr: 127.0.0.1
 master_port: 29500
-ascend_rt_visible_devices: 0,1,2,3,4,5,6,7
 pytorch_npu_alloc_conf: expandable_segments:True
+
+config_path: config/dspark/dspark_deepseek_v4_flash.py
+
+model:
+  # If overridden with a local directory, keep this identical to the path
+  # used by prepare_target_cache.py.
+  target_model_name_or_path: deepseek-ai/DeepSeek-V4-Flash
+  target_layer_ids: [40, 41, 42]
+
+train:
+  global_batch_size: 512
+  num_train_epochs: 10
+  sharding_strategy: full_shard
+
+data:
+  source: static
+  target_cache_path: /path/to/deepseek_v4_target_cache
+  max_length: 4096
+  validation_fraction: 0.1
+  num_workers: 4
+
+logging:
+  logging_steps: 10
+  checkpointing_steps: 3000
+  experiment_root: /workspace/deepspec_runs

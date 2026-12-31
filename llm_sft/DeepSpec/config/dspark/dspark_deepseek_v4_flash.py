@@ -1,4 +1,5 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+# Copyright (c) 2026 The DeepSpec Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -22,9 +23,13 @@ Data preparation::
         --output-dir <target_cache_dir> \\
         --local-batch-size 16
 
+If the target model path is overridden with a local directory, prepare and
+training must use exactly the same string, for example:
+    --opts model.target_model_name_or_path=/path/to/deepseek_v4_int8_w8a8
+
 Training::
 
-    bash scripts/train/train.sh  # after setting config_path / target_cache_dir
+    CONFIG_YAML=scripts/train/offline.yaml bash scripts/train/train.sh
 
 The draft model follows the Ascend DSpark inference recipe for
 DeepSeek-V4-Flash-DSpark: block size 5, 3 draft stages, Shared-KV/MQA
@@ -38,16 +43,7 @@ inference side.  The model's final ``last_hidden_state`` serves as the
 verifier target for L1 loss and confidence head supervision.
 """
 
-import os
-
 from deepspec.trainer import DeepSeekV4DSparkTrainer
-
-BASE_TB_DIR = os.path.expanduser(
-    os.environ.get("BASE_TB_DIR", "~/tensorboard")
-)
-BASE_CKPT_DIR = os.path.expanduser(
-    os.environ.get("BASE_CKPT_DIR", "~/checkpoints")
-)
 
 project_name = "deepspec"
 exp_name = "dspark_block5_deepseek_v4_flash"
@@ -55,9 +51,7 @@ seed = 42
 
 model = dict(
     # ---- Target model ----
-    target_model_name_or_path=os.environ.get(
-        "TARGET_MODEL_PATH", "deepseek-ai/DeepSeek-V4-Flash"
-    ),
+    target_model_name_or_path="deepseek-ai/DeepSeek-V4-Flash",
 
     # ---- DSpark block drafting ----
     block_size=5,
@@ -114,6 +108,7 @@ train = dict(
 logging = dict(
     logging_steps=10,
     checkpointing_steps=3000,
+    experiment_root="~/deepspec_runs",
 )
 
 data = dict(
@@ -126,14 +121,4 @@ data = dict(
 
 
 def finalize_cfg(cfg):
-    logging_cfg = dict(cfg["logging"])
-    project_name_str = str(cfg["project_name"])
-    exp_name_str = str(cfg["exp_name"])
-    logging_cfg["checkpoint_dir"] = os.path.join(
-        BASE_CKPT_DIR, project_name_str, exp_name_str
-    )
-    logging_cfg["tensorboard_dir"] = os.path.join(
-        BASE_TB_DIR, project_name_str, exp_name_str
-    )
-    cfg["logging"] = logging_cfg
     return cfg

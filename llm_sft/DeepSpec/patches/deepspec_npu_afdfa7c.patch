@@ -15,10 +15,10 @@ index 2c903a6..8617e23 100644
 +checkpoints/
 +*.log
 diff --git a/deepspec/data/cuda_prefetcher.py b/deepspec/data/cuda_prefetcher.py
-index 69eac90..20e36c6 100644
+index 69eac90..e7aeb27 100644
 --- a/deepspec/data/cuda_prefetcher.py
 +++ b/deepspec/data/cuda_prefetcher.py
-@@ -2,6 +2,8 @@ from threading import Thread
+@@ -2,8 +2,12 @@ from threading import Thread
  
  import torch
  
@@ -26,8 +26,12 @@ index 69eac90..20e36c6 100644
 +
  
  def move_batch_to_device(batch, device):
++    if batch is None:
++        return None
      moved = {key: value.to(device, non_blocking=True) for key, value in batch.items()}
-@@ -14,15 +16,26 @@ def move_batch_to_device(batch, device):
+     # Embedding lookup requires int64; cast on GPU to avoid bloating CPU-to-GPU transfer.
+     if moved["input_ids"].dtype != torch.long:
+@@ -14,15 +18,26 @@ def move_batch_to_device(batch, device):
  class CUDAPrefetcher:
      """Overlaps DataLoader iteration and H2D transfer with compute.
  
@@ -58,7 +62,7 @@ index 69eac90..20e36c6 100644
  
      def __iter__(self):
          self._iter = iter(self.dataloader)
-@@ -40,9 +53,20 @@ class CUDAPrefetcher:
+@@ -40,9 +55,20 @@ class CUDAPrefetcher:
          except StopIteration:
              self._done = True
              return
@@ -80,7 +84,7 @@ index 69eac90..20e36c6 100644
      def __next__(self):
          # Join the background thread kicked off in the previous __next__.
          if self._thread is not None:
-@@ -53,7 +77,7 @@ class CUDAPrefetcher:
+@@ -53,19 +79,19 @@ class CUDAPrefetcher:
              raise StopIteration
  
          # Make the compute stream wait until the side-stream H2D is complete.
@@ -89,9 +93,13 @@ index 69eac90..20e36c6 100644
          current.wait_stream(self.stream)
          batch = self._gpu_batch
  
-@@ -62,12 +86,11 @@ class CUDAPrefetcher:
-         for value in batch.values():
-             value.record_stream(current)
+         # Prevent the caching allocator from recycling these tensors before
+         # the compute stream is done with them.
+-        for value in batch.values():
+-            value.record_stream(current)
++        if batch is not None:
++            for value in batch.values():
++                value.record_stream(current)
  
 -        # Kick off the next fetch and H2D in a background thread so it
 -        # overlaps with compute on the batch we are about to return.
@@ -103,10 +111,6 @@ index 69eac90..20e36c6 100644
  
          return batch
  
-     def __len__(self):
--        return len(self.dataloader)
-+        return len(self.dataloader)
-\ No newline at end of file
 diff --git a/deepspec/data/parser.py b/deepspec/data/parser.py
 index e7828dc..08192a5 100644
 --- a/deepspec/data/parser.py
@@ -170,30 +174,20 @@ index e7828dc..08192a5 100644
      assert "conversations" in record, "Expected `conversations` field for JSONL records."
      return parser.parse(
 diff --git a/deepspec/data/target_cache_dataset.py b/deepspec/data/target_cache_dataset.py
-index d6e7b98..e546133 100644
+index d6e7b98..8ccae61 100644
 --- a/deepspec/data/target_cache_dataset.py
 +++ b/deepspec/data/target_cache_dataset.py
-@@ -200,7 +200,7 @@ def validate_target_cache_manifest(*, cache_dir: str, manifest):
-     )
+@@ -858,6 +858,10 @@ class ConversationCollator:
  
- 
--def validate_train_cache(*, train_dataset, draft_model, target_model_name_or_path):
-+def validate_train_cache(*, train_dataset, draft_model, target_model_name_or_path=None):
-     manifest = train_dataset.manifest
-     expected_layer_ids = [int(layer_id) for layer_id in draft_model.target_layer_ids]
-     assert [int(layer_id) for layer_id in manifest["target_layer_ids"]] == expected_layer_ids, (
-@@ -211,11 +211,6 @@ def validate_train_cache(*, train_dataset, draft_model, target_model_name_or_pat
-         "Target cache hidden_size does not match draft model hidden size: "
-         f"{manifest['hidden_size']} != {draft_model.config.hidden_size}"
-     )
--    cache_target_model_name = manifest["target_model_name_or_path"]
--    assert str(cache_target_model_name) == str(target_model_name_or_path), (
--        "Target cache target_model_name_or_path does not match training config: "
--        f"{cache_target_model_name} != {target_model_name_or_path}"
--    )
- 
- 
- def _tensor_to_bytes(tensor: torch.Tensor, dtype: torch.dtype):
+ class CacheCollator:
+     def __call__(self, features: List[Dict]):
++        # A partial local batch would give distributed ranks different batch
++        # sizes. Let the trainer coordinate a global skip instead.
++        if any(item is None for item in features):
++            return None
+         batch = {}
+         for key in ("input_ids", "loss_mask"):
+             batch[key] = _pad_1d_batch(features, key)
 diff --git a/deepspec/eval/__init__.py b/deepspec/eval/__init__.py
 index 8eaead3..f80f5b1 100644
 --- a/deepspec/eval/__init__.py
@@ -578,7 +572,7 @@ index 76d908a..e838a52 100644
      "AcceptRatePredictor",
      "extract_context_feature",
 diff --git a/deepspec/modeling/dspark/loss.py b/deepspec/modeling/dspark/loss.py
-index 88dd56b..7d71630 100644
+index 88dd56b..eab53f5 100644
 --- a/deepspec/modeling/dspark/loss.py
 +++ b/deepspec/modeling/dspark/loss.py
 @@ -14,7 +14,12 @@ def _all_reduce_loss_denominators(
@@ -614,7 +608,7 @@ index 88dd56b..7d71630 100644
 +    valid_mask = outputs.eval_mask.to(torch.float32)
 +    valid_blocks = outputs.block_keep_mask & outputs.eval_mask.any(dim=-1)
 +    block_weights = valid_blocks.to(torch.float32)
-+    tau_sum, pos_accept_sums = _compute_local_probabilistic_stats(
++    accept_length_sum, pos_accept_sums = _compute_local_probabilistic_stats(
 +        outputs=outputs,
 +        accept_rate_3d=accept_rate_3d,
 +        valid_block_weights=block_weights,
@@ -623,7 +617,7 @@ index 88dd56b..7d71630 100644
 +        f"accept_rate@{pos_idx}": (pos_accept_sums[pos_idx], valid_mask[..., pos_idx].sum())
 +        for pos_idx in range(accept_rate_3d.shape[-1])
 +    }
-+    stats["tau"] = (tau_sum, block_weights.sum())
++    stats["accept_length"] = (accept_length_sum, block_weights.sum())
 +    return stats
 +
 +
@@ -934,29 +928,30 @@ index 5ed28b0..83f8c03 100644
      "Gemma4DSparkTrainer",
      "Qwen3Eagle3Trainer",
 diff --git a/deepspec/trainer/base_trainer.py b/deepspec/trainer/base_trainer.py
-index 6b2eef1..7c7ea4d 100644
+index 6b2eef1..4fd0cce 100644
 --- a/deepspec/trainer/base_trainer.py
 +++ b/deepspec/trainer/base_trainer.py
-@@ -1,4 +1,4 @@
+@@ -1,26 +1,39 @@
 -from contextlib import nullcontext
 +import gc
  import math
  import os
  
-@@ -7,20 +7,33 @@ import torch.distributed as dist
+ import torch
+ import torch.distributed as dist
  from torch.distributed.device_mesh import init_device_mesh
- from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
++from torch.distributed.fsdp import (
++    BackwardPrefetch,
++    FullyShardedDataParallel as FSDP,
++)
  from torch.distributed.fsdp import MixedPrecision, ShardingStrategy
--from torch.utils.data import DataLoader
 +from torch.distributed.fsdp.wrap import ModuleWrapPolicy
-+from torch.utils.data import DataLoader, Subset
+ from torch.utils.data import DataLoader
  from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
  
 -from deepspec.data import CacheDataset, validate_train_cache
-+from deepspec.data import (
-+    CacheDataset,
-+    validate_train_cache,
-+)
++from deepspec.data import build_data_source
  from deepspec.data.cuda_prefetcher import CUDAPrefetcher
  from deepspec.utils import (
      BF16Optimizer,
@@ -1023,13 +1018,17 @@ index 6b2eef1..7c7ea4d 100644
          self.precision_dtype = _PRECISION_DTYPES[self.args.train.precision]
          self.checkpoint_dir_root = self.args.logging.checkpoint_dir
          self.resume_checkpoint_dir = discover_latest_checkpoint(
-@@ -159,6 +180,19 @@ class BaseTrainer:
+@@ -158,6 +179,22 @@ class BaseTrainer:
+         )
          self.suspend_controller = SuspendController(device=self.device)
          self.next_micro_step = 0
- 
++        self.consumed_micro_batches = 0
++
 +        # prof
 +        self.enable_profiler = os.getenv("ENABLE_PROFILE", "False") == "True"
-+        self.output_path = os.path.join(os.getenv("WORK_DIR", "."), os.getenv("RES_PATH", ""))
++        self.output_path = self.args.logging.log_dir or os.path.join(
++            os.getenv("WORK_DIR", "."), os.getenv("RES_PATH", "")
++        )
 +        self.profiler = ProfilerManager(self.enable_profiler, self.output_path)
 +        self.training_profiler = TrainingProfilerManager(
 +            self.args.train.npu_profiling,
@@ -1039,11 +1038,10 @@ index 6b2eef1..7c7ea4d 100644
 +            experiment_name=self.args.exp_name,
 +            device_type=device_type(),
 +        )
-+
+ 
          if is_global_main_process(): ensure_dir(self.checkpoint_dir_root)
          training_logger.init(
-             logging_steps=int(self.args.logging.logging_steps),
-@@ -175,16 +209,46 @@ class BaseTrainer:
+@@ -175,17 +212,43 @@ class BaseTrainer:
                  global_rank=self.global_rank,
              )
          self.model = self.draft_model
@@ -1052,12 +1050,6 @@ index 6b2eef1..7c7ea4d 100644
              print_on_local_main("Compiling training model with torch.compile...")
              self.model = torch.compile(self.model, dynamic=True)
 -        self.model = self._wrap_with_fsdp(self.model)
--
--        self.train_dataset = CacheDataset(cache_dir=self.args.data.target_cache_path)
--        validate_train_cache(
--            train_dataset=self.train_dataset,
--            draft_model=self.draft_model,
--            target_model_name_or_path=self.args.model.target_model_name_or_path,
 +        elif self.args.train.torch_compile:
 +            print_on_local_main(
 +                "torch.compile is not yet supported on NPU — skipping compilation."
@@ -1083,32 +1075,40 @@ index 6b2eef1..7c7ea4d 100644
 +            )
 +        else:
 +            print_on_local_main("Single-device — skipping FSDP wrap.")
-+
-+        dataset = self._build_train_dataset()
-+        validation_fraction = float(getattr(self.args.data, "validation_fraction", 0.1))
-+        if not 0.0 <= validation_fraction < 1.0:
-+            raise ValueError("data.validation_fraction must be in [0, 1)")
-+        split = int(len(dataset) * (1.0 - validation_fraction))
-+        split = max(1, min(split, len(dataset)))
-+        generator = torch.Generator().manual_seed(int(getattr(self.args, "seed", 42)))
-+        indices = torch.randperm(len(dataset), generator=generator).tolist()
-+        self.train_dataset = Subset(dataset, indices[:split])
-+        self.validation_dataset = (
-+            Subset(dataset, indices[split:]) if split < len(dataset) else None
+ 
+-        self.train_dataset = CacheDataset(cache_dir=self.args.data.target_cache_path)
+-        validate_train_cache(
+-            train_dataset=self.train_dataset,
+-            draft_model=self.draft_model,
+-            target_model_name_or_path=self.args.model.target_model_name_or_path,
++        self.data_source = build_data_source(
++            self.args,
++            self.draft_model,
++            self.tokenizer,
++            collator_cls=self.data_collator_cls,
          )
++        self.train_dataset = self.data_source.train_dataset
++        self.validation_dataset = self.data_source.validation_dataset
  
          (
-@@ -210,6 +274,9 @@ class BaseTrainer:
+             self.gradient_accumulation_steps,
+@@ -210,6 +273,7 @@ class BaseTrainer:
              total_steps=self.max_train_steps,
              warmup_ratio=float(self.args.train.warmup_ratio),
              weight_decay=float(self.args.train.weight_decay),
-+            cpu_offload=bool(
-+                getattr(self.args.train, "optimizer_cpu_offload", False)
-+            ),
++            cpu_offload=bool(self.args.train.optimizer_cpu_offload),
          )
          if self.resume_checkpoint_dir is not None:
              resume_state = load_training_state(
-@@ -238,6 +305,9 @@ class BaseTrainer:
+@@ -222,6 +286,7 @@ class BaseTrainer:
+                 micro_batches_per_epoch=self.micro_batches_per_epoch,
+             )
+             self.next_micro_step = resume_state.next_micro_step
++            self.consumed_micro_batches = resume_state.consumed_micro_batches
+         else:
+             print_on_local_main("Training from scratch.")
+         self.info_board()
+@@ -238,6 +303,9 @@ class BaseTrainer:
          print_on_local_main(f"  Local batch size = {self.args.train.local_batch_size}")
          print_on_local_main(f"  Global batch size = {self.args.train.global_batch_size}")
          print_on_local_main(f"  Gradient accumulation steps = {self.gradient_accumulation_steps}")
@@ -1118,7 +1118,7 @@ index 6b2eef1..7c7ea4d 100644
          print_on_local_main(f"  Steps per epoch = {self.steps_per_epoch}")
          print_on_local_main(f"  Max train steps = {self.max_train_steps}")
  
-@@ -277,14 +347,84 @@ class BaseTrainer:
+@@ -277,14 +345,95 @@ class BaseTrainer:
      def _build_draft_model(self, *, target_config, model_args):
          raise NotImplementedError
  
@@ -1134,6 +1134,17 @@ index 6b2eef1..7c7ea4d 100644
              precision_dtype=self.precision_dtype,
              world_size=self.world_size,
          )
++        prefetch = str(self.args.train.fsdp_backward_prefetch).lower()
++        modes = {
++            "none": None,
++            "backward_pre": BackwardPrefetch.BACKWARD_PRE,
++            "backward_post": BackwardPrefetch.BACKWARD_POST,
++        }
++        if prefetch not in modes:
++            raise ValueError(
++                f"Unknown train.fsdp_backward_prefetch={prefetch!r}"
++            )
++        fsdp_kwargs["backward_prefetch"] = modes[prefetch]
 +        fsdp_kwargs["device_id"] = self.device
 +        auto_wrap_classes = set(self._fsdp_auto_wrap_classes())
 +        if auto_wrap_classes:
@@ -1203,19 +1214,20 @@ index 6b2eef1..7c7ea4d 100644
      def _build_train_dataloader(self, start_offset_samples=0, num_samples=None):
          sampler = StatelessResumableDistributedSampler(
              dataset=self.train_dataset,
-@@ -294,21 +434,128 @@ class BaseTrainer:
+@@ -294,21 +443,168 @@ class BaseTrainer:
              start_global_offset_samples=start_offset_samples,
              num_samples=num_samples,
          )
 -        return DataLoader(
 -            self.train_dataset,
-+        num_workers = int(self.args.data.num_workers)
++        num_workers = self.data_source.num_workers
 +        loader_kwargs = dict(
 +            dataset=self.train_dataset,
              batch_size=int(self.args.train.local_batch_size),
              sampler=sampler,
-             collate_fn=self.data_collator_cls(),
+-            collate_fn=self.data_collator_cls(),
 -            num_workers=int(self.args.data.num_workers),
++            collate_fn=self.data_source.collator_cls(),
 +            num_workers=num_workers,
              pin_memory=True,
              drop_last=True,
@@ -1226,14 +1238,40 @@ index 6b2eef1..7c7ea4d 100644
 +            loader_kwargs.update(persistent_workers=True, prefetch_factor=4)
 +        return DataLoader(**loader_kwargs)
 +
-+    def _build_train_dataset(self):
-+        """Build and validate the static target cache dataset."""
-+        dataset = CacheDataset(cache_dir=self.args.data.target_cache_path)
-+        validate_train_cache(
-+            train_dataset=dataset,
-+            draft_model=self.draft_model,
++    def _iter_training_batches(self):
++        local_bs = int(self.args.train.local_batch_size)
++        target = self.max_train_steps * self.gradient_accumulation_steps
++        max_consecutive = int(
++            self.args.data.online_max_consecutive_skipped_batches
 +        )
-+        return dataset
++        max_total = int(self.args.data.online_max_skipped_batches)
++        max_rebuilds = max(1, max(max_consecutive, max_total))
++        rebuilds = 0
++        last_micro_step = self.next_micro_step
++        while self.next_micro_step < target:
++            if rebuilds >= max_rebuilds:
++                raise RuntimeError(
++                    "Training loader rebuild limit reached; "
++                    "the online data source is not yielding valid batches."
++                )
++            rebuilds += 1
++            remaining = target - self.next_micro_step
++            loader = self._build_train_dataloader(
++                start_offset_samples=self.consumed_micro_batches * local_bs,
++                num_samples=remaining * local_bs,
++            )
++            before = self.consumed_micro_batches
++            for batch in CUDAPrefetcher(loader, self.device):
++                self.consumed_micro_batches += 1
++                if self._skip_batch_on_any_rank(batch, phase="training"):
++                    continue
++                yield batch
++            if self.consumed_micro_batches == before:
++                raise RuntimeError("Training loader returned no batches")
++            if self.next_micro_step > last_micro_step:
++                rebuilds = 0
++            last_micro_step = self.next_micro_step
++
  
      def run_batch(self, batch):
          raise NotImplementedError
@@ -1241,6 +1279,19 @@ index 6b2eef1..7c7ea4d 100644
 +    def run_validation_batch(self, batch):
 +        # Trainers without acceptance statistics can opt out of validation.
 +        return {}
++
++    def _skip_batch_on_any_rank(self, batch, *, phase: str) -> bool:
++        return self.data_source.should_skip_batch(
++            batch,
++            phase=phase,
++            device=self.device,
++            world_size=self.world_size,
++            global_rank=self.global_rank,
++            max_consecutive=int(
++                self.args.data.online_max_consecutive_skipped_batches
++            ),
++            max_total=int(self.args.data.online_max_skipped_batches),
++        )
 +
 +    @torch.no_grad()
 +    def validate(self) -> dict[str, float] | None:
@@ -1259,12 +1310,12 @@ index 6b2eef1..7c7ea4d 100644
 +            rank=self.global_rank,
 +            total_size=samples,
 +        )
-+        num_workers = int(self.args.data.num_workers)
++        num_workers = self.data_source.num_workers
 +        loader = DataLoader(
 +            self.validation_dataset,
 +            batch_size=int(self.args.train.local_batch_size),
 +            sampler=sampler,
-+            collate_fn=self.data_collator_cls(),
++            collate_fn=self.data_source.collator_cls(),
 +            num_workers=num_workers,
 +            pin_memory=True,
 +            drop_last=True,
@@ -1274,8 +1325,9 @@ index 6b2eef1..7c7ea4d 100644
 +        reset_metrics()
 +        self.model.eval()
 +        totals: dict[str, torch.Tensor] = {}
++        self.data_source.reset_skip_phase("validation")
 +        for batch in CUDAPrefetcher(loader, self.device):
-+            if batch is None:
++            if self._skip_batch_on_any_rank(batch, phase="validation"):
 +                continue
 +            for name, (numerator, denominator) in self.run_validation_batch(batch).items():
 +                pair = torch.stack((numerator.detach(), denominator.detach())).to(
@@ -1337,7 +1389,15 @@ index 6b2eef1..7c7ea4d 100644
      def _checkpoint_kwargs(self):
          return dict(
              model=self.model,
-@@ -333,17 +580,33 @@ class BaseTrainer:
+@@ -317,6 +613,7 @@ class BaseTrainer:
+             checkpoint_dir_root=self.checkpoint_dir_root,
+             train_config=self.args,
+             next_micro_step=self.next_micro_step,
++            consumed_micro_batches=self.consumed_micro_batches,
+             gradient_accumulation_steps=self.gradient_accumulation_steps,
+             global_rank=self.global_rank,
+             world_size=self.world_size,
+@@ -333,73 +630,109 @@ class BaseTrainer:
                  tensorboard_dir=self.args.logging.tensorboard_dir,
                  exp_name=self.args.exp_name,
              )
@@ -1374,8 +1434,19 @@ index 6b2eef1..7c7ea4d 100644
  
      def train(self):
          self.model.train()
-@@ -362,44 +625,71 @@ class BaseTrainer:
-         prefetcher = CUDAPrefetcher(dataloader, self.device)
+         if self.global_step >= self.max_train_steps:
+             return
+ 
+-        local_batch_size = int(self.args.train.local_batch_size)
+-        total_micro_steps = self.max_train_steps * self.gradient_accumulation_steps
+-        remaining_micro_steps = total_micro_steps - self.next_micro_step
+-        remaining_samples = remaining_micro_steps * local_batch_size
+-
+-        dataloader = self._build_train_dataloader(
+-            start_offset_samples=self.next_micro_step * local_batch_size,
+-            num_samples=remaining_samples,
+-        )
+-        prefetcher = CUDAPrefetcher(dataloader, self.device)
          training_logger.start_session(global_step=self.global_step)
  
 -        with self.suspend_controller.monitoring():
@@ -1419,7 +1490,7 @@ index 6b2eef1..7c7ea4d 100644
 +
 +        try:
 +            with self.suspend_controller.monitoring():
-+                for batch in prefetcher:
++                for batch in self._iter_training_batches():
 +                    should_sync = (
 +                        (self.next_micro_step + 1) % self.gradient_accumulation_steps == 0
 +                    )
@@ -1478,15 +1549,21 @@ index 6b2eef1..7c7ea4d 100644
 +            self.training_profiler.close_best_effort()
  
      def clean_up(self):
-         training_logger.close()
+-        training_logger.close()
 -        dist.barrier()
-+        if self.world_size > 1:
-+            dist.barrier()
-         dist.destroy_process_group()
+-        dist.destroy_process_group()
++        try:
++            self.data_source.close()
++        finally:
++            training_logger.close()
++            if self.world_size > 1:
++                dist.barrier()
++            dist.destroy_process_group()
 diff --git a/deepspec/trainer/ckpt_manager.py b/deepspec/trainer/ckpt_manager.py
+index 6b99f65..81f1e1b 100644
 --- a/deepspec/trainer/ckpt_manager.py
 +++ b/deepspec/trainer/ckpt_manager.py
-@@ -12,10 +12,12 @@
+@@ -12,10 +12,12 @@ from torch.distributed.fsdp import FullStateDictConfig, StateDictType
  
  from deepspec.utils import (
      ensure_dir,
@@ -1499,10 +1576,13 @@ diff --git a/deepspec/trainer/ckpt_manager.py b/deepspec/trainer/ckpt_manager.py
  )
  
  
-@@ -61,6 +63,42 @@
+@@ -59,6 +61,43 @@ class TrainingResumeState:
+     # global_step and current_epoch are derived from it together with
+     # gradient_accumulation_steps / micro_batches_per_epoch.
      next_micro_step: int
- 
- 
++    consumed_micro_batches: int
++
++
 +def check_projection_layout(checkpoint_dir, draft_model):
 +    from pathlib import Path
 +    import json
@@ -1537,12 +1617,10 @@ diff --git a/deepspec/trainer/ckpt_manager.py b/deepspec/trainer/ckpt_manager.py
 +                "Incompatible projection layout. Use a new exp_name "
 +                "or resume with the original training version."
 +            )
-+
-+
+ 
+ 
  def load_resume_draft_model(
-     *,
-     resume_checkpoint_dir: str,
-@@ -71,6 +109,7 @@
+@@ -71,6 +110,7 @@ def load_resume_draft_model(
  ):
      state_path = _rank_training_state_path(resume_checkpoint_dir, global_rank)
      assert os.path.exists(state_path)
@@ -1550,7 +1628,7 @@ diff --git a/deepspec/trainer/ckpt_manager.py b/deepspec/trainer/ckpt_manager.py
      resumed_model = type(draft_model).from_pretrained(
          resume_checkpoint_dir,
          dtype=precision_dtype,
-@@ -112,7 +151,9 @@
+@@ -112,7 +152,9 @@ def load_training_state(
      assert saved_local_batch_size == int(local_batch_size)
  
      torch.set_rng_state(checkpoint["torch_rng"])
@@ -1561,7 +1639,30 @@ diff --git a/deepspec/trainer/ckpt_manager.py b/deepspec/trainer/ckpt_manager.py
      np.random.set_state(checkpoint["numpy_rng"])
      random.setstate(checkpoint["python_rng"])
  
-@@ -156,7 +197,8 @@
+@@ -130,7 +172,13 @@ def load_training_state(
+         f"next_micro_step={next_micro_step}, global_step={global_step}, "
+         f"epoch={current_epoch}"
+     )
+-    return TrainingResumeState(next_micro_step=next_micro_step)
++    consumed = int(checkpoint.get("consumed_micro_batches", next_micro_step))
++    if consumed < next_micro_step:
++        raise ValueError("Data cursor is behind completed micro-steps")
++    return TrainingResumeState(
++        next_micro_step=next_micro_step,
++        consumed_micro_batches=consumed,
++    )
+ 
+ 
+ def save_checkpoint(
+@@ -141,6 +189,7 @@ def save_checkpoint(
+     checkpoint_dir_root: str,
+     train_config,
+     next_micro_step: int,
++    consumed_micro_batches: int,
+     gradient_accumulation_steps: int,
+     global_rank: int,
+     world_size: int,
+@@ -156,7 +205,8 @@ def save_checkpoint(
      if is_global_main_process():
          ensure_dir(checkpoint_dir)
          save_train_config(train_config=train_config, checkpoint_dir=checkpoint_dir)
@@ -1571,7 +1672,15 @@ diff --git a/deepspec/trainer/ckpt_manager.py b/deepspec/trainer/ckpt_manager.py
      _save_model_checkpoint(
          model=model,
          draft_model=draft_model,
-@@ -174,14 +216,16 @@
+@@ -165,6 +215,7 @@ def save_checkpoint(
+     training_state = _serialize_training_state(
+         optimizer=optimizer,
+         next_micro_step=next_micro_step,
++        consumed_micro_batches=consumed_micro_batches,
+         gradient_accumulation_steps=gradient_accumulation_steps,
+         global_rank=global_rank,
+         world_size=world_size,
+@@ -174,14 +225,16 @@ def save_checkpoint(
          training_state,
          _rank_training_state_path(checkpoint_dir, global_rank),
      )
@@ -1590,7 +1699,21 @@ diff --git a/deepspec/trainer/ckpt_manager.py b/deepspec/trainer/ckpt_manager.py
      return checkpoint_dir
  
  
-@@ -213,14 +257,18 @@
+@@ -196,6 +249,7 @@ def _serialize_training_state(
+     *,
+     optimizer,
+     next_micro_step: int,
++    consumed_micro_batches: int,
+     gradient_accumulation_steps: int,
+     global_rank: int,
+     world_size: int,
+@@ -208,19 +262,24 @@ def _serialize_training_state(
+     )
+     return {
+         "next_micro_step": int(next_micro_step),
++        "consumed_micro_batches": int(consumed_micro_batches),
+         "optimizer": optimizer.state_dict(),
+         "global_rank": int(global_rank),
          "world_size": int(world_size),
          "local_batch_size": int(local_batch_size),
          "torch_rng": torch.get_rng_state(),
@@ -1914,15 +2037,17 @@ index cdf9aff..0c05fe0 100644
 +    "set_rng_state",
  ]
 diff --git a/deepspec/utils/config.py b/deepspec/utils/config.py
-index 5520324..e7ba646 100644
+index 5520324..c0a9c4e 100644
 --- a/deepspec/utils/config.py
 +++ b/deepspec/utils/config.py
-@@ -8,6 +8,30 @@ import torch
+@@ -8,6 +8,63 @@ import torch
  import yaml
  
  
 +_CONFIG_DEFAULTS = {
 +    "train": {
++        "optimizer_cpu_offload": False,
++        "fsdp_backward_prefetch": "backward_pre",
 +        "npu_profiling": {
 +            "enabled": False,
 +            "wait": 0,
@@ -1936,11 +2061,42 @@ index 5520324..e7ba646 100644
 +            "profile_memory": False,
 +        },
 +    },
++    "data": {
++        "source": "static",
++        "target_cache_path": None,
++        "validation_fraction": 0.1,
++        "chat_template": "deepseek",
++        "max_length": 4096,
++        "num_workers": 4,
++        "online_prompt_path": None,
++        "online_producer_url": None,
++        "online_vllm_model": "dsv4",
++        "online_temperature": 0.0,
++        "online_timeout": 60.0,
++        "online_mooncake_timeout": 10.0,
++        "online_retries": 3,
++        "online_retry_delay": 0.5,
++        "online_max_consecutive_skipped_batches": 10,
++        "online_max_skipped_batches": 100,
++        "mooncake": {
++            "local_hostname": None,
++            "metadata_server": "P2PHANDSHAKE",
++            "master_server_address": "127.0.0.1:50051",
++            "global_segment_size": 0,
++            "local_buffer_size": 2 * 1024**3,
++            "protocol": "tcp",
++            "device_name": "",
++        },
++    },
 +    "logging": {
 +        "keep_last_checkpoints": 3,
 +        "keep_best_checkpoint": True,
-+        "best_checkpoint_metric": "validation/tau",
++        "best_checkpoint_metric": "validation/accept_length",
 +        "greater_is_better": True,
++        "experiment_root": "~/deepspec_runs",
++        "log_dir": None,
++        "checkpoint_dir": None,
++        "tensorboard_dir": None,
 +    },
 +}
 +
@@ -1948,7 +2104,7 @@ index 5520324..e7ba646 100644
  class ConfigNode(dict):
      def __getattr__(self, item):
          try:
-@@ -81,6 +105,17 @@ def _parse_scalar(value):
+@@ -81,6 +138,72 @@ def _parse_scalar(value):
      return yaml.safe_load(value)
  
  
@@ -1963,15 +2119,79 @@ index 5520324..e7ba646 100644
 +            config.setdefault(key, value)
 +
 +
++def _finalize_output_dirs(cfg):
++    """Derive all experiment output directories from the unified root."""
++    logging_cfg = dict(cfg.get("logging") or {})
++    root = logging_cfg.get("experiment_root")
++    root = os.path.expanduser(str(root))
++    base = os.path.join(root, str(cfg.get("exp_name", "experiment")))
++    logging_cfg["experiment_root"] = root
++    logging_cfg["checkpoint_dir"] = os.path.join(base, "checkpoints")
++    logging_cfg["log_dir"] = os.path.join(base, "logs")
++    logging_cfg["tensorboard_dir"] = os.path.join(base, "tensorboard")
++    cfg["logging"] = logging_cfg
++    return cfg
++
++
++def _validate_config(cfg):
++    data = cfg.get("data", {})
++    source = str(data.get("source", "static"))
++    if source not in ("static", "online_mooncake"):
++        raise ValueError(
++            f"Unsupported data.source={source!r}; expected 'static', "
++            "or 'online_mooncake'."
++        )
++    max_consecutive = int(
++        data.get("online_max_consecutive_skipped_batches") or 0
++    )
++    max_total = int(data.get("online_max_skipped_batches") or 0)
++    data["online_max_consecutive_skipped_batches"] = max_consecutive
++    data["online_max_skipped_batches"] = max_total
++    if source == "online_mooncake":
++        prompt_path = data.get("online_prompt_path")
++        producer_url = data.get("online_producer_url")
++        if not prompt_path or not producer_url:
++            raise ValueError(
++                "online_mooncake requires data.online_prompt_path and "
++                "data.online_producer_url"
++            )
++        if max_consecutive <= 0 and max_total <= 0:
++            raise ValueError(
++                "online_mooncake requires at least one of "
++                "data.online_max_consecutive_skipped_batches or "
++                "data.online_max_skipped_batches to be > 0"
++            )
++    validation_fraction = float(data.get("validation_fraction", 0.1))
++    if not 0.0 <= validation_fraction < 1.0:
++        raise ValueError("data.validation_fraction must be in [0, 1)")
++    train = cfg.get("train", {})
++    prefetch = str(train.get("fsdp_backward_prefetch", "backward_pre")).lower()
++    if prefetch not in ("none", "backward_pre", "backward_post"):
++        raise ValueError(
++            f"Unknown train.fsdp_backward_prefetch={prefetch!r}"
++        )
++    train["fsdp_backward_prefetch"] = prefetch
++    return cfg
++
++
  def load_config(path):
      path = os.path.abspath(path)
      module_name = Path(path).stem
-@@ -95,6 +130,7 @@ def load_config(path):
+@@ -95,6 +227,7 @@ def load_config(path):
          if isinstance(value, ModuleType):
              continue
          config[name] = value
 +    _merge_defaults(config, _CONFIG_DEFAULTS)
      return to_config_node(config)
+ 
+ 
+@@ -107,6 +240,8 @@ def finalize_config(cfg):
+         new_cfg = finalize_cfg(cfg)
+         if new_cfg is not None:
+             cfg = new_cfg
++    cfg = _validate_config(cfg)
++    cfg = _finalize_output_dirs(cfg)
+     return to_config_node(cfg)
  
  
 diff --git a/deepspec/utils/distributed.py b/deepspec/utils/distributed.py
@@ -2387,7 +2607,7 @@ index 3031663..abfcc07 100644
  # Data preparation dependencies.
  datasets==4.8.5
 diff --git a/scripts/eval/eval.sh b/scripts/eval/eval.sh
-index c207012..3adba1d 100644
+index c207012..ec93b93 100644
 --- a/scripts/eval/eval.sh
 +++ b/scripts/eval/eval.sh
 @@ -1,19 +1,31 @@
@@ -2423,13 +2643,14 @@ index c207012..3adba1d 100644
 -target_name_or_path=Qwen/Qwen3-4B
 +target_name_or_path=${TARGET_NAME_OR_PATH:-deepseek-ai/DeepSeek-V4-Flash}
  
- # Training writes checkpoints under ~/checkpoints/<project_name>/<exp_name>/step_*.
+-# Training writes checkpoints under ~/checkpoints/<project_name>/<exp_name>/step_*.
++# Training writes checkpoints under ${EXPERIMENT_ROOT:-/workspace/deepspec_runs}/<exp_name>/checkpoints/step_*.
  # Use step_latest for the most recent checkpoint, or replace it with step_<N>.
 -draft_name_or_path=${HOME}/checkpoints/deepspec/dspark_block7_qwen3_4b/step_latest
 -python eval.py \
 -    --target_name_or_path ${target_name_or_path} \
 -    --draft_name_or_path ${draft_name_or_path}
-+draft_name_or_path=${DRAFT_NAME_OR_PATH:-${HOME}/checkpoints/deepspec/dspark_block7_deepseek_v4_flash/step_latest}
++draft_name_or_path=${DRAFT_NAME_OR_PATH:-${EXPERIMENT_ROOT:-/workspace/deepspec_runs}/dspark_block5_deepseek_v4_flash/checkpoints/step_latest}
 +
 +torchrun \
 +    --nproc-per-node="${NPROCS}" \
@@ -2437,24 +2658,19 @@ index c207012..3adba1d 100644
 +    --target_name_or_path "${target_name_or_path}" \
 +    --draft_name_or_path "${draft_name_or_path}"
 diff --git a/scripts/train/train.sh b/scripts/train/train.sh
-index 05a0618..8628fd5 100644
+index 05a0618..2edd9d9 100644
 --- a/scripts/train/train.sh
 +++ b/scripts/train/train.sh
-@@ -1,45 +1,175 @@
- #!/usr/bin/env bash
-+set -euo pipefail
-+
-+# Prepare the desired Python and accelerator runtime before running this script.
-+# train.py expects torchrun; this script wraps it with parameterized configs.
-+export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}
- 
+@@ -1,45 +1,106 @@
+-#!/usr/bin/env bash
+-
 -# Local launch mirrors the repo's node launcher, not standard
 -# torchrun semantics. train.py spawns one worker per visible GPU by itself.
 -# Here RANK/WORLD_SIZE mean node_rank/node_count, so WORLD_SIZE=1 is a
 -# single-node local run; total GPU workers come from CUDA_VISIBLE_DEVICES.
 -export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}
- export MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
- export MASTER_PORT=${MASTER_PORT:-29500}
+-export MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
+-export MASTER_PORT=${MASTER_PORT:-29500}
 -export RANK=${RANK:-0}
 -export WORLD_SIZE=${WORLD_SIZE:-1}
 -
@@ -2490,17 +2706,20 @@ index 05a0618..8628fd5 100644
 -#   --opts "train.local_batch_size=4"
 -python train.py \
 -    --config config/dspark/dspark_qwen3_4b.py \
-+export ENABLE_PROFILE=False
+-    --opts "data.target_cache_path=${target_cache_dir}"
++#!/usr/bin/env bash
++set -euo pipefail
 +
-+# Optional launcher preset. The training config remains Python; this YAML only
-+# supplies shell-level defaults for the launcher.
-+CONFIG_YAML=${CONFIG_YAML:-${config_yaml:-}}
-+if [[ -n "${CONFIG_YAML}" ]]; then
-+    if [[ ! -f "${CONFIG_YAML}" ]]; then
-+        echo "missing launcher YAML: ${CONFIG_YAML}" >&2
-+        exit 2
-+    fi
-+    eval "$(python3 - "${CONFIG_YAML}" <<'PY'
++CONFIG_YAML=${CONFIG_YAML:-}
++if [[ -z "${CONFIG_YAML}" ]]; then
++    echo "CONFIG_YAML is required" >&2
++    exit 2
++fi
++if [[ ! -f "${CONFIG_YAML}" ]]; then
++    echo "missing launcher YAML: ${CONFIG_YAML}" >&2
++    exit 2
++fi
++if ! launcher_code=$(python3 - "${CONFIG_YAML}" <<'PY'
 +import shlex
 +import sys
 +
@@ -2509,34 +2728,76 @@ index 05a0618..8628fd5 100644
 +with open(sys.argv[1], encoding="utf-8") as stream:
 +    config = yaml.safe_load(stream) or {}
 +
-+def emit(value, prefix=""):
-+    if isinstance(value, dict):
-+        for name, child in value.items():
-+            emit(child, f"{prefix}{name}_")
-+    elif value is not None:
-+        key = prefix[:-1].lower()
-+        value = shlex.quote(str(value))
-+        print(f"{key}={value}")
-+        if key.upper() != key:
-+            print(f"{key.upper()}={value}")
++runtime_env = {
++    "ascend_rt_visible_devices": "ASCEND_RT_VISIBLE_DEVICES",
++    "master_addr": "MASTER_ADDR",
++    "master_port": "MASTER_PORT",
++    "pytorch_npu_alloc_conf": "PYTORCH_NPU_ALLOC_CONF",
++}
++runtime_lines = []
++for yaml_key, env_key in runtime_env.items():
++    value = config.get(yaml_key)
++    if value is None:
++        raise SystemExit(f"missing launcher YAML runtime key: {yaml_key}")
++    runtime_lines.append(f"export {env_key}={shlex.quote(str(value))}")
++config_path = config.get("config_path")
++if config_path is None:
++    raise SystemExit("missing launcher YAML key: config_path")
++runtime_lines.append(f"config_path={shlex.quote(str(config_path))}")
++enable_profile = config.get("enable_profile", False)
++runtime_lines.append(
++    f"export ENABLE_PROFILE={shlex.quote(str(enable_profile))}"
++)
 +
-+emit(config)
++RUNTIME_KEYS = set(runtime_env) | {"enable_profile", "config_path"}
++ROOT_KEYS = {"model", "train", "data", "logging"}
++
++
++def scalar(value):
++    if isinstance(value, (list, dict)):
++        return yaml.safe_dump(value, default_flow_style=True).strip()
++    if isinstance(value, bool):
++        return "true" if value else "false"
++    return str(value)
++
++
++opts_lines = []
++
++
++def emit(path, value):
++    if value is None:
++        return
++    if isinstance(value, dict):
++        for key, child in value.items():
++            emit(f"{path}.{key}", child)
++    else:
++        opts_lines.append(f"{path}={scalar(value)}")
++
++
++for key, value in config.items():
++    if key in RUNTIME_KEYS:
++        continue
++    if key not in ROOT_KEYS and key != "exp_name":
++        raise ValueError(f"Unsupported launcher YAML key: {key}")
++    emit(key, value)
++
++opts = " ".join(shlex.quote(opt) for opt in opts_lines)
++print("\n".join(runtime_lines))
++print(f"OPTS=({opts})")
 +PY
-+)"
++); then
++    echo "failed to parse launcher YAML: ${CONFIG_YAML}" >&2
++    exit 2
 +fi
 +
-+# Values from the selected YAML are authoritative.  Existing environment
-+# variables are only fallbacks for fields omitted by that YAML.
-+ascend_rt_visible_devices=${ascend_rt_visible_devices:-${ASCEND_RT_VISIBLE_DEVICES}}
-+master_addr=${master_addr:-${MASTER_ADDR}}
-+master_port=${master_port:-${MASTER_PORT}}
-+pytorch_npu_alloc_conf=${pytorch_npu_alloc_conf:-${PYTORCH_NPU_ALLOC_CONF:-}}
-+export ASCEND_RT_VISIBLE_DEVICES=${ascend_rt_visible_devices}
-+export MASTER_ADDR=${master_addr}
-+export MASTER_PORT=${master_port}
-+export PYTORCH_NPU_ALLOC_CONF=${pytorch_npu_alloc_conf}
++eval "${launcher_code}"
 +
-+# Count devices: NPU or CUDA.
++if [[ -z "${config_path:-}" ]]; then
++    echo "missing launcher YAML key: config_path" >&2
++    exit 2
++fi
++export CONFIG_PATH=${config_path}
++
 +if python3 -c "import torch; torch.npu.is_available()" 2>/dev/null; then
 +    NPROCS=$(python3 -c "import torch; print(torch.npu.device_count())")
 +else
@@ -2544,140 +2805,104 @@ index 05a0618..8628fd5 100644
 +fi
 +NPROCS=${NPROCS:-1}
 +
-+# ``torchrun`` owns RANK/WORLD_SIZE/LOCAL_RANK.  These are launcher inputs,
-+# while the paths below are user-configurable environment variables.
-+config_path=${config_path:-${CONFIG_PATH:-config/dspark/dspark_deepseek_v4_flash.py}}
-+target_model_path=${target_model_path:-${TARGET_MODEL_PATH:-deepseek-ai/DeepSeek-V4-Flash}}
-+base_tb_dir=${base_tb_dir:-${BASE_TB_DIR:-${HOME}/tensorboard}}
-+base_ckpt_dir=${base_ckpt_dir:-${BASE_CKPT_DIR:-${HOME}/checkpoints}}
-+export CONFIG_PATH=${config_path}
-+export TARGET_MODEL_PATH=${target_model_path}
-+export BASE_TB_DIR=${base_tb_dir}
-+export BASE_CKPT_DIR=${base_ckpt_dir}
-+target_cache_dir=${target_cache_dir:-${HOME}/.cache/deepspec/deepseek_v4_target_cache}
-+target_layer_ids=${target_layer_ids:-40,41,42}
-+global_batch_size=${global_batch_size:-512}
-+num_train_epochs=${num_train_epochs:-}
-+max_train_steps=${max_train_steps:-}
-+data_max_length=${data_max_length:-4096}
-+num_workers=${num_workers:-4}
-+logging_steps=${logging_steps:-10}
-+checkpointing_steps=${checkpointing_steps:-}
-+exp_name=${exp_name:-}
-+n_routed_experts=${n_routed_experts:-}
-+tau_loss_alpha=${tau_loss_alpha:-}
-+sharding_strategy=${sharding_strategy:-}
-+
-+dataset_size=${dataset_size:-}
-+validation_fraction=${validation_fraction:-0.1}
-+target_layer_ids_opt=$(python3 - "${target_layer_ids}" <<'PY'
-+import sys
-+
-+import yaml
-+
-+value = yaml.safe_load(sys.argv[1])
-+if isinstance(value, str):
-+    value = [item.strip() for item in value.split(",") if item.strip()]
-+if not isinstance(value, (list, tuple)) or not value:
-+    raise ValueError("target_layer_ids must be a non-empty YAML list or comma-separated string")
-+print("[" + ",".join(str(int(item)) for item in value) + "]")
-+PY
-+)
-+if [[ -z "${dataset_size}" && -f "${target_cache_dir}/manifest.json" ]]; then
-+    dataset_size=$(python3 - "${target_cache_dir}/manifest.json" <<'PY'
-+import json
-+import sys
-+
-+with open(sys.argv[1], encoding="utf-8") as stream:
-+    print(int(json.load(stream)["num_samples"]))
-+PY
-+)
-+fi
-+
-+if [[ -n "${dataset_size}" && -n "${num_train_epochs}" ]]; then
-+    train_size=$(python3 - "${dataset_size}" "${validation_fraction}" <<'PY'
-+import sys
-+
-+size = int(sys.argv[1])
-+fraction = float(sys.argv[2])
-+print(max(1, min(size, int(size * (1.0 - fraction)))))
-+PY
-+)
-+    steps_per_epoch=$((train_size / global_batch_size))
-+    if (( steps_per_epoch > 0 )); then
-+        max_train_steps=${max_train_steps:-$((steps_per_epoch * num_train_epochs))}
-+        checkpointing_steps=${checkpointing_steps:-$((steps_per_epoch / 3))}
-+        (( checkpointing_steps > 0 )) || checkpointing_steps=1
-+    fi
-+fi
-+
-+if [[ -z "${checkpointing_steps}" ]]; then
-+    checkpointing_steps=3000
-+fi
-+
-+run_time=$(TZ=Asia/Shanghai date +%Y%m%d_%H%M%S)
-+exp_name=${exp_name:-deepspec_offline_${run_time}}
-+
-+cmd=(
-+    torchrun
-+    --nproc-per-node="${NPROCS}"
-+    train.py
-+    --config "${config_path}"
-+    --opts "model.target_model_name_or_path=${target_model_path}"
-     --opts "data.target_cache_path=${target_cache_dir}"
-+    --opts "data.max_length=${data_max_length}"
-+    --opts "data.num_workers=${num_workers}"
-+    --opts "data.validation_fraction=${validation_fraction}"
-+    --opts "train.global_batch_size=${global_batch_size}"
-+    --opts "logging.logging_steps=${logging_steps}"
-+    --opts "logging.checkpointing_steps=${checkpointing_steps}"
-+)
-+
-+if [[ -n "${target_layer_ids}" ]]; then
-+    cmd+=(--opts "model.target_layer_ids=${target_layer_ids_opt}")
-+fi
-+if [[ -n "${max_train_steps}" ]]; then
-+    cmd+=(--opts "train.max_train_steps=${max_train_steps}")
-+fi
-+if [[ -n "${num_train_epochs}" ]]; then
-+    cmd+=(--opts "train.num_train_epochs=${num_train_epochs}")
-+fi
-+if [[ -n "${exp_name}" ]]; then
-+    cmd+=(--opts "exp_name=${exp_name}")
-+fi
-+if [[ -n "${n_routed_experts}" ]]; then
-+    cmd+=(--opts "model.n_routed_experts=${n_routed_experts}")
-+fi
-+if [[ -n "${tau_loss_alpha}" ]]; then
-+    cmd+=(--opts "model.tau_loss_alpha=${tau_loss_alpha}")
-+fi
-+if [[ -n "${sharding_strategy}" ]]; then
-+    cmd+=(--opts "train.sharding_strategy=${sharding_strategy}")
++cmd=(torchrun --nproc-per-node="${NPROCS}" train.py --config "${config_path}")
++if (( ${#OPTS[@]} > 0 )); then
++    for opt in "${OPTS[@]}"; do
++        cmd+=(--opts "${opt}")
++    done
 +fi
 +
 +"${cmd[@]}"
 diff --git a/train.py b/train.py
-index 40d9e07..35685d0 100644
+index 40d9e07..cd04348 100644
 --- a/train.py
 +++ b/train.py
-@@ -28,12 +28,13 @@ def parse_args():
+@@ -1,6 +1,8 @@
+ import argparse
+ import json
+ import os
++import sys
++from pathlib import Path
+ import torch
+ from deepspec.utils import (
+     CustomJSONEncoder,
+@@ -28,18 +30,73 @@ def parse_args():
      return config
  
  
 -def main(local_rank):
++def _flush_quietly(stream):
++    try:
++        stream.flush()
++    except (OSError, ValueError):
++        pass
++
++
 +def main():
      args = parse_args()
-     seed_all(int(args.seed))
+-    seed_all(int(args.seed))
 -    if local_rank == 0:
-+    # Print config only on the local main process (torchrun sets LOCAL_RANK=0).
-+    if int(os.environ.get("LOCAL_RANK", 0)) == 0:
-         print(json.dumps(args, indent=4, cls=CustomJSONEncoder), flush=True)
+-        print(json.dumps(args, indent=4, cls=CustomJSONEncoder), flush=True)
 -    trainer = args.train.trainer_cls(local_rank, args)
-+    trainer = args.train.trainer_cls(args)
-     trainer.train()
-     trainer.clean_up()
+-    trainer.train()
+-    trainer.clean_up()
++    original_stdout = sys.stdout
++    original_stderr = sys.stderr
++    log_file = None
++    try:
++        if int(os.environ.get("RANK", 0)) == 0 and args.logging.log_dir:
++            Path(args.logging.log_dir).mkdir(parents=True, exist_ok=True)
++            log_file = open(
++                Path(args.logging.log_dir) / "train.log",
++                "a",
++                encoding="utf-8",
++                buffering=1,
++            )
++            sys.stdout = _Tee(sys.stdout, log_file)
++            sys.stderr = _Tee(sys.stderr, log_file)
++        seed_all(int(args.seed))
++        # Print config only on the local main process (torchrun sets LOCAL_RANK=0).
++        if int(os.environ.get("LOCAL_RANK", 0)) == 0:
++            print(json.dumps(args, indent=4, cls=CustomJSONEncoder), flush=True)
++        trainer = args.train.trainer_cls(args)
++        trainer.train()
++        trainer.clean_up()
++    finally:
++        if log_file is not None:
++            try:
++                _flush_quietly(sys.stdout)
++                _flush_quietly(sys.stderr)
++            finally:
++                sys.stdout = original_stdout
++                sys.stderr = original_stderr
++                log_file.close()
++
++
++class _Tee:
++    def __init__(self, *streams):
++        self.streams = streams
++
++    def write(self, value):
++        for stream in self.streams:
++            if getattr(stream, "closed", False):
++                continue
++            stream.write(value)
++        return len(value)
++
++    def flush(self):
++        for stream in self.streams:
++            if getattr(stream, "closed", False):
++                continue
++            stream.flush()
++
++    def isatty(self):
++        return any(getattr(stream, "isatty", lambda: False)() for stream in self.streams)
++
++    def fileno(self):
++        return self.streams[0].fileno()
  
-@@ -42,4 +43,4 @@ if __name__ == "__main__":
+ 
+ if __name__ == "__main__":
      if os.path.exists(".git"):
          print(f"git status:", "\n\n".join(get_git_sha(detail_info=True)))
          print("git diff:", get_git_diff())
