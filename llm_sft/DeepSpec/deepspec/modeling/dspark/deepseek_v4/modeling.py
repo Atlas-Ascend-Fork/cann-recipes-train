@@ -41,8 +41,10 @@ from torch.nn import functional as F
 from typing_extensions import Tuple, Unpack
 
 from transformers.cache_utils import Cache
-from transformers.modeling_utils import PreTrainedModel
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
+from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+    DeepseekV4PreTrainedModel,
+)
 from transformers.models.qwen3.modeling_qwen3 import FlashAttentionKwargs
 
 from deepspec.modeling.dspark.common import (
@@ -59,6 +61,12 @@ from deepspec.modeling.dspark.common import (
     sample_anchor_positions,
 )
 from deepspec.modeling.dspark.markov_head import build_markov_head
+from deepspec.modeling.dspark.deepseek_v4.rope import (
+    DeepSeekV4RotaryEmbedding,
+    apply_rotary,
+    expand_rope_for_hc,
+    slice_rope,
+)
 from deepspec.utils.sampling import sample_tokens
 
 try:
@@ -67,60 +75,9 @@ except ImportError:  # CPU/CUDA development and tests.
     torch_npu = None
 
 
-# ---------------------------------------------------------------------------
-# RoPE — CANN DSpark C1A-compatible frequency and interleaved layout
-# ---------------------------------------------------------------------------
-
-
-class DeepSeekV4RotaryEmbedding(nn.Module):
-    """Plain C1A RoPE with the existing DSpark position-id interface."""
-
-    def __init__(self, config):
-        super().__init__()
-        self.rope_head_dim = int(getattr(config, "qk_rope_head_dim", 64))
-        self.rope_theta = float(getattr(config, "rope_theta", 10000.0))
-
-        dim = self.rope_head_dim
-        inv_freq = 1.0 / (
-            self.rope_theta
-            ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim)
-        )
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
-
-    @torch.no_grad()
-    def forward(
-        self,
-        position_ids: torch.LongTensor,
-        dtype: torch.dtype,
-        device: torch.device,
-    ):
-        """Return ``(cos, sin)`` each of shape ``(total_len, rope_head_dim)``."""
-        inv_freq = self.inv_freq.to(device=device, dtype=torch.float32)
-        freqs = torch.outer(position_ids.reshape(-1).float(), inv_freq)
-        emb = freqs.repeat_interleave(2, dim=-1)
-        return (
-            emb.cos().to(dtype),
-            emb.sin().to(dtype),
-        )
-
-
 def _apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
-    """Apply RoPE to *x*, shape ``(*, seq_len, head_dim)``.
-    *cos* / *sin* shape ``(seq_len, rope_dim)``.  The seq_len dim in *x*
-    is the second-to-last non-rope dim (position -2 counting from the
-    right, excluding the rope_dim split)."""
-    rope_dim = cos.shape[-1]
-    x_rope, x_pass = x[..., :rope_dim], x[..., rope_dim:]
-    # Insert singleton dims so cos broadcasts over everything except seq_len.
-    if x.ndim == 4:
-        cos = cos.view(1, -1, 1, rope_dim)
-        sin = sin.view(1, -1, 1, rope_dim)
-    elif x.ndim == 3:
-        cos = cos.view(1, -1, rope_dim)
-        sin = sin.view(1, -1, rope_dim)
-    x_pairs = x_rope.unflatten(-1, (-1, 2))
-    rotated = torch.stack((-x_pairs[..., 1], x_pairs[..., 0]), dim=-1).flatten(-2)
-    return torch.cat([x_rope * cos + rotated * sin, x_pass], dim=-1)
+    """Apply vLLM Ascend-compatible interleaved RoPE."""
+    return apply_rotary(x, cos, sin)
 
 
 # ---------------------------------------------------------------------------
@@ -354,77 +311,15 @@ class DeepSeekV4DSparkSDPAAttention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: Optional[torch.Tensor] = None,
         past_key_values: Optional[Cache] = None,
-        cache_position: Optional[torch.LongTensor] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        del cache_position
-
-        is_hc = hidden_states.ndim == 4
-        if is_hc:
-            original_batch_size, q_len, hc_mult, _ = hidden_states.shape
-            hidden_states = hidden_states.transpose(1, 2).reshape(
-                original_batch_size * hc_mult,
-                q_len,
-                -1,
-            )
-            target_hidden_states = target_hidden_states.unsqueeze(1).expand(
-                -1,
-                hc_mult,
-                -1,
-                -1,
-            ).reshape(
-                original_batch_size * hc_mult,
-                target_hidden_states.shape[1],
-                -1,
-            )
-            if attention_mask is not None:
-                attention_mask = attention_mask.repeat_interleave(
-                    hc_mult,
-                    dim=0,
-                )
-        else:
-            hc_mult = 1
-
-        batch_size, q_len = hidden_states.shape[:2]
-        context_len = target_hidden_states.shape[1]
-        current_kv_len = context_len + q_len
-        cos, sin = position_embeddings
-
-        q = self._project_q(
-            hidden_states,
-            cos[current_kv_len - q_len :],
-            sin[current_kv_len - q_len :],
+        (
+            q, kv, attention_mask, query_cos, query_sin,
+            batch_size, q_len, original_batch_size, hc_mult, is_hc,
+        ) = self._prepare_attention_context(
+            hidden_states, target_hidden_states, position_embeddings,
+            attention_mask, past_key_values,
         )
-        kv_context = self._project_kv(
-            target_hidden_states,
-            cos[:context_len],
-            sin[:context_len],
-        )
-        kv_draft = self._project_kv(
-            hidden_states,
-            cos[context_len:],
-            sin[context_len:],
-        )
-        kv = torch.cat([kv_context, kv_draft], dim=1)
-
-        q = q.transpose(1, 2)
-        kv = kv.expand(-1, -1, self.num_heads, -1).transpose(1, 2)
-
-        if past_key_values is not None:
-            kv, _ = past_key_values.update(
-                kv,
-                kv,
-                self.layer_idx,
-            )
-
-        if attention_mask is not None:
-            self._validate_attention_mask(
-                attention_mask,
-                batch_size=batch_size,
-                q_len=q_len,
-                kv_len=kv.shape[-2],
-            )
-
         attn_output = self._attention_with_sink(
             q,
             kv,
@@ -432,28 +327,166 @@ class DeepSeekV4DSparkSDPAAttention(nn.Module):
             bool(kwargs.get("is_causal", False)),
         )
         attn_output = attn_output.transpose(1, 2).contiguous()
-        attn_nope = attn_output[..., : self.qk_nope_head_dim]
-        attn_rope = _apply_rotary(
-            attn_output[..., self.qk_nope_head_dim :],
-            cos[current_kv_len - q_len :],
-            -sin[current_kv_len - q_len :],
+        attn_output = self._apply_output_rope(
+            attn_output, query_cos, query_sin
         )
-        attn_output = torch.cat([attn_nope, attn_rope], dim=-1)
         attn_output = attn_output.reshape(
             batch_size,
             q_len,
             self.num_heads * self.head_dim,
         )
         output = self._project_output(attn_output)
-
-        if is_hc:
-            output = output.reshape(
-                original_batch_size,
-                hc_mult,
-                q_len,
-                -1,
-            ).transpose(1, 2)
+        output = self._restore_hc_output(
+            output,
+            is_hc=is_hc,
+            original_batch_size=original_batch_size,
+            hc_mult=hc_mult,
+            q_len=q_len,
+        )
         return output, None
+
+    def _prepare_hc_inputs(
+        self,
+        hidden_states: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+    ):
+        # DecoderLayer folds HC streams via hc_pre before attention, so the
+        # training path passes 3-D hidden states here. Keep 4-D handling for
+        # direct callers that provide per-stream HC inputs; shared RoPE tables
+        # must be expanded in that case as well.
+        if hidden_states.ndim != 4:
+            return hidden_states, target_hidden_states, attention_mask, None, 1
+        original_batch_size, q_len, hc_mult, _ = hidden_states.shape
+        hidden_states = hidden_states.transpose(1, 2).reshape(
+            original_batch_size * hc_mult,
+            q_len,
+            -1,
+        )
+        target_hidden_states = target_hidden_states.unsqueeze(1).expand(
+            -1,
+            hc_mult,
+            -1,
+            -1,
+        ).reshape(
+            original_batch_size * hc_mult,
+            target_hidden_states.shape[1],
+            -1,
+        )
+        if attention_mask is not None:
+            attention_mask = attention_mask.repeat_interleave(hc_mult, dim=0)
+        return (
+            hidden_states,
+            target_hidden_states,
+            attention_mask,
+            original_batch_size,
+            hc_mult,
+        )
+
+    def _project_qkv(
+        self,
+        hidden_states: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        is_hc: bool,
+        hc_mult: int,
+        context_len: int,
+    ):
+        if is_hc and hc_mult > 1:
+            cos = expand_rope_for_hc(cos, hc_mult)
+            sin = expand_rope_for_hc(sin, hc_mult)
+        query_cos = slice_rope(cos, context_len)
+        query_sin = slice_rope(sin, context_len)
+        context_cos = slice_rope(cos, 0, context_len)
+        context_sin = slice_rope(sin, 0, context_len)
+        q = self._project_q(hidden_states, query_cos, query_sin)
+        kv_context = self._project_kv(
+            target_hidden_states, context_cos, context_sin
+        )
+        kv_draft = self._project_kv(hidden_states, query_cos, query_sin)
+        return q, torch.cat([kv_context, kv_draft], dim=1), query_cos, query_sin
+
+    def _apply_output_rope(
+        self,
+        attn_output: torch.Tensor,
+        query_cos: torch.Tensor,
+        query_sin: torch.Tensor,
+    ) -> torch.Tensor:
+        attn_nope = attn_output[..., : self.qk_nope_head_dim]
+        attn_rope = _apply_rotary(
+            attn_output[..., self.qk_nope_head_dim :],
+            query_cos,
+            -query_sin,
+        )
+        return torch.cat([attn_nope, attn_rope], dim=-1)
+
+    def _restore_hc_output(
+        self,
+        output: torch.Tensor,
+        *,
+        is_hc: bool,
+        original_batch_size: Optional[int],
+        hc_mult: int,
+        q_len: int,
+    ) -> torch.Tensor:
+        if not is_hc:
+            return output
+        return output.reshape(
+            original_batch_size,
+            hc_mult,
+            q_len,
+            -1,
+        ).transpose(1, 2)
+
+    def _prepare_attention_context(
+        self,
+        hidden_states: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: Optional[torch.Tensor],
+        past_key_values: Optional[Cache],
+    ):
+        (
+            hidden_states,
+            target_hidden_states,
+            attention_mask,
+            original_batch_size,
+            hc_mult,
+        ) = self._prepare_hc_inputs(
+            hidden_states,
+            target_hidden_states,
+            attention_mask,
+        )
+        is_hc = original_batch_size is not None
+        batch_size, q_len = hidden_states.shape[:2]
+        context_len = target_hidden_states.shape[1]
+        cos, sin = position_embeddings
+        q, kv, query_cos, query_sin = self._project_qkv(
+            hidden_states,
+            target_hidden_states,
+            cos,
+            sin,
+            is_hc=is_hc,
+            hc_mult=hc_mult,
+            context_len=context_len,
+        )
+        q = q.transpose(1, 2)
+        kv = kv.expand(-1, -1, self.num_heads, -1).transpose(1, 2)
+        if past_key_values is not None:
+            kv, _ = past_key_values.update(kv, kv, self.layer_idx)
+        if attention_mask is not None:
+            self._validate_attention_mask(
+                attention_mask,
+                batch_size=batch_size,
+                q_len=q_len,
+                kv_len=kv.shape[-2],
+            )
+        return (
+            q, kv, attention_mask, query_cos, query_sin,
+            batch_size, q_len, original_batch_size, hc_mult, is_hc,
+        )
 
     def _project_output(self, attn_output: torch.Tensor) -> torch.Tensor:
         grouped_output = attn_output.unflatten(
@@ -1319,7 +1352,7 @@ class DeepSeekV4DSparkDecoderLayer(nn.Module):
 # DSpark Model
 # ---------------------------------------------------------------------------
 
-class DeepSeekV4DSparkModel(PreTrainedModel):
+class DeepSeekV4DSparkModel(DeepseekV4PreTrainedModel):
     """Standalone DSpark draft model for DeepSeek-V4 Flash.
 
     Follows the Ascend DeepSeek-V4-Flash DSpark layout while keeping the
@@ -1327,6 +1360,10 @@ class DeepSeekV4DSparkModel(PreTrainedModel):
 
     Interface-compatible with :class:`Qwen3DSparkModel` so the existing
     trainer and evaluator can use it without changes.
+
+    Inherits ``DeepseekV4PreTrainedModel`` so ``_init_weights`` runs the
+    native V4 RoPE buffer rebuild.  The DSpark module classes do not match
+    any other V4 init branch, so the extra base-class behaviour is RoPE-only.
     """
 
     _no_split_modules = ["DeepSeekV4DSparkDecoderLayer"]

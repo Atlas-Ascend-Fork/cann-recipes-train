@@ -100,6 +100,7 @@ train = dict(
     max_train_steps=None,
     max_grad_norm=1.0,
     sharding_strategy="full_shard",
+    fsdp_buffer_dtype="fp32",
     # Keep FP32 master weights and AdamW states in host memory.
     optimizer_cpu_offload=False,
     torch_compile=False,

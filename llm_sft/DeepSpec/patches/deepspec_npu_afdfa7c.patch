@@ -928,7 +928,7 @@ index 5ed28b0..83f8c03 100644
      "Gemma4DSparkTrainer",
      "Qwen3Eagle3Trainer",
 diff --git a/deepspec/trainer/base_trainer.py b/deepspec/trainer/base_trainer.py
-index 6b2eef1..4fd0cce 100644
+index 6b2eef1..9ad6892 100644
 --- a/deepspec/trainer/base_trainer.py
 +++ b/deepspec/trainer/base_trainer.py
 @@ -1,26 +1,39 @@
@@ -982,12 +982,38 @@ index 6b2eef1..4fd0cce 100644
  
  
  _PRECISION_DTYPES = {
-@@ -60,14 +74,15 @@ def _build_fsdp_kwargs(
+@@ -55,19 +69,38 @@ def _build_fsdp_kwargs(
+ def _build_fsdp_kwargs(
+-    *, sharding_strategy_name: str, precision_dtype, world_size: int
++    *,
++    sharding_strategy_name: str,
++    precision_dtype,
++    world_size: int,
++    train_config=None,
+ ) -> dict:
+     sharding_strategy = _SHARDING_STRATEGIES[sharding_strategy_name]
++    train_config = train_config or {}
++
++    def resolve_fsdp_dtype(key, default):
++        value = train_config.get(key)
++        if value is None:
++            return default
++        return _PRECISION_DTYPES[str(value).lower()]
++
+     fsdp_kwargs = dict(
          use_orig_params=True,
          mixed_precision=MixedPrecision(
-             param_dtype=precision_dtype,
-+            reduce_dtype=torch.float32,
-             buffer_dtype=precision_dtype,
+-            param_dtype=precision_dtype,
+-            buffer_dtype=precision_dtype,
++            param_dtype=resolve_fsdp_dtype(
++                "fsdp_param_dtype", precision_dtype
++            ),
++            reduce_dtype=resolve_fsdp_dtype(
++                "fsdp_reduce_dtype", torch.float32
++            ),
++            buffer_dtype=resolve_fsdp_dtype(
++                "fsdp_buffer_dtype", precision_dtype
++            ),
          ),
          sharding_strategy=sharding_strategy,
      )
@@ -1000,7 +1026,7 @@ index 6b2eef1..4fd0cce 100644
              (world_size // devices_per_node, devices_per_node),
              mesh_dim_names=("replicate", "shard"),
          )
-@@ -148,9 +163,15 @@ def _launch_eval(
+@@ -148,9 +181,15 @@ def _launch_eval(
  class BaseTrainer:
      data_collator_cls = None
  
@@ -1018,7 +1044,7 @@ index 6b2eef1..4fd0cce 100644
          self.precision_dtype = _PRECISION_DTYPES[self.args.train.precision]
          self.checkpoint_dir_root = self.args.logging.checkpoint_dir
          self.resume_checkpoint_dir = discover_latest_checkpoint(
-@@ -158,6 +179,22 @@ class BaseTrainer:
+@@ -158,6 +197,22 @@ class BaseTrainer:
          )
          self.suspend_controller = SuspendController(device=self.device)
          self.next_micro_step = 0
@@ -1041,7 +1067,7 @@ index 6b2eef1..4fd0cce 100644
  
          if is_global_main_process(): ensure_dir(self.checkpoint_dir_root)
          training_logger.init(
-@@ -175,17 +212,43 @@ class BaseTrainer:
+@@ -175,17 +230,43 @@ class BaseTrainer:
                  global_rank=self.global_rank,
              )
          self.model = self.draft_model
@@ -1092,7 +1118,7 @@ index 6b2eef1..4fd0cce 100644
  
          (
              self.gradient_accumulation_steps,
-@@ -210,6 +273,7 @@ class BaseTrainer:
+@@ -210,6 +291,7 @@ class BaseTrainer:
              total_steps=self.max_train_steps,
              warmup_ratio=float(self.args.train.warmup_ratio),
              weight_decay=float(self.args.train.weight_decay),
@@ -1100,7 +1126,7 @@ index 6b2eef1..4fd0cce 100644
          )
          if self.resume_checkpoint_dir is not None:
              resume_state = load_training_state(
-@@ -222,6 +286,7 @@ class BaseTrainer:
+@@ -222,6 +304,7 @@ class BaseTrainer:
                  micro_batches_per_epoch=self.micro_batches_per_epoch,
              )
              self.next_micro_step = resume_state.next_micro_step
@@ -1108,7 +1134,7 @@ index 6b2eef1..4fd0cce 100644
          else:
              print_on_local_main("Training from scratch.")
          self.info_board()
-@@ -238,6 +303,9 @@ class BaseTrainer:
+@@ -238,6 +321,9 @@ class BaseTrainer:
          print_on_local_main(f"  Local batch size = {self.args.train.local_batch_size}")
          print_on_local_main(f"  Global batch size = {self.args.train.global_batch_size}")
          print_on_local_main(f"  Gradient accumulation steps = {self.gradient_accumulation_steps}")
@@ -1118,7 +1144,7 @@ index 6b2eef1..4fd0cce 100644
          print_on_local_main(f"  Steps per epoch = {self.steps_per_epoch}")
          print_on_local_main(f"  Max train steps = {self.max_train_steps}")
  
-@@ -277,14 +345,95 @@ class BaseTrainer:
+@@ -277,14 +363,96 @@ class BaseTrainer:
      def _build_draft_model(self, *, target_config, model_args):
          raise NotImplementedError
  
@@ -1133,6 +1159,7 @@ index 6b2eef1..4fd0cce 100644
              sharding_strategy_name=self.args.train.sharding_strategy,
              precision_dtype=self.precision_dtype,
              world_size=self.world_size,
++            train_config=self.args.train,
          )
 +        prefetch = str(self.args.train.fsdp_backward_prefetch).lower()
 +        modes = {
@@ -1214,7 +1241,7 @@ index 6b2eef1..4fd0cce 100644
      def _build_train_dataloader(self, start_offset_samples=0, num_samples=None):
          sampler = StatelessResumableDistributedSampler(
              dataset=self.train_dataset,
-@@ -294,21 +443,168 @@ class BaseTrainer:
+@@ -294,21 +462,168 @@ class BaseTrainer:
              start_global_offset_samples=start_offset_samples,
              num_samples=num_samples,
          )
@@ -1389,7 +1416,7 @@ index 6b2eef1..4fd0cce 100644
      def _checkpoint_kwargs(self):
          return dict(
              model=self.model,
-@@ -317,6 +613,7 @@ class BaseTrainer:
+@@ -317,6 +632,7 @@ class BaseTrainer:
              checkpoint_dir_root=self.checkpoint_dir_root,
              train_config=self.args,
              next_micro_step=self.next_micro_step,
@@ -1397,7 +1424,7 @@ index 6b2eef1..4fd0cce 100644
              gradient_accumulation_steps=self.gradient_accumulation_steps,
              global_rank=self.global_rank,
              world_size=self.world_size,
-@@ -333,73 +630,109 @@ class BaseTrainer:
+@@ -333,73 +649,109 @@ class BaseTrainer:
                  tensorboard_dir=self.args.logging.tensorboard_dir,
                  exp_name=self.args.exp_name,
              )
@@ -1559,6 +1586,7 @@ index 6b2eef1..4fd0cce 100644
 +            if self.world_size > 1:
 +                dist.barrier()
 +            dist.destroy_process_group()
+
 diff --git a/deepspec/trainer/ckpt_manager.py b/deepspec/trainer/ckpt_manager.py
 index 6b99f65..81f1e1b 100644
 --- a/deepspec/trainer/ckpt_manager.py
@@ -1735,7 +1763,7 @@ index 6b99f65..81f1e1b 100644
      with FSDP.state_dict_type(
          model,
 diff --git a/deepspec/trainer/dspark_trainer.py b/deepspec/trainer/dspark_trainer.py
-index 487e99a..34e8f35 100644
+index 487e99a..549926c 100644
 --- a/deepspec/trainer/dspark_trainer.py
 +++ b/deepspec/trainer/dspark_trainer.py
 @@ -1,9 +1,22 @@
@@ -1762,7 +1790,7 @@ index 487e99a..34e8f35 100644
  from deepspec.modeling.dspark.qwen3 import Qwen3DSparkModel
  from deepspec.modeling.dspark.qwen3.config import (
      build_draft_config as build_qwen3_draft_config,
-@@ -11,6 +24,48 @@ from deepspec.modeling.dspark.qwen3.config import (
+@@ -11,6 +25,48 @@ from deepspec.modeling.dspark.qwen3.config import (
  from deepspec.trainer.base_trainer import BaseTrainer
  
  
@@ -1811,7 +1839,7 @@ index 487e99a..34e8f35 100644
  class Qwen3DSparkTrainer(BaseTrainer):
      data_collator_cls = CacheCollator
  
-@@ -21,19 +76,26 @@ class Qwen3DSparkTrainer(BaseTrainer):
+@@ -21,19 +77,26 @@ class Qwen3DSparkTrainer(BaseTrainer):
          )
          return Qwen3DSparkModel(draft_config)
  
@@ -1841,7 +1869,7 @@ index 487e99a..34e8f35 100644
              confidence_head_alpha=float(self.args.model.confidence_head_alpha),
          )
          return loss
-@@ -46,3 +108,124 @@ class Gemma4DSparkTrainer(Qwen3DSparkTrainer):
+@@ -46,3 +109,125 @@ class Gemma4DSparkTrainer(Qwen3DSparkTrainer):
              model_args=model_args,
          )
          return Gemma4DSparkModel(draft_config)
@@ -1860,12 +1888,13 @@ index 487e99a..34e8f35 100644
 +    """
 +
 +    def _fsdp_extra_kwargs(self):
-+        if not self._rank0_only_initialization:
-+            return {}
-+        return {
-+            "param_init_fn": self._materialize_meta_module,
-+            "sync_module_states": True,
-+        }
++        kwargs = {}
++        if self._rank0_only_initialization:
++            kwargs.update(
++                param_init_fn=self._materialize_meta_module,
++                sync_module_states=True,
++            )
++        return kwargs
 +
 +    def _materialize_meta_module(self, module):
 +        # Rank 0 owns the initialized weights. Other ranks only need storage
@@ -2040,7 +2069,7 @@ diff --git a/deepspec/utils/config.py b/deepspec/utils/config.py
 index 5520324..c0a9c4e 100644
 --- a/deepspec/utils/config.py
 +++ b/deepspec/utils/config.py
-@@ -8,6 +8,63 @@ import torch
+@@ -8,6 +8,66 @@ import torch
  import yaml
  
  
@@ -2048,6 +2077,9 @@ index 5520324..c0a9c4e 100644
 +    "train": {
 +        "optimizer_cpu_offload": False,
 +        "fsdp_backward_prefetch": "backward_pre",
++        "fsdp_param_dtype": None,
++        "fsdp_reduce_dtype": "fp32",
++        "fsdp_buffer_dtype": None,
 +        "npu_profiling": {
 +            "enabled": False,
 +            "wait": 0,
@@ -2104,7 +2136,7 @@ index 5520324..c0a9c4e 100644
  class ConfigNode(dict):
      def __getattr__(self, item):
          try:
-@@ -81,6 +138,72 @@ def _parse_scalar(value):
+@@ -81,6 +139,80 @@ def _parse_scalar(value):
      return yaml.safe_load(value)
  
  
@@ -2171,13 +2203,21 @@ index 5520324..c0a9c4e 100644
 +            f"Unknown train.fsdp_backward_prefetch={prefetch!r}"
 +        )
 +    train["fsdp_backward_prefetch"] = prefetch
++    for key in ("fsdp_param_dtype", "fsdp_reduce_dtype", "fsdp_buffer_dtype"):
++        value = train.get(key)
++        if value is None:
++            continue
++        dtype_name = str(value).lower()
++        if dtype_name not in ("fp32", "bf16", "fp16"):
++            raise ValueError(f"Unknown train.{key}={dtype_name!r}")
++        train[key] = dtype_name
 +    return cfg
 +
 +
  def load_config(path):
      path = os.path.abspath(path)
      module_name = Path(path).stem
-@@ -95,6 +227,7 @@ def load_config(path):
+@@ -95,6 +238,7 @@ def load_config(path):
          if isinstance(value, ModuleType):
              continue
          config[name] = value
@@ -2185,7 +2225,7 @@ index 5520324..c0a9c4e 100644
      return to_config_node(config)
  
  
-@@ -107,6 +240,8 @@ def finalize_config(cfg):
+@@ -107,6 +251,8 @@ def finalize_config(cfg):
          new_cfg = finalize_cfg(cfg)
          if new_cfg is not None:
              cfg = new_cfg
