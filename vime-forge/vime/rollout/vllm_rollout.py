@@ -28,12 +28,7 @@ from vime.utils.eval_config import EvalDatasetConfig
 from vime.utils.http_utils import get, get_rollout_num_engines, is_generation_paused_error, post
 from vime.utils.misc import SingletonMeta, load_function
 from vime.utils import perf_timeline as ptl
-from vime.utils.processing_utils import (
-    build_multimodal_messages,
-    build_processor_kwargs,
-    load_processor,
-    load_tokenizer,
-)
+from vime.utils.processing_utils import ModelInputAdapter, build_multimodal_messages, load_input_adapter
 from vime.utils.types import Sample
 
 from .rm_hub import async_rm, batched_async_rm
@@ -62,26 +57,25 @@ def _coerce_flat_int_token_ids(ids: Any) -> list[int]:
     return [int(x)]
 
 
-def _prepare_prompt_ids(sample: Sample, tokenizer, processor: Any) -> list[int]:
-    raw_multimodal_inputs = sample.multimodal_inputs or {}
-    has_multimodal_inputs = any(value is not None for value in raw_multimodal_inputs.values())
-    reuse_existing_input_ids = bool(sample.tokens) and (
-        sample.multimodal_train_inputs is not None or not has_multimodal_inputs
-    )
-
-    if processor and has_multimodal_inputs and not reuse_existing_input_ids:
-        processor_output = processor(text=sample.prompt, **build_processor_kwargs(raw_multimodal_inputs))
-        prompt_ids = processor_output["input_ids"][0]
-        if sample.multimodal_train_inputs is None:
-            sample.multimodal_train_inputs = {
-                k: v for k, v in processor_output.items() if k not in _PROCESSOR_PROMPT_KEYS
-            } or None
-        return _coerce_flat_int_token_ids(prompt_ids)
-
-    if reuse_existing_input_ids:
+def _prepare_prompt_ids(sample: Sample, adapter: ModelInputAdapter) -> list[int]:
+    media = sample.multimodal_inputs
+    has_multimodal_inputs = any(value is not None for value in (media or {}).values())
+    if sample.tokens and (sample.multimodal_train_inputs is not None or not has_multimodal_inputs):
         return _coerce_flat_int_token_ids(sample.tokens)
 
-    return _coerce_flat_int_token_ids(tokenizer.encode(sample.prompt, add_special_tokens=False))
+    if not isinstance(sample.prompt, str):
+        raise ValueError(
+            "Rollout requires a rendered string prompt or reusable token IDs. "
+            "Enable --apply-chat-template for message lists."
+        )
+
+    if not has_multimodal_inputs or not adapter.processor:
+        return _coerce_flat_int_token_ids(adapter.tokenizer.encode(sample.prompt, add_special_tokens=False))
+
+    encoded = adapter.encode_prompt(sample.prompt, media)
+    if sample.multimodal_train_inputs is None:
+        sample.multimodal_train_inputs = {k: v for k, v in encoded.items() if k not in _PROCESSOR_PROMPT_KEYS} or None
+    return _coerce_flat_int_token_ids(encoded["input_ids"][0])
 
 
 def get_model_url(args: Namespace, model_name: str, endpoint: str = "/inference/v1/generate") -> str:
@@ -156,8 +150,7 @@ class GenerateState(metaclass=SingletonMeta):
     def __init__(self, args: Namespace, *, concurrency: int | None = None) -> None:
         # persistent state for the generation process
         self.args = args
-        self.tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
-        self.processor = load_processor(args.hf_checkpoint, trust_remote_code=True)
+        self.adapter = load_input_adapter(args.hf_checkpoint, trust_remote_code=True)
 
         self.semaphore = asyncio.Semaphore(
             concurrency if concurrency is not None else args.vllm_server_concurrency * get_rollout_num_engines(args)
@@ -183,6 +176,14 @@ class GenerateState(metaclass=SingletonMeta):
         self.dp_rank = 0
 
         self.reset()
+
+    @property
+    def tokenizer(self):
+        return self.adapter.tokenizer
+
+    @property
+    def processor(self):
+        return self.adapter.processor
 
     @contextmanager
     def dp_rank_context(self):
@@ -347,7 +348,7 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         sample.status == Sample.Status.PENDING or sample.status == Sample.Status.ABORTED
     ), f"Sample status is {sample.status}"
 
-    prompt_ids = _prepare_prompt_ids(sample, state.tokenizer, state.processor)
+    prompt_ids = _prepare_prompt_ids(sample, state.adapter)
 
     sampling_params["max_new_tokens"] -= sample.response_length
 
@@ -987,12 +988,10 @@ async def eval_rollout_single_dataset(
         ),
     )
     if cache_key not in EVAL_PROMPT_DATASET:
-        tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
-        processor = load_processor(args.hf_checkpoint, trust_remote_code=True)
+        adapter = load_input_adapter(args.hf_checkpoint, trust_remote_code=True)
         EVAL_PROMPT_DATASET[cache_key] = Dataset(
             path=dataset_cfg.path,
-            tokenizer=tokenizer,
-            processor=processor,
+            adapter=adapter,
             max_length=args.eval_max_prompt_len,
             prompt_key=dataset_cfg.input_key,
             label_key=dataset_cfg.label_key,

@@ -26,13 +26,22 @@ bash examples/geo3k_vlm/run-qwen35-4B-geo3k-torchtitan.sh --local local.mine.sh
 bash examples/geo3k_vlm_multi_turn/run-qwen35-4B-geo3k-mt-torchtitan.sh --local local.mine.sh
 ```
 
+DeepSeek V4.1 Flash 单轮样例使用 `vime_dsv41_flash_vl` 配置。其他配置方式与 `vime-forge/scripts/torchtitan/run-dsv41.sh` 相同。训练数据默认取 `${VIME_DATA_ROOT}/geo3k_imgurl/train.parquet`，可用 `GEO3K_TRAIN_DATA` 覆盖。在每个节点执行：
+
+```bash
+DSV41_MODEL=/path/to/vision-checkpoint bash examples/geo3k_vlm/run-dsv41-geo3k-torchtitan.sh --local local.mine.sh
+```
+
 卡数、批量与上下文长度为样例配置，应按设备容量调整；当前视觉输入适配要求 CP=1。多轮轮数由配置文件中的 `max_turns` 指定。
+
+通用 rollout 的 `prompt` 需为已渲染字符串；消息列表形式的数据请开启 `--apply-chat-template`。`geo3k_vlm_multi_turn` 使用自定义 rollout，可直接处理消息列表。
 
 ## 文件职责
 
 | 文件 | 职责 |
 | --- | --- |
-| `run-qwen35-4B-geo3k-torchtitan.sh` | 单轮样例执行脚本 |
+| `run-qwen35-4B-geo3k-torchtitan.sh` | Qwen3.5 单轮样例执行脚本 |
+| `run-dsv41-geo3k-torchtitan.sh` | DeepSeek V4.1 Flash 单轮样例执行脚本 |
 | `run-qwen35-4B-geo3k-mt-torchtitan.sh` | 多轮样例执行脚本 |
 | `geo3k_vlm_multi_turn_config.yaml` | 指定 `max_turns` 与交互环境入口 |
 | `geo3k_vlm_multi_turn/rollout.py` | 多轮 rollout：调用 vLLM 生成、构造 loss mask 与 log_probs、执行环境交互、按轮数上限提前停止 |

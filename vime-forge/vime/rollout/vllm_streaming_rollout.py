@@ -80,7 +80,7 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
         Sample.Status.ABORTED,
     ), f"Sample status is {sample.status}"
 
-    prompt_ids = _prepare_prompt_ids(sample, state.tokenizer, state.processor)
+    prompt_ids = _prepare_prompt_ids(sample, state.adapter)
 
     messages = build_multimodal_messages(sample.prompt, sample.multimodal_inputs)
 

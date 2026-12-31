@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""VIME-owned DeepSeek-V4.1 text recipes.
-
-The recipes are text-only, with an explicit native Engram variant. The model, optimizer,
-Indexer and state-dict behavior come from the pinned torchtitan-npu registry;
-this module only supplies the RL-oriented Trainer.Config and explicit overrides.
-"""
+"""VIME DeepSeek-V4.1 text and vision RL recipes."""
 
 import os
 from dataclasses import replace
@@ -30,6 +25,10 @@ from torchtitan.trainer import Trainer
 from torchtitan_npu.models.deepseek_v4_1 import _ENGRAM_V41_FLASH_GEOMETRY, _attach_engram, model_registry
 from torchtitan_npu.models.deepseek_v4_1.config_registry import EngramTableParamGroupConfig, _v41_optimizer_config
 from torchtitan_npu.models.deepseek_v4_1.parallelize import parallelize_deepseek_v4_1
+
+from ...multimodal import vision_recipe
+from . import vision_inputs
+
 
 _VIME_OVERRIDES = [
     "torchtitan_npu.override.common.rms_norm.asc",
@@ -138,6 +137,18 @@ def vime_dsv41_flash_40layers_16experts_text() -> Trainer.Config:
     return _vime_rl_config(_no_engram_spec("deepseek_v4_1_flash_40layers_16experts_text"))
 
 
+@vision_recipe(vision_inputs.bind)
+def vime_dsv41_flash_40layers_16experts_vl() -> Trainer.Config:
+    """16-expert Flash fixture with its vision tower, sized for single-node runs."""
+    return _vime_rl_config(_no_engram_spec("deepseek_v4_1_flash_40layers_16experts_vision"))
+
+
 def vime_dsv41_flash_40layers_24experts_text() -> Trainer.Config:
     """40-layer Flash fixture with 24 routed experts."""
     return _vime_rl_config(_no_engram_spec("deepseek_v4_1_flash_40layers_24experts_text"))
+
+
+@vision_recipe(vision_inputs.bind)
+def vime_dsv41_flash_vl() -> Trainer.Config:
+    """Flash recipe with its vision tower and image-aware MoE routing."""
+    return _vime_rl_config(_no_engram_spec("deepseek_v4_1_flash"))

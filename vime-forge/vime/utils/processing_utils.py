@@ -21,16 +21,21 @@ logger = logging.getLogger(__name__)
 DEFAULT_PATCH_SIZE = 14
 
 
-def _get_model_type(name_or_path: str) -> str | None:
+def _get_model_config(name_or_path: str, **kwargs) -> dict:
     try:
-        config_dict, _ = PretrainedConfig.get_config_dict(name_or_path)
+        config, _ = PretrainedConfig.get_config_dict(name_or_path, **kwargs)
     except (OSError, ValueError, TypeError):
-        return None
-    return config_dict.get("model_type")
+        return {}
+    return config
 
 
 def load_tokenizer(name_or_path: str, **kwargs):
-    model_type = _get_model_type(name_or_path)
+    config = _get_model_config(name_or_path, **kwargs)
+    return _load_tokenizer(name_or_path, config, **kwargs)
+
+
+def _load_tokenizer(name_or_path: str, config: dict, **kwargs):
+    model_type = config.get("model_type")
 
     if model_type in ("deepseek_v4", "deepseek_v41"):
         try:
@@ -89,16 +94,6 @@ def build_processor_kwargs(multimodal_inputs: dict | None = None) -> dict:
         result["audio"] = [item[0] if isinstance(item, tuple) else item for item in audio_value]
 
     return result
-
-
-def load_processor(name_or_path: str, **kwargs):
-    try:
-        proc = AutoProcessor.from_pretrained(name_or_path, **kwargs)
-    except (OSError, ValueError) as e:
-        logger.warning(f"Failed to load processor from {name_or_path}: {e}")
-        proc = None
-
-    return proc if isinstance(proc, ProcessorMixin) else None
 
 
 def _extract_images_from_messages(messages):
@@ -194,6 +189,141 @@ def process_vision_info(prompt, processor):
         videos = None
 
     return {"images": images, "videos": videos, "audio": audios}
+
+
+class ModelInputAdapter:
+    """Prepare dataset prompts and encode multimodal samples with their native processor."""
+
+    def __init__(self, tokenizer, processor):
+        self.tokenizer = tokenizer
+        self.processor = processor
+
+    @staticmethod
+    def load_processor(name_or_path: str, *, tokenizer=None, **kwargs):
+        try:
+            proc = AutoProcessor.from_pretrained(name_or_path, **kwargs)
+        except (OSError, ValueError) as e:
+            logger.warning(f"Failed to load processor from {name_or_path}: {e}")
+            proc = None
+        return proc if isinstance(proc, ProcessorMixin) else None
+
+    def prepare_sample(self, prompt, render):
+        text = render(prompt) if render else prompt
+        if self.processor is None or not isinstance(prompt, list):
+            return text, None
+        return text, process_vision_info(prompt, self.processor)
+
+    def encode_prompt(self, text: str, media: dict):
+        return self.processor(text=text, **build_processor_kwargs(media))
+
+
+class DSV41VisionAdapter(ModelInputAdapter):
+    _IMAGE_TYPES = {"image", "image_url", "input_image", "image_pil"}
+
+    @staticmethod
+    def load_processor(name_or_path: str, *, tokenizer=None, **kwargs):
+        from vllm.config import ModelConfig
+        from vllm.multimodal import MULTIMODAL_REGISTRY
+        from vllm.platforms import current_platform
+        from vllm.plugins import load_general_plugins
+
+        from vime.utils.hf_config import resolve_dsv41_image_config
+
+        load_general_plugins()
+        current_platform.pre_register_and_update()
+        model = ModelConfig(
+            model=name_or_path,
+            dtype="bfloat16",
+            tokenizer_mode="deepseek_v41",
+            trust_remote_code=kwargs.get("trust_remote_code", False),
+            revision=kwargs.get("revision"),
+            code_revision=kwargs.get("code_revision"),
+            hf_token=kwargs.get("token"),
+        )
+        _, expected_id = resolve_dsv41_image_config(model.hf_config)
+        processor = MULTIMODAL_REGISTRY.create_processor(model, tokenizer=tokenizer)
+        image_id = processor.info.get_image_placeholder_token_id()
+        if image_id != expected_id:
+            raise ValueError(
+                f"DeepSeek-V4.1 processor image token ID {image_id} disagrees with checkpoint {expected_id}."
+            )
+        return processor
+
+    @staticmethod
+    def _load_image_part(role, part):
+        """Load the image referenced by one content block."""
+        # Native templates can reorder tool results; only user image order is preserved.
+        if role != "user":
+            raise ValueError("DeepSeek-V4.1 image blocks are only supported in user messages")
+        source = part.get("image") or part.get("image_url") or part.get("image_pil") or part.get("path")
+        if isinstance(source, dict):
+            source = source.get("url")
+        if source is None:
+            raise ValueError(f"Missing image source for {part['type']!r} content block")
+        from transformers.image_utils import load_image
+
+        return load_image(str(source) if isinstance(source, Path) else source)
+
+    def prepare_sample(self, prompt, render):
+        if isinstance(prompt, str):
+            return prompt, None
+
+        messages, images = [], []
+        for message in prompt:
+            content = message.get("content")
+            if not isinstance(content, list):
+                messages.append(message)
+                continue
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in self._IMAGE_TYPES:
+                    images.append(self._load_image_part(message.get("role"), part))
+                    part = {"type": "image_pil"}
+                parts.append(part)
+            messages.append({**message, "content": parts})
+        text = render(messages) if render else prompt
+        return text, {"images": images or None, "videos": None, "audio": None}
+
+    def encode_prompt(self, text: str, media: dict):
+        if media.get("videos") or media.get("audio"):
+            raise ValueError("DeepSeek-V4.1 only supports image inputs")
+        images = media.get("images") or []
+        ids = self.tokenizer.encode(text, add_special_tokens=False)
+        info = self.processor.info
+        count = ids.count(info.get_image_placeholder_token_id())
+        if count != len(images):
+            raise ValueError(f"DeepSeek-V4.1 prompt has {count} image placeholders for {len(images)} images")
+        if not images:
+            return {"input_ids": [ids]}
+        output = self.processor(ids, info.parse_mm_data({"image": images}))
+        fields = output["mm_kwargs"].get_data()
+        return {
+            "input_ids": [output["prompt_token_ids"]],
+            # Match vLLM PatchEmbed: keep one row per patch, flatten only its feature dimensions.
+            "pixel_values": fields["patches"].flatten(1),
+            "image_grid": fields["vit_grid"],
+        }
+
+
+def _adapter_class(config: dict) -> type[ModelInputAdapter]:
+    vision = config.get("vision_config") or {}
+    if config.get("model_type") == "deepseek_v41" and vision.get("num_hidden_layers"):
+        return DSV41VisionAdapter
+    return ModelInputAdapter
+
+
+def load_processor(name_or_path: str, **kwargs):
+    """Return the native processor (or None), without wrapping it in an adapter."""
+    cls = _adapter_class(_get_model_config(name_or_path, **kwargs))
+    return cls.load_processor(name_or_path, **kwargs)
+
+
+def load_input_adapter(name_or_path: str, **kwargs) -> ModelInputAdapter:
+    config = _get_model_config(name_or_path, **kwargs)
+    tokenizer = _load_tokenizer(name_or_path, config, **kwargs)
+    cls = _adapter_class(config)
+    processor = cls.load_processor(name_or_path, tokenizer=tokenizer, **kwargs)
+    return cls(tokenizer, processor)
 
 
 def encode_image_for_rollout_engine(image) -> str:

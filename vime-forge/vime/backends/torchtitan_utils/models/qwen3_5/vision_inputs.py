@@ -19,7 +19,15 @@ from typing import Any
 
 import torch
 
-from ...multimodal import VisionModelKwargs, config_field, iter_sample_inputs
+from vime.utils.hf_config import config_field
+
+from ...multimodal import (
+    VisionModelKwargs,
+    as_image_grid,
+    iter_sample_inputs,
+    pad_patch_items,
+    split_patches,
+)
 
 # HF processor keys. TorchTitan's forward takes "grid_thw"; the HF processor emits
 # "image_grid_thw".
@@ -82,69 +90,6 @@ def resolve_special_token_ids(hf_config: Any) -> dict[str, int]:
                 "text-only recipe (vime_qwen35_4b)."
             )
     return special_token_ids
-
-
-def _as_grid(grid: torch.Tensor, sample_index: int) -> torch.Tensor:
-    """Normalize one sample's grid to a CPU ``(n_items, 3)`` int64 tensor.
-
-    Consumed on the host (patch split points, MRoPE), so it is moved once here
-    instead of forcing a device sync per read.
-    """
-    grid = grid.detach().to(device="cpu", dtype=torch.long)
-    if grid.ndim == 1:
-        grid = grid.view(1, -1)
-    if grid.ndim != 2 or grid.shape[1] != 3:
-        raise ValueError(
-            f"Sample {sample_index}: image_grid_thw must be (n_items, 3) with [T, H, W] in "
-            f"raw patches, got shape {tuple(grid.shape)}."
-        )
-    return grid
-
-
-def _split_patches_by_grid(
-    patches_flat: torch.Tensor, grid_thw_cpu: torch.Tensor, sample_index: int
-) -> list[torch.Tensor]:
-    """Cut the processor's packed patch stream back into one tensor per visual item.
-
-    Split points are the cumulative sum of ``grid_thw.prod(-1)``, the same arithmetic
-    the model uses to size each item (``vision_encoder.py``, ``model.py``).
-    """
-    if patches_flat.ndim != 2:
-        raise ValueError(
-            f"Sample {sample_index}: pixel_values must be (total_patches, patch_dim), "
-            f"got shape {tuple(patches_flat.shape)}."
-        )
-    counts = [int(t * h * w) for t, h, w in grid_thw_cpu.tolist()]
-    total = sum(counts)
-    if total != patches_flat.shape[0]:
-        raise ValueError(
-            f"Sample {sample_index}: pixel_values has {patches_flat.shape[0]} patch rows but "
-            f"image_grid_thw accounts for {total}. The processor output and its grid are "
-            "inconsistent; the patch stream cannot be split into visual items."
-        )
-    return list(torch.split(patches_flat, counts, dim=0))
-
-
-def _pad_patch_items(
-    items: list[torch.Tensor], *, spatial_merge_size: int
-) -> torch.Tensor:
-    """Pad per-item patches into TorchTitan's ``(num_items, max_num_patch, patch_dim)``.
-
-    ``max_num_patch`` rounds up to a multiple of ``spatial_merge_size ** 2``, the
-    ``PatchMerger`` fold width (``mm_collator.py``). Pad rows stay zero and are
-    masked out by the ViT block mask.
-    """
-    merge_unit = int(spatial_merge_size) ** 2
-    max_num_patch = max(item.shape[0] for item in items)
-    if max_num_patch % merge_unit != 0:
-        max_num_patch = (max_num_patch // merge_unit + 1) * merge_unit
-
-    # Items from all samples must share patch_dim.
-    patch_dim = items[0].shape[1]
-    padded = items[0].new_zeros(len(items), max_num_patch, patch_dim)
-    for index, item in enumerate(items):
-        padded[index, : item.shape[0]] = item
-    return padded
 
 
 def _assert_mrope_builder_contract(collator_cls) -> None:
@@ -256,15 +201,22 @@ def build_vision_model_kwargs(
                 f"{_HF_IMAGE_GRID_KEY!r} (keys present: {sorted(mm_inputs)}). The patch "
                 "stream cannot be split into visual items without its grid."
             )
-        grid_cpu = _as_grid(grid, sample_index)
-        items.extend(_split_patches_by_grid(patches, grid_cpu, sample_index))
+        grid_cpu = as_image_grid(grid, sample_index, grid_width=3)
+        if patches.ndim != 2:
+            raise ValueError(
+                f"Sample {sample_index}: expected pixel_values shape (total_patches, patch_dim), "
+                f"got {tuple(patches.shape)}."
+            )
+        counts = [t * h * w for t, h, w in grid_cpu.tolist()]
+        items.extend(split_patches(patches, counts, sample_index))
         grids.append(grid_cpu)
 
     item_indexed: dict[str, Any] = {"special_tokens": dict(special_token_ids)}
     if not items:
         return VisionModelKwargs(item_indexed=item_indexed)
 
-    pixel_values = _pad_patch_items(items, spatial_merge_size=spatial_merge_size)
+    # PatchMerger folds spatial_merge_size ** 2 patches at a time.
+    pixel_values = pad_patch_items(items, alignment=spatial_merge_size**2)
     grid_thw_cpu = torch.cat(grids, dim=0)
 
     item_indexed["pixel_values"] = pixel_values

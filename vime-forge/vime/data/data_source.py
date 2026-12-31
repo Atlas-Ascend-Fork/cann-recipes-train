@@ -5,6 +5,7 @@
 import abc
 import copy
 import logging
+import shutil
 from pathlib import Path
 
 import torch
@@ -12,7 +13,7 @@ import torch
 from vime.rollout.base_types import iter_samples
 from vime.utils.data import Dataset
 from vime.utils.misc import load_function
-from vime.utils.processing_utils import load_processor, load_tokenizer
+from vime.utils.processing_utils import load_input_adapter
 from vime.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -77,19 +78,29 @@ class RolloutDataSource(DataSource):
         self.metadata = {}
 
         if args.prompt_data is not None:
-            tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
-            processor = load_processor(args.hf_checkpoint, trust_remote_code=True)
+            adapter = load_input_adapter(args.hf_checkpoint, trust_remote_code=True)
 
             # TODO move (during the refactor)
             if (d := args.dump_details) is not None:
-                tokenizer.save_pretrained(Path(d) / "tokenizer")
+                adapter.tokenizer.save_pretrained(Path(d) / "tokenizer")
+                processor = adapter.processor
                 if processor:
-                    processor.save_pretrained(Path(d) / "processor")
+                    target = Path(d) / "processor"
+                    if hasattr(processor, "save_pretrained"):
+                        processor.save_pretrained(target)
+                    else:
+                        # vLLM exposes a flattened config; keep the checkpoint's
+                        # nested text_config/vision_config for a valid reload.
+                        config = Path(args.hf_checkpoint) / "config.json"
+                        if config.is_file():
+                            target.mkdir(parents=True, exist_ok=True)
+                            shutil.copyfile(config, target / "config.json")
+                        else:
+                            processor.info.get_hf_config().save_pretrained(target)
 
             self.dataset = Dataset(
-                args.prompt_data,
-                tokenizer=tokenizer,
-                processor=processor,
+                path=args.prompt_data,
+                adapter=adapter,
                 max_length=args.rollout_max_prompt_len,
                 prompt_key=args.input_key,
                 multimodal_keys=args.multimodal_keys,

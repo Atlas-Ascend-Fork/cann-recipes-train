@@ -4,6 +4,7 @@ import logging
 import os
 import random
 import re
+from functools import partial
 
 import numpy as np
 import ray
@@ -84,8 +85,20 @@ def _parse_generalized_path(s: str):
     return s, None
 
 
-def filter_long_prompt(origin_samples: list[Sample], tokenizer, processor, max_length: int | None) -> list[Sample]:
-    if max_length is None:
+def _filter_text_by_length(indexed_samples, tokenizer, max_length):
+    """Batch-encode the text-only ``(position, sample)`` pairs; keep those within max_length."""
+    if not indexed_samples:
+        return []
+    prompts = [sample.prompt for _, sample in indexed_samples]
+    input_ids_list = tokenizer(prompts, add_special_tokens=False)["input_ids"]
+    return [
+        indexed for indexed, input_ids in zip(indexed_samples, input_ids_list, strict=True)
+        if len(input_ids) <= max_length
+    ]
+
+
+def filter_long_prompt(origin_samples: list[Sample], adapter, max_length: int | None) -> list[Sample]:
+    if not origin_samples or max_length is None:
         return origin_samples
 
     if not isinstance(origin_samples[0].prompt, str):
@@ -94,7 +107,8 @@ def filter_long_prompt(origin_samples: list[Sample], tokenizer, processor, max_l
         )
         return origin_samples
 
-    if processor:
+    tokenizer = adapter.tokenizer
+    if adapter.processor is not None:
         # Use processor only for samples with actual multimodal content; use batched tokenizer for text-only.
         text_only = []
         multimodal = []
@@ -103,22 +117,11 @@ def filter_long_prompt(origin_samples: list[Sample], tokenizer, processor, max_l
                 multimodal.append((position, sample))
             else:
                 text_only.append((position, sample))
-        kept = []
-        if text_only:
-            prompts = [s.prompt for _, s in text_only]
-            input_ids_list = tokenizer(prompts, add_special_tokens=False)["input_ids"]
-            for (position, sample), input_ids in zip(text_only, input_ids_list, strict=True):
-                if len(input_ids) <= max_length:
-                    kept.append((position, sample))
-        if multimodal:
-            from vime.utils.processing_utils import build_processor_kwargs
-
-            for position, sample in multimodal:
-                processor_kwargs = build_processor_kwargs(sample.multimodal_inputs)
-                processor_output = processor(text=sample.prompt, **processor_kwargs)
-                input_ids = processor_output["input_ids"][0]
-                if len(input_ids) <= max_length:
-                    kept.append((position, sample))
+        kept = _filter_text_by_length(text_only, tokenizer, max_length)
+        for position, sample in multimodal:
+            input_ids = adapter.encode_prompt(sample.prompt, sample.multimodal_inputs)["input_ids"][0]
+            if len(input_ids) <= max_length:
+                kept.append((position, sample))
         # The two groups are scored separately for throughput, so restore the
         # dataset order here: without --rollout-shuffle the samples are consumed
         # in this order, and training should not depend on which of them happen
@@ -159,6 +162,8 @@ def _build_messages(data: dict, prompt_key: str, as_conversation: bool, multimod
                 if multimodal_data is not None:
                     multimodals[mt.placeholder] = (mt, list(multimodal_data))
 
+        if not multimodals:
+            return prompt  # A text-only row can omit the configured media columns.
         pattern = "(" + "|".join(re.escape(p) for p in multimodals.keys()) + ")"
 
         for message in prompt:
@@ -215,8 +220,7 @@ class Dataset:
     def __init__(
         self,
         path,
-        tokenizer,
-        processor,
+        adapter,
         max_length,
         *,
         prompt_key="text",
@@ -245,26 +249,16 @@ class Dataset:
                 assert isinstance(tools, list), f"tools must be a list, got {type(tools)} instead"
                 metadata["tools"] = tools
 
+            render = None
             if apply_chat_template:
-                output_prompt = tokenizer.apply_chat_template(
-                    prompt,
+                render = partial(
+                    adapter.tokenizer.apply_chat_template,
                     tools=tools,
                     tokenize=False,
                     add_generation_prompt=True,
                     **(apply_chat_template_kwargs or {}),
                 )
-            else:
-                output_prompt = prompt
-
-            if processor and isinstance(prompt, list):
-                # A processor loaded from a multimodal-capable checkpoint does not
-                # imply multimodal data: text-only tasks keep string prompts, and
-                # vision info is only extractable from conversation-format prompts.
-                from vime.utils.processing_utils import process_vision_info
-
-                multimodal_inputs = process_vision_info(prompt, processor)
-            else:
-                multimodal_inputs = None
+            output_prompt, multimodal_inputs = adapter.prepare_sample(prompt, render)
 
             origin_samples.append(
                 Sample(
@@ -275,10 +269,7 @@ class Dataset:
                 )
             )
 
-        if max_length is not None:
-            self.origin_samples = filter_long_prompt(origin_samples, tokenizer, processor, max_length)
-        else:
-            self.origin_samples = origin_samples
+        self.origin_samples = filter_long_prompt(origin_samples, adapter, max_length)
 
         self.epoch_id = -1
         self.seed = seed

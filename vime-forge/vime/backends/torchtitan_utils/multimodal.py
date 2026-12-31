@@ -20,6 +20,8 @@
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+import torch
+
 # Keyed by recipe function name, matching the launcher's --config value.
 VisionInputBuilder = Callable[..., Callable[..., dict[str, Any]]]
 
@@ -86,9 +88,33 @@ def iter_sample_inputs(samples):
             yield index, mm_inputs
 
 
-def config_field(config, name: str):
-    """Read ``name`` off an HF config node that may be an object or a plain dict."""
-    value = getattr(config, name, None)
-    if value is None and isinstance(config, dict):
-        value = config.get(name)
-    return value
+def as_image_grid(grid: torch.Tensor, sample_index: int, *, grid_width: int) -> torch.Tensor:
+    """Keep one CPU row per image for patch splitting and token layout."""
+    grid = grid.detach().to(device="cpu", dtype=torch.long)
+    if grid.ndim == 1:
+        grid = grid.unsqueeze(0)
+    if grid.ndim != 2 or grid.shape[1] != grid_width:
+        raise ValueError(
+            f"Sample {sample_index}: expected image grid shape (n_items, {grid_width}), got {tuple(grid.shape)}."
+        )
+    return grid
+
+
+def split_patches(patches: torch.Tensor, counts: list[int], sample_index: int) -> list[torch.Tensor]:
+    """Split a flat patch stream in image order."""
+    total = sum(counts)
+    if patches.shape[0] != total:
+        raise ValueError(
+            f"Sample {sample_index}: pixel_values has {patches.shape[0]} patch rows, expected {total} from the grid."
+        )
+    return list(torch.split(patches, counts, dim=0))
+
+
+def pad_patch_items(items: list[torch.Tensor], *, alignment: int = 1) -> torch.Tensor:
+    """Pad images to the longest patch sequence, rounded up to the model's alignment."""
+    length = max(item.shape[0] for item in items)
+    length = (length + alignment - 1) // alignment * alignment
+    padded = items[0].new_zeros(len(items), length, items[0].shape[1])
+    for index, item in enumerate(items):
+        padded[index, : item.shape[0]] = item
+    return padded

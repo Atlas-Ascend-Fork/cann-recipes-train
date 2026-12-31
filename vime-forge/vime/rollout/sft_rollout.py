@@ -1,7 +1,7 @@
 import logging
 
 from vime.utils.mask_utils import MultiTurnLossMaskGenerator
-from vime.utils.processing_utils import load_processor, load_tokenizer
+from vime.utils.processing_utils import load_tokenizer
 
 __all__ = ["generate_rollout"]
 
@@ -9,7 +9,6 @@ logger = logging.getLogger(__name__)
 
 
 TOKENIZER = None
-PROCESSOR = None
 MASK_GENERATOR = None
 SAMPLE_PRINTED = False
 
@@ -28,12 +27,9 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
     """
     assert not evaluation
 
-    global TOKENIZER, PROCESSOR, MASK_GENERATOR, SAMPLE_PRINTED
+    global TOKENIZER, MASK_GENERATOR, SAMPLE_PRINTED
     if TOKENIZER is None:
         TOKENIZER = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
-
-    if PROCESSOR is None:
-        PROCESSOR = load_processor(args.hf_checkpoint, trust_remote_code=True)
 
     if MASK_GENERATOR is None:
         MASK_GENERATOR = MultiTurnLossMaskGenerator(TOKENIZER, tokenizer_type=args.loss_mask_type)

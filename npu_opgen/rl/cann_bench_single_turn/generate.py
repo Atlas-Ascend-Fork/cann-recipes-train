@@ -36,7 +36,7 @@ async def generate(args, sample, sampling_params, evaluation=False):
     state = GenerateState(args)
     if any(value is not None for value in (sample.multimodal_inputs or {}).values()):
         raise ValueError("CANN single-turn expects text-only prompts")
-    prefix_ids = list(_prepare_prompt_ids(sample, state.tokenizer, state.processor))
+    prefix_ids = list(_prepare_prompt_ids(sample, state.adapter))
     prefix_length = len(prefix_ids)
     sample.tokens = prefix_ids
     prompt_length = prefix_length - sample.response_length
